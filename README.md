@@ -78,7 +78,7 @@ test262 is the primary metric. `crates/jsc-test262` runs the official suite at a
 - `tests/test262/unsupported-features.txt` lists the feature tags that make a test ineligible (BigInt, RegExp, typed arrays, Intl, Temporal, …). Tests flagged `module` or `noStrict` (and `raw` tests flagged `async`) are ineligible as well; other `async` tests run with the official `doneprintHandle.js` and pass on `Test262:AsyncTestComplete`.
 - `tests/test262/baseline.txt` is the set of passing tests; `tests/test262/history.tsv` records `pass` / `eligible` / `total` per commit from a full run (`--history`).
 
-Current result (last row of `tests/test262/history.tsv`): **29496 pass / 33051 eligible (89.2%)**.
+Current result (last row of `tests/test262/history.tsv`): **33555 pass / 36963 eligible (90.8%)**.
 
 ```bash
 bash scripts/test262-fetch.sh
@@ -130,7 +130,7 @@ Details are in [DESIGN.md](DESIGN.md).
 
 - **Strict-mode semantics only.** Sloppy-mode constructs such as `with` or assigning an undeclared variable are compile errors.
 - **Memory.** A precise mark-sweep collector frees unreachable blocks; the heap is capped at 512 MiB, and exhausting it throws a catchable `RangeError: out of memory`.
-- **Missing built-ins.** No `RegExp` (regex literals are rejected), `BigInt`, typed arrays, `eval` or the `Function` constructor; no ES modules.
+- **Missing built-ins.** No `RegExp` (regex literals are rejected), `SharedArrayBuffer` / `Atomics`, `Intl`, `eval` or the `Function` constructor; no ES modules.
 
 ## Roadmap
 
