@@ -75,7 +75,7 @@ test262 is the primary metric. `crates/jsc-test262` runs the official suite at a
 
 - `scripts/test262-fetch.sh` checks out tc39/test262 into `.tmp/test262`.
 - Tests run against the official harness files in that checkout, unmodified: `"use strict";` + `sta.js` + `assert.js` + the test's includes + the test source, compiled and run as `jsc FILE`. Includes that do not compile make their tests ineligible.
-- `tests/test262/unsupported-features.txt` lists the feature tags that make a test ineligible (BigInt, RegExp, typed arrays, Intl, Temporal, …). Tests flagged `module` or `noStrict` (and `raw` tests flagged `async`) are ineligible as well; other `async` tests run with the official `doneprintHandle.js` and pass on `Test262:AsyncTestComplete`.
+- `tests/test262/unsupported-features.txt` lists the feature tags that make a test ineligible (RegExp, SharedArrayBuffer, Atomics, Intl, Temporal, …). Tests flagged `module` or `noStrict` (and `raw` tests flagged `async`) are ineligible as well; other `async` tests run with the official `doneprintHandle.js` and pass on `Test262:AsyncTestComplete`.
 - `tests/test262/baseline.txt` is the set of passing tests; `tests/test262/history.tsv` records `pass` / `eligible` / `total` per commit from a full run (`--history`).
 
 Current result (last row of `tests/test262/history.tsv`): **33555 pass / 36963 eligible (90.8%)**.
