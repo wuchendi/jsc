@@ -2065,6 +2065,9 @@ pub(crate) fn gc_stress_from_env() -> u32 {
 #[allow(clippy::too_many_lines)]
 pub fn emit(program: &IrProgram, options: CompileOptions) -> Vec<u8> {
     let mut module = Module::new();
+    // Without the disposal gate (DESIGN.md §7.10.5) the realm image leaves
+    // out the disposal objects; every layout query below must see that.
+    let _disposal_scope = realm::DisposalScope::enter(program_has_disposal(program));
 
     // Collect every distinct string literal and assign each a compile-time byte
     // offset in linear memory.

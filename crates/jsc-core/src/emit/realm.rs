@@ -18,6 +18,37 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
 
+use std::cell::Cell;
+
+thread_local! {
+    /// Whether the module being emitted can reach explicit resource
+    /// management ([`Helpers::disposal`](super::Helpers), DESIGN.md
+    /// §7.10.5). `true` outside [`DisposalScope`], the sound default (the
+    /// full image).
+    static DISPOSAL: Cell<bool> = const { Cell::new(true) };
+}
+
+/// Publishes the disposal gate to [`registry`] and [`intrinsics`] for the
+/// emission of one module: while it is closed the image carries no
+/// [`Intrinsic::is_disposal`] object, nor the entries on or naming one
+/// (and so no method or accessor block of theirs, nor their key strings).
+/// Dropping it restores the sound default.
+pub(super) struct DisposalScope;
+
+impl DisposalScope {
+    /// Enter the emission of a module whose disposal gate is `open`.
+    pub(super) fn enter(open: bool) -> Self {
+        DISPOSAL.set(open);
+        Self
+    }
+}
+
+impl Drop for DisposalScope {
+    fn drop(&mut self) {
+        DISPOSAL.set(true);
+    }
+}
+
 /// An intrinsic object of the realm image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Intrinsic {
@@ -500,6 +531,7 @@ pub(super) fn intrinsics() -> impl Iterator<Item = Intrinsic> {
             Intrinsic::RegExpStringIteratorPrototype,
         ])
         .chain(DSTACK_INTRINSICS)
+        .filter(|intrinsic| DISPOSAL.get() || !intrinsic.is_disposal())
 }
 
 /// The stack intrinsics (DESIGN.md §7.10.4), which close the image.
@@ -3930,20 +3962,13 @@ impl Entry {
     /// constructors. Runtime shaking ignores such an entry while the
     /// disposal gate is closed.
     pub(super) fn is_disposal(&self) -> bool {
-        let suppressed = BuiltinCtor::Error(ErrorKind::SuppressedError);
-        let stack = |intrinsic| DSTACK_INTRINSICS.contains(&intrinsic);
-        matches!(
-            self.intrinsic,
-            Intrinsic::Ctor(ctor) if ctor == suppressed
-        ) || self.intrinsic == Intrinsic::ErrorPrototype(ErrorKind::SuppressedError)
-            || stack(self.intrinsic)
+        self.intrinsic.is_disposal()
             || matches!(self.value, Value::Method(builtin) if builtin.is_disposal())
             || matches!(
                 self.value,
                 Value::Accessor { get, .. } if get.is_disposal()
             )
-            || self.value == Value::Intrinsic(Intrinsic::Ctor(suppressed))
-            || matches!(self.value, Value::Intrinsic(intrinsic) if stack(intrinsic))
+            || matches!(self.value, Value::Intrinsic(intrinsic) if intrinsic.is_disposal())
     }
 
     /// Whether the entry belongs to binary data (DESIGN.md §6.4): it is an
@@ -3983,6 +4008,17 @@ impl Intrinsic {
     /// Whether this is a binary-data constructor or its prototype.
     pub(super) fn is_binary(self) -> bool {
         matches!(self, Self::Ctor(ctor) | Self::Prototype(ctor) if is_binary_ctor(ctor))
+    }
+
+    /// Whether this is `%SuppressedError%`, its prototype, or a stack
+    /// intrinsic (DESIGN.md §7.10.5): reachable only through the disposal
+    /// gate's names, the global object or a `using` scope, so the image
+    /// leaves them out while the gate is closed ([`DisposalScope`]).
+    pub(super) fn is_disposal(self) -> bool {
+        let suppressed = ErrorKind::SuppressedError;
+        self == Self::Ctor(BuiltinCtor::Error(suppressed))
+            || self == Self::ErrorPrototype(suppressed)
+            || DSTACK_INTRINSICS.contains(&self)
     }
 }
 
@@ -4368,9 +4404,24 @@ const OBJECT_PROTOTYPE_METHODS: [Builtin; 10] = [
     Builtin::LookupAccessor { set: true },
 ];
 
-/// The registry: every own property of every intrinsic, in slot order per
-/// intrinsic.
+/// The registry: every own property of every intrinsic of the image, in
+/// slot order per intrinsic. Behind the closed disposal gate
+/// ([`DisposalScope`]) nothing can reach an [`Intrinsic::is_disposal`]
+/// object, so neither its entries nor the entries naming it are in it (the
+/// iterator dispose methods stay, their symbol keys listable).
 pub(super) fn registry() -> Vec<Entry> {
+    let mut entries = full_registry();
+    if !DISPOSAL.get() {
+        entries.retain(|e| {
+            !e.intrinsic.is_disposal()
+                && !matches!(e.value, Value::Intrinsic(intrinsic) if intrinsic.is_disposal())
+        });
+    }
+    entries
+}
+
+/// Every own property of every intrinsic, in slot order per intrinsic.
+fn full_registry() -> Vec<Entry> {
     use Intrinsic::{FunctionPrototype, ObjectPrototype};
     let entry = |intrinsic, key, attrs, value| Entry {
         intrinsic,
@@ -5224,7 +5275,8 @@ pub(super) fn method_of(intrinsic: Intrinsic, key: &str) -> Option<Builtin> {
 }
 
 /// Every static string the image references (keys, string values, builtin
-/// names). Interned in every program.
+/// names). Interned in every program; the disposal builtins' names only
+/// while the disposal gate is open ([`DisposalScope`]).
 pub(super) fn strings() -> impl Iterator<Item = &'static str> {
     registry()
         .into_iter()
@@ -5246,7 +5298,12 @@ pub(super) fn strings() -> impl Iterator<Item = &'static str> {
             [key, value]
         })
         .flatten()
-        .chain(Builtin::ALL.map(Builtin::name))
+        .chain(
+            Builtin::ALL
+                .into_iter()
+                .filter(|b| DISPOSAL.get() || !b.is_disposal())
+                .map(Builtin::name),
+        )
         .chain(WellKnown::ALL.map(WellKnown::description))
 }
 
@@ -6311,6 +6368,51 @@ mod tests {
             assert!(builtin.is_disposal());
             assert!(registry.iter().all(|e| e.value != Value::Method(builtin)));
         }
+    }
+
+    #[test]
+    fn closed_disposal_gate_leaves_the_disposal_objects_out() {
+        // DESIGN.md §7.10.5: behind the closed gate the image holds no
+        // `%SuppressedError%`, prototype or stack intrinsic, no entry on or
+        // naming one, and none of their names; the iterator dispose methods
+        // stay (their symbol keys are listable) and every offset stays inside
+        // the smaller image.
+        let open_size = image_size();
+        let open_strings: Vec<&str> = strings().collect();
+        let closed = DisposalScope::enter(false);
+        assert!(intrinsics().all(|i| !i.is_disposal()));
+        let registry = registry();
+        assert!(registry.iter().all(|e| {
+            !e.intrinsic.is_disposal()
+                && !matches!(e.value, Value::Intrinsic(intrinsic) if intrinsic.is_disposal())
+        }));
+        let iterator_dispose = Builtin::Disposal(DisposalOp::IteratorDispose);
+        assert!(methods(&registry).any(|b| b == iterator_dispose));
+        assert!(methods(&registry).all(|b| {
+            !matches!(b, Builtin::Disposal(DisposalOp::Stack { .. }))
+                && b != Builtin::Ctor(BuiltinCtor::Error(ErrorKind::SuppressedError))
+        }));
+        let size = image_size();
+        assert!(size < open_size, "{size} < {open_size}");
+        let closed_strings: Vec<&str> = strings().collect();
+        for text in [
+            "DisposableStack",
+            "AsyncDisposableStack",
+            "SuppressedError",
+            "disposeAsync",
+            "get disposed",
+            "adopt",
+        ] {
+            assert!(open_strings.contains(&text), "{text}");
+            assert!(!closed_strings.contains(&text), "{text}");
+        }
+        let image = image(4096, 9, &offsets());
+        assert_eq!(i32::try_from(image.len()).ok(), Some(size));
+        for intrinsic in intrinsics() {
+            assert!(intrinsic_offset(&registry, intrinsic).cast_signed() < size);
+        }
+        drop(closed);
+        assert_eq!(image_size(), open_size, "the scope restores the full image");
     }
 
     #[test]

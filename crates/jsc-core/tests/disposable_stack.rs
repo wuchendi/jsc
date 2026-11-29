@@ -348,24 +348,62 @@ fn a_thousand_entries_moved_then_disposed_gc_stress() {
     );
 }
 
+/// `disposeAsync()` over allocating async disposers and a throwing one:
+/// every await and reaction boundary of the state machine allocates. The
+/// disposers are created by a plain function, so each closes over its own
+/// `i` (a generator or async body's loop does not copy a captured `let` per
+/// iteration yet).
 #[test]
 fn dispose_async_allocating_disposers_gc_stress() {
     assert_same_under_gc_stress(
-        "async function main() {
+        "function add(s, out, i) {
+           s.defer(async () => {
+             const junk = [];
+             for (let j = 0; j < 10; j++) junk.push({ j, s: String(j) });
+             out.push('a' + i);
+           });
+         }
+         async function main() {
            const s = new AsyncDisposableStack();
            const out = [];
-           for (let i = 0; i < 20; i++) {
-             s.defer(async () => {
-               const junk = [];
-               for (let j = 0; j < 10; j++) junk.push({ j, s: String(j) });
-               out.push('a' + i);
-             });
-           }
+           for (let i = 0; i < 20; i++) add(s, out, i);
            s.defer(() => { throw new Error('e'.repeat(4)); });
            try { await s.disposeAsync(); } catch (e) { console.log(e.message); }
            console.log(out.length, out[0], out[19]);
          }
          main();",
         "eeee\n20 a19 a0\n",
+    );
+}
+
+/// `disposeAsync()` whose disposers await before allocating and reject: the
+/// `Reject` step builds a `SuppressedError` chain over the error so far at
+/// every reaction, with the state block, the record array and the result
+/// promise reachable only from the reactions.
+#[test]
+fn dispose_async_rejecting_disposers_gc_stress() {
+    assert_same_under_gc_stress(
+        "function add(s, i) {
+           s.defer(async () => {
+             await null;
+             const junk = [];
+             for (let j = 0; j < 8; j++) junk.push([j, 'r' + j]);
+             if (i % 2) throw new Error('r' + i + junk.length);
+           });
+         }
+         async function main() {
+           const s = new AsyncDisposableStack();
+           for (let i = 0; i < 6; i++) add(s, i);
+           s.use({ [Symbol.asyncDispose]: async () => { await null; return { big: new Array(16).fill(0) }; } });
+           try { await s.disposeAsync(); } catch (e) {
+             const seen = [];
+             let cur = e;
+             while (cur instanceof SuppressedError) { seen.push(cur.error.message); cur = cur.suppressed; }
+             seen.push(cur.message);
+             console.log(seen.join(), s.disposed);
+           }
+         }
+         main();",
+        "r18,r38,r58 true\n",
     );
 }
