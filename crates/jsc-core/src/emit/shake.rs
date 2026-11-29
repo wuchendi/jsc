@@ -15,6 +15,13 @@
 //!   internal ones), and every callable intrinsic so installed or on the
 //!   prototype chain of a kept one.
 //!
+//! The builtins installed on `%RegExp%` and `%RegExp.prototype%` follow
+//! the holder rule (design/regexp.md §3.8): their entries count (by key,
+//! symbol or accessor) only once the holder itself is held — the global
+//! `RegExp` is looked up, a kept body names the holder (literal lowering,
+//! `RegExpAlloc`), or the program is left whole — so a program that cannot
+//! create a `RegExp` keeps no engine code (DESIGN.md §6.4).
+//!
 //! In a program that cannot reach binary data (`Helpers::has_binary` false)
 //! none of these realm rules applies to a binary-data builtin or to an entry
 //! of, or naming, a binary-data constructor or prototype ([`Entry::is_binary`]):
@@ -342,6 +349,13 @@ pub(super) fn shake(
     // Without binary data no binary realm entry or builtin is a root.
     let binary = helpers.has_binary();
     let live = |entry: &Entry| binary || !entry.is_binary();
+    // The holder rule's entries (design/regexp.md §3.8).
+    let held = |entry: &Entry| {
+        matches!(
+            entry.intrinsic,
+            Intrinsic::RegExp | Intrinsic::RegExpPrototype
+        )
+    };
     let mut shaker = Shaker {
         bodies,
         uses,
@@ -358,21 +372,22 @@ pub(super) fn shake(
     for function in [settlers, settlers + 1, helpers.start()] {
         shaker.keep(function);
     }
-    // The builtins no string key installs.
+    // The builtins no string key installs (the `RegExp` ones all live on a
+    // holder, below).
     for builtin in Builtin::ALL {
         let named = registry
             .iter()
             .any(|entry| matches!(entry.key, Key::Str(_)) && entry.value == Value::Method(builtin))
             || realm::intrinsics().any(|intrinsic| intrinsic.call() == Some(builtin));
-        if !named && (binary || !builtin.is_binary()) {
+        if !named && (binary || !builtin.is_binary()) && !builtin.is_regexp() {
             shaker.keep_builtin(builtin);
         }
     }
+    let unconditional = |entry: &Entry| {
+        matches!(entry.key, Key::Symbol(_)) || matches!(entry.value, Value::Accessor { .. })
+    };
     for entry in &registry {
-        if live(entry)
-            && (matches!(entry.key, Key::Symbol(_))
-                || matches!(entry.value, Value::Accessor { .. }))
-        {
+        if live(entry) && !held(entry) && unconditional(entry) {
             shaker.obtain_value(entry.value);
         }
     }
@@ -380,11 +395,23 @@ pub(super) fn shake(
     loop {
         shaker.drain();
         for entry in &registry {
+            if !live(entry) {
+                continue;
+            }
+            // A holder's entries count once the holder is held.
+            if held(entry) {
+                if !shaker.intrinsics.contains(&entry.intrinsic) {
+                    continue;
+                }
+                if unconditional(entry) {
+                    shaker.obtain_value(entry.value);
+                    continue;
+                }
+            }
             let Key::Str(key) = entry.key else { continue };
-            if live(entry)
-                && strings
-                    .peek(key)
-                    .is_some_and(|offset| shaker.strings.contains(&offset))
+            if strings
+                .peek(key)
+                .is_some_and(|offset| shaker.strings.contains(&offset))
             {
                 shaker.obtain_value(entry.value);
             }

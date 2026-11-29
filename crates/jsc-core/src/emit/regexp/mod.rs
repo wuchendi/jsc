@@ -205,8 +205,8 @@ pub(super) fn strings() -> impl Iterator<Item = &'static str> {
 }
 
 /// The wasm signatures of the engine's helpers, in [`emit_helpers`] order.
-pub(super) const TYPES: [(&[ValType], &[ValType]); 7] = {
-    use ValType::I32;
+pub(super) const TYPES: [(&[ValType], &[ValType]); 13] = {
+    use ValType::{I32, I64};
     [
         (&[I32, I32], &[I32]),           // __rx_compile(src, flags) -> prog | 0
         (&[I32], &[I32]),                // __rx_flags(flags) -> bits | -1
@@ -215,6 +215,12 @@ pub(super) const TYPES: [(&[ValType], &[ValType]); 7] = {
         (&[I32, I32, I32], &[I32]),      // __rx_class_has(prog, class, cp) -> bool
         (&[], &[I32]),                   // __rx_load_fold() -> base | 0
         (&[I32, I32], &[I32]),           // __rx_validate(src, bits) -> 0 | key | 1
+        (&[I64], &[I64]),                // __rx_alloc(proto) -> RegExp
+        (&[I64, I64, I64], &[I64]),      // __rx_init(r, pattern, flags) -> r
+        (&[I64, I64], &[I64]),           // __rx_exec(r, s) -> array | null
+        (&[I64, I64], &[I64]),           // __rx_exec_generic(r, s) -> object | null
+        (&[I32, I32, I32], &[I64]),      // __rx_literal(cell, src, flags) -> RegExp
+        (&[I32], &[I32]),                // __rx_escape(src) -> string
     ]
 };
 
@@ -263,6 +269,41 @@ impl Helpers<'_> {
     fn rx_validate(self) -> u32 {
         self.rx_compile() + 6
     }
+    /// `__rx_alloc(proto) -> RegExp` (`RegExpAlloc`, design/regexp.md §3.2):
+    /// a fresh `CLASS_REGEXP` object over `proto` whose own `lastIndex`
+    /// (writable, non-enumerable, non-configurable) is `0`, program `0`;
+    /// `emit/builtins/regexp.rs`.
+    pub(super) fn rx_alloc(self) -> u32 {
+        self.rx_compile() + 7
+    }
+    /// `__rx_init(r, pattern, flags) -> r` (`RegExpInitialize`): `ToString`
+    /// of each (`undefined` is `""`), then `__rx_compile`; a throw leaves
+    /// the error pending (and `undefined`).
+    pub(super) fn rx_init(self) -> u32 {
+        self.rx_compile() + 8
+    }
+    /// `__rx_exec(r, s) -> array | null` (`RegExpBuiltinExec`, design §5.2)
+    /// of the `RegExp` `r` on the string jsval `s`.
+    pub(super) fn rx_exec(self) -> u32 {
+        self.rx_compile() + 9
+    }
+    /// `__rx_exec_generic(r, s) -> object | null` (`RegExpExec`, design
+    /// §6.3): a callable `exec` of the object `r` is called, else
+    /// `RegExpBuiltinExec`.
+    pub(super) fn rx_exec_generic(self) -> u32 {
+        self.rx_compile() + 10
+    }
+    /// `__rx_literal(cell, src, flags) -> RegExp` (design §3.5): a fresh
+    /// `RegExp` over the program the module cell `cell` caches (compiled
+    /// on the first evaluation) and the static strings `src` / `flags`.
+    pub(super) fn rx_literal(self) -> u32 {
+        self.rx_compile() + 11
+    }
+    /// `__rx_escape(src) -> string` (`EscapeRegExpPattern`, design §6.4):
+    /// the `source` text of the pattern string `src`.
+    pub(super) fn rx_escape(self) -> u32 {
+        self.rx_compile() + 12
+    }
 }
 
 /// Every helper body, in [`TYPES`] order.
@@ -279,6 +320,12 @@ pub(super) fn emit_helpers(
         vm::emit_class_has(leaves),
         data::emit_load_fold(helpers, leaves),
         validate::emit_validate(strings, helpers, leaves),
+        super::builtins::emit_rx_alloc(strings, helpers, leaves),
+        super::builtins::emit_rx_init(strings, helpers, leaves),
+        super::builtins::emit_rx_exec(strings, helpers, leaves),
+        super::builtins::emit_rx_exec_generic(strings, helpers, leaves),
+        super::builtins::emit_rx_literal(helpers, leaves),
+        super::builtins::emit_rx_escape(strings, helpers, leaves),
     ]
 }
 

@@ -544,7 +544,7 @@ const NULLISH_ERROR_STRS: [&str; 9] = [
 
 /// The `(prefix, suffix)` fragments `__prop_throw` wraps around `String(key)`
 /// for each keyed `TypeError` mode, indexed by mode.
-const PROP_KEYED_MSGS: [(i32, &str, &str); 35] = [
+const PROP_KEYED_MSGS: [(i32, &str, &str); 38] = [
     (
         PROP_THROW_READ_ONLY,
         "Cannot assign to read only property '",
@@ -696,6 +696,21 @@ const PROP_KEYED_MSGS: [(i32, &str, &str); 35] = [
         "Cannot freeze array buffer views with elements",
         "",
     ),
+    (
+        PROP_THROW_RX_METHOD,
+        "Method RegExp.prototype.",
+        " called on incompatible receiver",
+    ),
+    (
+        PROP_THROW_RX_GETTER,
+        "RegExp.prototype.",
+        " getter called on incompatible receiver",
+    ),
+    (
+        PROP_THROW_RX_EXEC_RESULT,
+        "exec result must be an object or null",
+        "",
+    ),
 ];
 /// The `.message` and `.stack` of the `RangeError` `__array_set_length` raises
 /// for a `length` write whose value is not a valid array length.
@@ -829,6 +844,29 @@ const PROP_THROW_TA_SEAL: i32 = 47;
 /// `__prop_throw`'s `mode` argument: `Object.freeze` of a typed array with
 /// elements (the `key` is the empty string).
 const PROP_THROW_TA_FREEZE: i32 = 48;
+/// `__prop_throw`'s `mode` argument: a `RegExp.prototype` method (the `key`,
+/// its name: `exec`, `test`, `toString`) on an incompatible receiver
+/// (design/regexp.md §6.3, §6.4). Modes `52..=59` belong to the `RegExp`
+/// workstream (`49..=51` stay unused): `52` this, `53`
+/// [`PROP_THROW_RX_GETTER`], `54` [`PROP_THROW_RX_EXEC_RESULT`], `55..=59`
+/// reserved for the later `RegExp` stages. Their fragments are interned only
+/// in a program that can create a `RegExp` ([`Helpers::regexp`]), by
+/// `builtins::regexp_strings`.
+const PROP_THROW_RX_METHOD: i32 = 52;
+/// `__prop_throw`'s `mode` argument: a `RegExp.prototype` getter (the `key`,
+/// its property name: `flags`, `source`, `global`, ..) on a receiver that is
+/// neither a `RegExp` nor (for `source` and the flag getters)
+/// `%RegExp.prototype%`.
+const PROP_THROW_RX_GETTER: i32 = 53;
+/// `__prop_throw`'s `mode` argument: a user `exec` (`RegExpExec`) whose
+/// result is neither an object nor `null` (the `key` is the empty string).
+const PROP_THROW_RX_EXEC_RESULT: i32 = 54;
+
+/// Whether `mode` is one of the `RegExp` workstream's `__prop_throw` modes
+/// (`52..=59`).
+const fn is_regexp_prop_mode(mode: i32) -> bool {
+    52 <= mode && mode <= 59
+}
 /// The fragment `__private_in` splices between `#x` and `String(o)`.
 const PRIVATE_IN_MID: &str = "' in ";
 
@@ -1031,6 +1069,20 @@ enum BigIntGate {
     /// No `BigInt` can exist.
     Closed,
     /// A `BigInt` may exist.
+    Open,
+}
+
+/// The design/regexp.md §3.8 reachability gate: whether the program can
+/// create a `RegExp` — a regular expression literal, the name `RegExp` (an
+/// identifier, a member or property name, a string) or the global object.
+/// When closed, the `RegExp` builtins are `unreachable` stubs, the collector
+/// and the renderer carry no `CLASS_REGEXP` arm and no engine string is
+/// interned.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RegExpGate {
+    /// No `RegExp` can exist.
+    Closed,
+    /// A `RegExp` may exist.
     Open,
 }
 
@@ -1240,6 +1292,9 @@ struct Helpers<'a> {
     /// Whether the program can produce a `BigInt` (DESIGN.md §6.10.9
     /// reachability gate; see [`Helpers::bigints`]).
     bigint_gate: BigIntGate,
+    /// Whether the program can create a `RegExp` (design/regexp.md §3.8
+    /// reachability gate; see [`Helpers::regexp`]).
+    regexp_gate: RegExpGate,
     /// Base address of the Unicode tables (see [`unicode`]).
     unicode: i32,
     /// Base address of the `__fn_info` table (see [`FnLayout`]). The static
@@ -1514,6 +1569,12 @@ impl Helpers<'_> {
     /// reachability gate, [`Self::bigint_gate`]).
     fn bigints(self) -> bool {
         self.bigint_gate == BigIntGate::Open
+    }
+
+    /// Whether the program can create a `RegExp` (design/regexp.md §3.8
+    /// reachability gate, [`Self::regexp_gate`]).
+    fn regexp(self) -> bool {
+        self.regexp_gate == RegExpGate::Open
     }
 
     /// `__ab_alloc(size) -> block | 0` (see [`binary`]).

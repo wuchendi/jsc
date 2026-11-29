@@ -1517,12 +1517,21 @@ fn emit_trace(helpers: Helpers<'_>, leaves: &LeafSet) -> Function {
     jsval(&mut f, 56);
     jsval(&mut f, 64);
     jsval(&mut f, 72);
-    wasm!(f;
-        End,
-        End,
-        End,
-        End,
-    );
+    wasm!(f; End, End);
+    // A `RegExp` (design/regexp.md §3.7): `[[OriginalSource]]`,
+    // `[[OriginalFlags]]` and the program block (a `TYPE_RAW` leaf). Only a
+    // program that can create one carries the arm.
+    if helpers.regexp() {
+        wasm!(f;
+            LocalGet(ty), I32Const(i32::from(abi::CLASS_REGEXP)), I32Eq,
+            If(BlockType::Empty),
+        );
+        jsval(&mut f, abi::REGEXP_SOURCE_OFFSET);
+        jsval(&mut f, abi::REGEXP_FLAGS_OFFSET);
+        raw(&mut f, abi::REGEXP_PROGRAM_OFFSET);
+        wasm!(f; End);
+    }
+    wasm!(f; End, End);
     finish_builder(f)
 }
 
