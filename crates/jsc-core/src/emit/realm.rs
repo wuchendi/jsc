@@ -5284,7 +5284,10 @@ mod tests {
         let all: Vec<Intrinsic> = intrinsics().collect();
         let ctor = Intrinsic::Ctor(BuiltinCtor::DataView);
         let proto = Intrinsic::Prototype(BuiltinCtor::DataView);
-        let binary = all.len() - 3 - 2 * BINARY_CTORS.len();
+        let binary = all
+            .iter()
+            .position(|i| *i == Intrinsic::Ctor(BuiltinCtor::ArrayBuffer))
+            .unwrap_or(all.len());
         assert_eq!(
             all[binary..binary + 4],
             [

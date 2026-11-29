@@ -96,7 +96,7 @@ const REPLACE_KEY: &str = "@@replace";
 const SPLIT_KEY: &str = "@@split";
 
 /// The rendered head of a `RegExp` String Iterator (design/regexp.md §6.6).
-pub(in crate::emit) const RENDER_HEAD: &str = "Object [`RegExp` String Iterator] ";
+pub(in crate::emit) const RENDER_HEAD: &str = "Object [RegExp String Iterator] ";
 
 /// The static strings of both parts, interned with the `RegExp` ones (only
 /// in a program that can create a `RegExp`).
