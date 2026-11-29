@@ -164,6 +164,28 @@ pub(crate) const CLASS_BIGINT: u8 = 9;
 /// eight flag bits @[`REGEXP_BITS_OFFSET`].
 pub(crate) const CLASS_REGEXP: u8 = 10;
 
+/// [`TYPE_OBJECT`] `class` byte: a `DisposableStack` or `AsyncDisposableStack`
+/// instance (DESIGN.md §7.10.4), a [`DSTACK_BLOCK_SIZE`]-byte block: the
+/// `[[DisposeCapability]]` jsval @[`DSTACK_CAP_OFFSET`] (`undefined` while
+/// empty, else an internal array of dispose records) and the `u32` state
+/// @[`DSTACK_STATE_OFFSET`] ([`DSTACK_DISPOSED`], [`DSTACK_ASYNC`]).
+pub(crate) const CLASS_DISPOSABLE_STACK: u8 = 11;
+
+/// Offset of a stack's `[[DisposeCapability]]` jsval.
+pub(crate) const DSTACK_CAP_OFFSET: u32 = OBJ_PREFIX_SIZE;
+
+/// Offset of a stack's `u32` state bits.
+pub(crate) const DSTACK_STATE_OFFSET: u32 = OBJ_PREFIX_SIZE + 8;
+
+/// Byte size of a stack block (the last `u32` is reserved).
+pub(crate) const DSTACK_BLOCK_SIZE: u32 = OBJ_PREFIX_SIZE + 16;
+
+/// State bit: `[[DisposableState]]` is `disposed`.
+pub(crate) const DSTACK_DISPOSED: i32 = 1;
+
+/// State bit: an `AsyncDisposableStack` (else a `DisposableStack`).
+pub(crate) const DSTACK_ASYNC: i32 = 2;
+
 /// Offset of a `RegExp` instance's `[[OriginalSource]]` string jsval.
 pub(crate) const REGEXP_SOURCE_OFFSET: u32 = OBJ_PREFIX_SIZE;
 

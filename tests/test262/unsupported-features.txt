@@ -35,7 +35,6 @@ IsHTMLDDA
 # Not implemented by design or not yet attempted
 tail-call-optimization
 decorators
-explicit-resource-management
 
 # Module loading extensions (jsc compiles a single script; no import())
 dynamic-import
