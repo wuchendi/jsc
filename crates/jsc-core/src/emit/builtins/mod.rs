@@ -46,6 +46,7 @@ mod proxy;
 mod reflect;
 mod regexp;
 mod regexp_symbols;
+mod set_methods;
 mod string;
 mod symbol;
 mod typed_array;
@@ -112,6 +113,7 @@ pub(super) fn fragments(k: u32, binary: bool) -> Vec<IrNode> {
     let mut nodes = array::fragments(k);
     nodes.extend(function::fragments(k));
     nodes.extend(map_set::fragments(k));
+    nodes.extend(set_methods::fragments());
     nodes.extend(promise::fragments(k));
     nodes.extend(generator::fragments(k));
     nodes.extend(generator::async_fragments(k));
@@ -361,6 +363,7 @@ pub(super) fn strings(binary: bool, bigints: bool) -> impl Iterator<Item = &'sta
         .chain(number::STRINGS)
         .chain(number::SUM_STRINGS)
         .chain(map_set::strings())
+        .chain(set_methods::strings())
         .chain(weak::strings())
         .chain(promise::strings())
         .chain(generator::strings())
@@ -536,7 +539,8 @@ fn emit_builtin_body(
         | Builtin::IsArray
         | Builtin::DateNow => emit_fragment(builtin, f, frame, strings, helpers),
         // `WeakOp`, `WeakCell`, `ArrayBuffer`, `DataView`, `TypedArray`, `Proxy`,
-        // `Reflect`, `Base64`, `Uri`, `Error.prototype.toString`, `Error.isError`.
+        // `Reflect`, `Base64`, `Uri`, `SetMethod`, `Error.prototype.toString`,
+        // `Error.isError`.
         _ => emit_handle_family(builtin, f, frame, strings, helpers),
     }
 }
@@ -545,7 +549,8 @@ fn emit_builtin_body(
 /// ([`array_buffer::emit`]), `DataView` ([`data_view::emit`]), typed-array
 /// ([`typed_array::emit`]) or `Proxy` ([`proxy::emit`]) builtin into `f`
 /// (the families with a type byte of their own), a `Reflect` function
-/// ([`reflect::emit`]), or an `Error` method ([`error::emit`]).
+/// ([`reflect::emit`]), a `Set` set method ([`set_methods::emit`]), or an
+/// `Error` method ([`error::emit`]).
 fn emit_handle_family(
     builtin: Builtin,
     f: &mut FnBuilder<'_>,
@@ -568,6 +573,7 @@ fn emit_handle_family(
         Builtin::Base64(op) => base64::emit(op, f, frame, strings, helpers),
         Builtin::RegExp(op) => regexp::emit(op, f, frame, strings, helpers),
         Builtin::Uri(op) => uri::emit(op, f, frame, strings, helpers),
+        Builtin::SetMethod(op) => set_methods::emit(op, f, frame, strings, helpers),
         _ => weak::emit(builtin, f, frame, strings, helpers),
     }
 }
