@@ -388,3 +388,19 @@ fn raw_json_under_gc_stress() {
         "141 true 49\n",
     );
 }
+
+#[test]
+fn raw_json_property_values_under_gc_stress() {
+    assert_same_under_gc_stress(
+        "console.log(JSON.stringify({ 42: JSON.rawJSON(37) })); \
+         console.log(JSON.stringify({ 7: JSON.rawJSON('1e1000'), ['k' + 1]: JSON.rawJSON(String(12)) })); \
+         console.log(JSON.stringify({ x: { 0: JSON.rawJSON(1), y: [JSON.rawJSON('\"s\"'), { 9: JSON.rawJSON(2) }] } })); \
+         console.log(JSON.stringify([{ 1: JSON.rawJSON(3) }, JSON.rawJSON(null)], null, 1).split(String.fromCharCode(10)).join('|')); \
+         console.log(JSON.stringify({ a: 1, 5: 2 }, (k, v) => k === '5' ? JSON.rawJSON(String(55)) : v))",
+        "{\"42\":37}\n\
+         {\"7\":1e1000,\"k1\":12}\n\
+         {\"x\":{\"0\":1,\"y\":[\"s\",{\"9\":2}]}}\n\
+         [| {|  \"1\": 3| },| null|]\n\
+         {\"5\":55,\"a\":1}\n",
+    );
+}
