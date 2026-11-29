@@ -11,8 +11,7 @@
 //! iterative [`Parser::parse_class_set_expression`]: both keep an explicit
 //! stack, so pattern nesting never recurses on the compiler's stack.
 //!
-//! Constructs of later stages (the `d` and `v` flags, property escapes,
-//! modifiers) are parsed and
+//! Constructs of later stages (the `v` flag, property escapes) are parsed and
 //! checked in full, then refused with a "not supported yet" issue, unless the
 //! pattern also has a real syntax error, which wins.
 
@@ -109,9 +108,6 @@ pub fn parse(pattern: &[u32], flags: &str) -> Result<PatternInfo, SyntaxIssue> {
     let bits = parse_flags(flags)?;
     let unicode = bits & (FLAG_U | FLAG_V) != 0;
     let mut parser = Parser::new(normalize(pattern, unicode), unicode, bits & FLAG_V != 0);
-    if bits & FLAG_D != 0 {
-        parser.not_supported(SyntaxIssue::UnsupportedHasIndices);
-    }
     if bits & FLAG_V != 0 {
         parser.not_supported(SyntaxIssue::UnsupportedUnicodeSets);
     }
@@ -651,7 +647,6 @@ impl Parser {
         if !self.eat(':') {
             return Err(SyntaxIssue::InvalidGroup);
         }
-        self.not_supported(SyntaxIssue::UnsupportedModifiers);
         Ok(())
     }
 

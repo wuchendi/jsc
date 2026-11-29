@@ -6,7 +6,7 @@
 //! X2: the Symbol methods over `RegExpExec` (`@@replace` with the shared
 //! `GetSubstitution`) and the `RegExp` String Iterator; stage X3: lookbehind
 //! (backward matching), named and duplicate named groups, `groups` and
-//! `$<name>`.
+//! `$<name>`, modifiers `(?ims-ims:…)` and `hasIndices` (`indices`).
 #![allow(clippy::expect_used)]
 
 mod common;
@@ -1073,5 +1073,69 @@ fn computed_key_string_methods_run_the_engine() {
            JSON.stringify([r.index, r[0], [..."xaya"[a]("a")].map((x) => x.index),
                            "xaya"[s]("y"), "xa"[s]("a+"), "a.b"[s]("."), "ab"[m]("z")])"#,
         r#"[1,"a",[1,3],2,1,0,null]"#,
+    );
+}
+
+/// With `d` the result gets `indices` after `groups`: a `[start, end]` pair
+/// per capture (`undefined` when unset) with its own `groups` of pairs
+/// (null-prototype, the names of `groups`) or `undefined` (§22.2.7.8).
+#[test]
+fn has_indices_pairs_and_groups() {
+    assert_string(
+        r#"const m = /a(?<Z>b)?(c)/d.exec("xxacz");
+           const ind = m.indices;
+           JSON.stringify([ind, Object.keys(m).join(","), Object.keys(ind).join(","),
+             Array.isArray(ind), Array.isArray(ind[0]), ind.length,
+             Object.getPrototypeOf(ind.groups) === null, "Z" in ind.groups,
+             ind.groups.Z === undefined, Object.getOwnPropertyDescriptor(m, "indices").enumerable])"#,
+        r#"[[[2,4],null,[3,4]],"0,1,2,index,input,groups,indices","0,1,2,groups",true,true,3,true,true,true,true]"#,
+    );
+    assert_string(
+        r#"const a = /(a)/d.exec("ba"), b = /a/.exec("a");
+           JSON.stringify([a.indices, "groups" in a.indices, a.indices.groups === undefined,
+             "indices" in b, /(?<n>.)(?<m>.)/d.exec("xyz").indices.groups,
+             /(?:(?<a>x)|(?<a>y))/d.exec("y").indices.groups.a,
+             /(.)x/du.exec("\u{1F600}x").indices, /(.)x/d.exec("\u{1F600}x").indices,
+             /(?<=(b))c/d.exec("abc").indices])"#,
+        r#"[[[1,2],[1,2]],true,true,false,{"n":[0,1],"m":[1,2]},[0,1],[[0,3],[0,2]],[[1,3],[1,2]],[[2,3],[1,2]]]"#,
+    );
+    assert_string(
+        r#"JSON.stringify([/a/d.hasIndices, /a/.hasIndices, /a/dgimsy.flags,
+             new RegExp("a", "yd").flags, new RegExp("a", "d").hasIndices, String(/a/dg),
+             "ab".match(/b/d).indices[0], [..."aXa".matchAll(/a/dg)].map((m) => m.indices[0]),
+             /b/dg.exec("abb").indices[0], /(x)?/d.exec("").indices])"#,
+        r#"[true,false,"dgimsy","dy",true,"/a/dg",[1,2],[[0,1],[2,3]],[1,2],[[0,0],null]]"#,
+    );
+}
+
+/// `(?ims-ims:…)` sets and clears `i` (also `m`, `s`) for its group only:
+/// literals, classes and backreferences inside it use the group's `i`
+/// (simple case folding under `u`), outside it the pattern's.
+#[test]
+fn modifiers_scope_ignore_case() {
+    assert_string(
+        r#"JSON.stringify([/(?i:a)b/.test("Ab"), /(?i:a)b/.test("AB"), /a(?-i:b)/i.test("Ab"),
+             /a(?-i:b)/i.test("AB"), /(?i:[a-c]+)/.exec("xBcA")[0], /(a)(?i:\1)/.test("aA"),
+             /(a)\1/.test("aA"), /(?i:\u017f)/u.test("S"), /\u017f/u.test("S"),
+             /(?i:(?-i:a)b)/.test("aB"), /(?i:(?-i:a)b)/.test("AB"), /(?<=(?i:a))b/.test("Ab"),
+             new RegExp("(?i:\u00e9)").test("\u00c9"), /(?m:^b)/.test("a\nb"), /^b/.test("a\nb"),
+             /(?s:.)/.test("\n"), /(?-s:.)/s.test("\n"), /(?i:\w)/u.test("\u017f"),
+             "aAb".replace(/(?i:a)+/, "-"), /(?i-ms:a.)/ms.test("A\n"), String(/(?i:a)/)])"#,
+        r#"[true,false,true,false,"BcA",true,false,true,false,true,false,true,true,true,false,true,false,true,"-b",false,"/(?i:a)/"]"#,
+    );
+}
+
+/// The bits a modifiers group sets end with the group, and backtracking out
+/// of it (or a lookaround around it) restores the enclosing bits.
+#[test]
+fn modifiers_restore_after_group() {
+    assert_string(
+        r#"JSON.stringify([/(?i:a)a/.test("AA"), /(?i:a)a/.test("Aa"),
+             /(?:(?i:a)z|a)b/.test("aB"), /(?:(?i:a)z|a)b/.test("ab"),
+             /(?!(?i:a)x)a/.test("A"), /(?!(?i:a)x)a/.test("a"), /(?=(?i:a))a/.test("A"),
+             /(?i:a)*b/.test("aAB"), /(?i:a)*b/.test("aAb"), /x(?m:$)|y$/.test("x\ny"),
+             /x(?m:$)|y$/.test("y\n"), /(?i:a)|b/.test("B"), /(?-i:a)A/i.test("aa"),
+             /(?:(?i:a)|b)+c/.exec("bAbC"), /(?:(?i:a)|b)+c/.exec("bAbc")[0]])"#,
+        r#"[false,true,false,true,false,true,false,false,true,true,false,false,true,null,"bAbc"]"#,
     );
 }

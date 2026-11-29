@@ -4,7 +4,7 @@
 //! [`SyntaxIssue`]. It mirrors `Parser` routine by routine (same order of
 //! checks, so the same issue wins): a real syntax error anywhere in the
 //! pattern wins over a construct of a later stage, and of those the first
-//! (the `d`, then the `v` flag, then pattern order) is reported. It builds
+//! (the `v` flag, then pattern order) is reported. It builds
 //! nothing; [`super::parse`] builds the nodes of a pattern it accepted.
 //!
 //! Its state lives in one scratch `TYPE_RAW` block: the alternatives (for
@@ -25,9 +25,7 @@ use super::super::{
 };
 use super::data::{id_continue, id_start};
 use super::parse::clamped;
-use super::{
-    Asm, FLAG_D, FLAG_U, FLAG_V, Input, RAW_DATA, alloc_raw, m32, read_char, unicode_in, unit,
-};
+use super::{Asm, FLAG_U, FLAG_V, Input, RAW_DATA, alloc_raw, m32, read_char, unicode_in, unit};
 use crate::regexp::SyntaxIssue;
 
 /// The result of `__rx_validate` when an exception (out of memory) is
@@ -164,7 +162,7 @@ pub(super) fn emit_validate(
     a.finish()
 }
 
-/// Mode, tables, scratch, and the `d` / `v` flags (recorded first).
+/// Mode, tables, scratch, and the `v` flag (recorded first).
 fn setup(a: &mut Asm<'_>, v: &Vx<'_>, pending: u32) {
     let l = &v.l;
     wasm!(a;
@@ -214,14 +212,9 @@ fn setup(a: &mut Asm<'_>, v: &Vx<'_>, pending: u32) {
         I32Const(0), LocalSet(l.nrefs), I32Const(0), LocalSet(l.npool), I32Const(0), LocalSet(l.nsets),
         I32Const(0), LocalSet(l.ndisj), I64Const(0), LocalSet(l.maxbr),
     );
-    for (flag, issue) in [
-        (FLAG_D, SyntaxIssue::UnsupportedHasIndices),
-        (FLAG_V, SyntaxIssue::UnsupportedUnicodeSets),
-    ] {
-        wasm!(a; LocalGet(l.bits), I32Const(flag), I32And, If(BlockType::Empty));
-        not_supported(a, v, issue);
-        wasm!(a; End);
-    }
+    wasm!(a; LocalGet(l.bits), I32Const(FLAG_V), I32And, If(BlockType::Empty));
+    not_supported(a, v, SyntaxIssue::UnsupportedUnicodeSets);
+    wasm!(a; End);
 }
 
 /// Return the `SyntaxError` `issue`.
@@ -787,7 +780,6 @@ fn modifiers(a: &mut Asm<'_>, v: &Vx<'_>) {
     eat(a, v, b':');
     wasm!(a; I32Eqz);
     raise_if(a, v, SyntaxIssue::InvalidGroup);
-    not_supported(a, v, SyntaxIssue::UnsupportedModifiers);
 }
 
 /// `DecimalDigits` at `pos` into `[start, end)` locals; push whether any.

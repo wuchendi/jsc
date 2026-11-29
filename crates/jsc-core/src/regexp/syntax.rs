@@ -103,14 +103,10 @@ issues! {
     /// must be escaped in a `v`-mode class.
     InvalidClassSetCharacter = "invalid-class-set-character" => "Invalid set character in character class",
 
-    /// The `d` flag (stage X3).
-    UnsupportedHasIndices = "unsupported-flag-d" => "the d flag (hasIndices) is not supported yet",
     /// The `v` flag (stage X4).
     UnsupportedUnicodeSets = "unsupported-flag-v" => "the v flag (unicodeSets) is not supported yet",
     /// `\p{…}` / `\P{…}` (stage X4).
     UnsupportedPropertyEscape = "unsupported-property-escape" => "Unicode property escapes are not supported yet",
-    /// `(?ims-ims:…)` (stage X3).
-    UnsupportedModifiers = "unsupported-modifiers" => "modifiers are not supported yet",
 }
 
 impl SyntaxIssue {
@@ -124,10 +120,7 @@ impl SyntaxIssue {
     pub const fn is_not_supported(self) -> bool {
         matches!(
             self,
-            Self::UnsupportedHasIndices
-                | Self::UnsupportedUnicodeSets
-                | Self::UnsupportedPropertyEscape
-                | Self::UnsupportedModifiers
+            Self::UnsupportedUnicodeSets | Self::UnsupportedPropertyEscape
         )
     }
 

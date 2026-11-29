@@ -24,7 +24,7 @@
 //!
 //! | offset | field |
 //! |---|---|
-//! | 8 | `bits`: the flags `i m s u v` ([`FLAG_I`] ..) plus [`BIT_UNICODE_MODE`] and [`BIT_IGNORE_CASE_UNICODE`] |
+//! | 8 | `bits`: the flags `i m s u v` ([`FLAG_I`] ..) plus [`BIT_UNICODE_MODE`] and [`BIT_IGNORE_CASE_UNICODE`]: the bits at the pattern start (a modifiers group changes `i m s` with [`OP_MOD`]) |
 //! | 12 | `ncap`: capturing groups + 1 |
 //! | 16 | `nregs`: loop counter and progress registers |
 //! | 20 | `names`: offset of the group-name table, `0` without named groups |
@@ -54,7 +54,7 @@
 //! | opcode | operands | meaning |
 //! |---|---|---|
 //! | [`OP_MATCH`] | — | success |
-//! | [`OP_CHAR`] | `c` | one character equal to `c` (canonicalized under `i`) |
+//! | [`OP_CHAR`] | `c` | one character equal to `c` (canonicalized under the current `i`) |
 //! | [`OP_ANY`] / [`OP_ANY_ALL`] | `0` | any character but a line terminator / any character (`s`) |
 //! | [`OP_CLASS`] / [`OP_NCLASS`] | `class` | class membership / its negation |
 //! | [`OP_BOL`] / [`OP_EOL`] | — | `^` / `$` (with `m`: also after / before a line terminator) |
@@ -71,6 +71,7 @@
 //! | [`OP_POS_SET`] | `reg` | register = position (trailed): an iteration's start |
 //! | [`OP_PROGRESS`] | `count`, `start`, `min`, `loop` | the empty check (fail when an iteration past `min` consumed nothing), then count + 1 and back to `loop` |
 //! | [`OP_STAR`] / [`OP_STAR_LAZY`] | `min`, `max`, `atom`, `arg` | a quantified single-character atom (`CHAR` / `ANY` / `ANY_ALL` / `CLASS` / `NCLASS`): one backtrack entry for the whole loop |
+//! | [`OP_MOD`] | `bits` | the `i` / `m` / `s` bits ([`FLAG_I`] ..) plus [`BIT_IGNORE_CASE_UNICODE`] from here on (trailed): a modifiers group's entry, and its exit with the enclosing bits |
 //!
 //! Registers live in the capture block after the capture slots, so an
 //! operand `reg` is a slot index too. Quantifier bounds saturate at
@@ -169,8 +170,9 @@ pub(super) const OP_POS_SET: i32 = 21;
 pub(super) const OP_PROGRESS: i32 = 22;
 pub(super) const OP_STAR: i32 = 23;
 pub(super) const OP_STAR_LAZY: i32 = 24;
+pub(super) const OP_MOD: i32 = 25;
 /// The number of opcodes.
-const OP_COUNT: u32 = 25;
+const OP_COUNT: u32 = 26;
 /// The `dir` bit of an opcode word: the instruction reads backward.
 pub(super) const OP_BACKWARD: i32 = 0x100;
 /// The opcode bits of an opcode word.

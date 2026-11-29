@@ -65,8 +65,18 @@ pub(super) const N_WORDB: i32 = 7;
 pub(super) const N_NWORDB: i32 = 8;
 /// A capturing group: `b` its first alternative, `c` its number.
 pub(super) const N_GROUP: i32 = 9;
-/// `(?:…)`: `b` its first alternative.
+/// `(?:…)` or modifiers `(?ims-ims:…)`: `b` its first alternative, `flags`
+/// the modifiers (`0` for `(?:`): the added [`MOD_I`] / [`MOD_M`] /
+/// [`MOD_S`] bits, the removed ones shifted left by [`MOD_REMOVE_SHIFT`].
 pub(super) const N_NCGROUP: i32 = 10;
+/// A modifiers bit of [`N_NCGROUP`] `flags`: `i`.
+pub(super) const MOD_I: i32 = 1;
+/// See [`MOD_I`]: `m`.
+pub(super) const MOD_M: i32 = 2;
+/// See [`MOD_I`]: `s`.
+pub(super) const MOD_S: i32 = 4;
+/// The shift of the removed modifiers in [`N_NCGROUP`] `flags`.
+pub(super) const MOD_REMOVE_SHIFT: i32 = 3;
 /// A lookaround: `b` its first alternative, `flags` [`LOOK_NEGATIVE`] |
 /// [`LOOK_BEHIND`].
 pub(super) const N_LOOK: i32 = 11;
@@ -673,8 +683,7 @@ fn named_reference(a: &mut Asm<'_>, cx: &Ctx<'_>) {
 }
 
 /// `(`: a capturing group, `(?<name>` (pass 1 recorded the name), `(?:`,
-/// `(?=`, `(?!`, `(?<=`, `(?<!`; valid modifiers are a later-stage
-/// construct.
+/// `(?=`, `(?!`, `(?<=`, `(?<!`, or modifiers `(?ims-ims:`.
 fn open_group(a: &mut Asm<'_>, cx: &Ctx<'_>) {
     let l = &cx.l;
     wasm!(a; I32Const(N_GROUP), LocalSet(l.k), I32Const(0), LocalSet(l.y));
@@ -748,8 +757,10 @@ fn open_group(a: &mut Asm<'_>, cx: &Ctx<'_>) {
     );
 }
 
-/// `(?` followed by anything else: valid modifiers `(?ims-ims:` are a
-/// later-stage construct; anything else is an invalid group.
+/// `(?` followed by anything else: modifiers `(?ims-ims:` open an
+/// [`N_NCGROUP`] whose `flags` are the added [`MOD_I`] .. bits and the
+/// removed ones shifted by [`MOD_REMOVE_SHIFT`] (`i` past the `:`);
+/// anything else is an invalid group.
 fn modifiers(a: &mut Asm<'_>, cx: &Ctx<'_>) {
     let l = &cx.l;
     // `y` the added flags, `z` the removed ones, `k` after the `-`, `t` at.
@@ -790,8 +801,12 @@ fn modifiers(a: &mut Asm<'_>, cx: &Ctx<'_>) {
         LocalGet(l.y), LocalGet(l.z), I32Or, I32Eqz, I32Or,
     );
     fail_if(a, cx, SyntaxIssue::InvalidGroup);
-    fail(a, cx, SyntaxIssue::UnsupportedModifiers);
-    wasm!(a; End);
+    wasm!(a;
+        LocalGet(l.z), I32Const(MOD_REMOVE_SHIFT), I32Shl, LocalGet(l.y), I32Or, LocalSet(l.y),
+        I32Const(N_NCGROUP), LocalSet(l.k),
+        LocalGet(l.n), I32Const(1), I32Add, LocalSet(l.i),
+        End,
+    );
 }
 
 /// `)`: close the innermost open group.

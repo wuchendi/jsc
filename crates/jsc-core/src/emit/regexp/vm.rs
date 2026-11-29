@@ -18,6 +18,10 @@
 //! An opcode's [`OP_BACKWARD`] bit (a lookbehind body) lands in `dir`: the
 //! reading instructions then take the character ending at `pos` and move
 //! left; a star entry rereads it from its instruction.
+//!
+//! The `i` / `m` / `s`-dependent state (`icase`, `multi`, `wext`) starts
+//! from the program's bits; [`OP_MOD`] replaces it and pushes a [`MODE`]
+//! entry with the previous bits, undone like an [`UNDO`] entry.
 
 use wasm_encoder::{BlockType, Function, Instruction, ValType};
 
@@ -27,8 +31,8 @@ use super::data::{FOLD_RECORD, fold_runs};
 use super::{
     Asm, BACKREF_LIST, BIT_IGNORE_CASE_UNICODE, BIT_UNICODE_MODE, COPY, ENTRY_SIZE, FLAG_I, FLAG_M,
     Input, OP_ANY, OP_ANY_ALL, OP_BACKREF, OP_BACKWARD, OP_BOL, OP_CHAR, OP_CLASS, OP_CLEAR,
-    OP_COUNT, OP_EOL, OP_JMP, OP_LOOK, OP_LOOK_END, OP_MASK, OP_MATCH, OP_NCLASS, OP_NWORDB,
-    OP_POS_SET, OP_PROGRESS, OP_REG_SET, OP_REPEAT, OP_REPEAT_LAZY, OP_SAVE, OP_SPLIT,
+    OP_COUNT, OP_EOL, OP_JMP, OP_LOOK, OP_LOOK_END, OP_MASK, OP_MATCH, OP_MOD, OP_NCLASS,
+    OP_NWORDB, OP_POS_SET, OP_PROGRESS, OP_REG_SET, OP_REPEAT, OP_REPEAT_LAZY, OP_SAVE, OP_SPLIT,
     OP_SPLIT_LAZY, OP_STAR, OP_STAR_LAZY, OP_WORDB, PROG_BITS, PROG_CODE, PROG_NCAP, PROG_NREGS,
     RAW_DATA, REGEXP_STACK_INITIAL, REGEXP_STACK_LIMIT, case_simple, is_line_terminator, m8, m32,
     m64, read_char, read_char_back, unicode_find, unit,
@@ -47,6 +51,8 @@ const LOOK_POS: i32 = 4;
 /// Entry kind: a negative lookaround's mark: resume at `pc` (after it) with
 /// position `pos` when its body fails.
 const LOOK_NEG: i32 = 5;
+/// Entry kind: restore the [`OP_MOD`] bits to `pos`.
+const MODE: i32 = 6;
 
 /// The `pc` / slot bits of an entry's first word.
 const PC_MASK: i32 = 0x0FFF_FFFF;
@@ -85,6 +91,7 @@ struct Vm {
     ch: u32,
     c2: u32,
     nxt: u32,
+    md: u32,
 }
 
 impl Vm {
@@ -116,10 +123,11 @@ enum Handler {
     Repeat,
     Progress,
     Star,
+    Mod,
 }
 
 impl Handler {
-    const ALL: [Handler; 16] = [
+    const ALL: [Handler; 17] = [
         Self::Match,
         Self::Step,
         Self::Bol,
@@ -136,6 +144,7 @@ impl Handler {
         Self::Repeat,
         Self::Progress,
         Self::Star,
+        Self::Mod,
     ];
 
     /// The handler of opcode `op`.
@@ -157,6 +166,7 @@ impl Handler {
             OP_REPEAT | OP_REPEAT_LAZY => Self::Repeat,
             OP_PROGRESS => Self::Progress,
             OP_STAR | OP_STAR_LAZY => Self::Star,
+            OP_MOD => Self::Mod,
             _ => return None,
         })
     }
@@ -207,6 +217,7 @@ pub(super) fn emit_match(helpers: Helpers<'_>, leaves: &LeafSet) -> Function {
         ch: raw(),
         c2: raw(),
         nxt: raw(),
+        md: raw(),
     };
     let mut a = Asm::new(f);
     init(&mut a, v);
@@ -524,7 +535,36 @@ fn emit_handler(a: &mut Asm<'_>, v: Vm, handler: Handler, labels: Labels, helper
         Handler::Repeat => emit_repeat(a, v, labels),
         Handler::Progress => emit_progress(a, v, labels),
         Handler::Star => emit_star(a, v, labels, helpers),
+        Handler::Mod => {
+            push(
+                a,
+                v,
+                first_word(MODE, |a| wasm!(a; I32Const(0))),
+                |a| {
+                    wasm!(a;
+                        I32Const(FLAG_I), I32Const(0), LocalGet(v.icase), Select,
+                        I32Const(FLAG_M), I32Const(0), LocalGet(v.multi), Select, I32Or,
+                        I32Const(BIT_IGNORE_CASE_UNICODE), I32Const(0), LocalGet(v.wext), Select,
+                        I32Or,
+                    );
+                },
+                |a| wasm!(a; I32Const(0)),
+            );
+            word(a, v, 1);
+            set_mode(a, v);
+            advance(a, v, 2, labels);
+        }
     }
+}
+
+/// `icase`, `multi`, `wext` from the [`OP_MOD`] bits on the stack.
+fn set_mode(a: &mut Asm<'_>, v: Vm) {
+    wasm!(a;
+        LocalTee(v.md), I32Const(FLAG_I), I32And, I32Const(0), I32Ne, LocalSet(v.icase),
+        LocalGet(v.md), I32Const(FLAG_M), I32And, I32Const(0), I32Ne, LocalSet(v.multi),
+        LocalGet(v.md), I32Const(BIT_IGNORE_CASE_UNICODE), I32And, I32Const(0), I32Ne,
+        LocalSet(v.wext),
+    );
 }
 
 /// `^` / `$`.
@@ -693,8 +733,8 @@ fn emit_look_end(a: &mut Asm<'_>, v: Vm, labels: Labels) {
     wasm!(a;
         End,
         LocalGet(v.t), I32Const(LOOK_POS), I32Eq, If(BlockType::Empty),
-        // Success: back to the mark's position; keep only the undo entries
-        // above it, moved down over it.
+        // Success: back to the mark's position; keep only the undo (and
+        // mode) entries above it, moved down over it.
         LocalGet(v.e), I32Load(m32(12)), LocalSet(v.pos),
         LocalGet(v.k), LocalSet(v.n),
         LocalGet(v.k), I32Const(1), I32Add, LocalSet(v.x),
@@ -705,7 +745,8 @@ fn emit_look_end(a: &mut Asm<'_>, v: Vm, labels: Labels) {
     a.br_if(done);
     entry_at(a, v, v.x);
     wasm!(a;
-        LocalGet(v.e), I32Load(m32(8)), I32Const(KIND_SHIFT), I32ShrU, I32Const(UNDO), I32Eq,
+        LocalGet(v.e), I32Load(m32(8)), I32Const(KIND_SHIFT), I32ShrU, LocalTee(v.y),
+        I32Const(UNDO), I32Eq, LocalGet(v.y), I32Const(MODE), I32Eq, I32Or,
         If(BlockType::Empty),
         LocalGet(v.stk), LocalGet(v.n), I32Const(ENTRY_SIZE), I32Mul, I32Add, LocalTee(v.y),
         LocalGet(v.e), I64Load(m64(8)), I64Store(m64(8)),
@@ -732,7 +773,7 @@ fn emit_look_end(a: &mut Asm<'_>, v: Vm, labels: Labels) {
     a.br(labels.fail);
 }
 
-/// Apply the entry at `e` when it is an undo entry.
+/// Apply the entry at `e` when it is an undo or mode entry.
 fn undo_entry(a: &mut Asm<'_>, v: Vm) {
     wasm!(a;
         LocalGet(v.e), I32Load(m32(8)), LocalTee(v.y), I32Const(KIND_SHIFT), I32ShrU,
@@ -740,7 +781,15 @@ fn undo_entry(a: &mut Asm<'_>, v: Vm) {
         LocalGet(v.y), I32Const(PC_MASK), I32And, LocalSet(v.y),
     );
     slot_addr(a, v, v.y);
-    wasm!(a; LocalGet(v.e), I32Load(m32(12)), I32Store(m32(8)), End);
+    wasm!(a;
+        LocalGet(v.e), I32Load(m32(12)), I32Store(m32(8)),
+        End,
+        LocalGet(v.e), I32Load(m32(8)), I32Const(KIND_SHIFT), I32ShrU, I32Const(MODE), I32Eq,
+        If(BlockType::Empty),
+        LocalGet(v.e), I32Load(m32(12)),
+    );
+    set_mode(a, v);
+    wasm!(a; End);
 }
 
 /// `REPEAT` / `REPEAT_LAZY reg min max exit`.
@@ -863,6 +912,11 @@ fn backtrack(a: &mut Asm<'_>, v: Vm, run: u32, helpers: Helpers<'_>) {
     wasm!(a; LocalGet(v.k), I32Const(UNDO), I32Eq, If(BlockType::Empty));
     slot_addr(a, v, v.x);
     wasm!(a; LocalGet(v.e), I32Load(m32(12)), I32Store(m32(8)));
+    a.br(again);
+    wasm!(a; End);
+    // MODE: restore the bits and keep popping.
+    wasm!(a; LocalGet(v.k), I32Const(MODE), I32Eq, If(BlockType::Empty), LocalGet(v.e), I32Load(m32(12)));
+    set_mode(a, v);
     a.br(again);
     wasm!(a; End);
     // STAR: give back one character, down to the minimum.
@@ -1465,6 +1519,48 @@ mod regexp_vm {
     }
 
     #[test]
+    fn modifiers_scope_and_restore() {
+        assert_eq!(exec("(?i:a)b", "", "Ab", 2), matched(&[0, 2]));
+        assert_eq!(exec("(?i:a)b", "", "AB", 2), Outcome::NoMatch);
+        assert_eq!(exec("a(?-i:b)", "i", "Ab", 2), matched(&[0, 2]));
+        assert_eq!(exec("a(?-i:b)", "i", "AB", 2), Outcome::NoMatch);
+        assert_eq!(exec("(?i:[a-z])", "", "Q", 2), matched(&[0, 1]));
+        assert_eq!(exec("(?i:x[^a-z])", "", "X1", 2), matched(&[0, 2]));
+        assert_eq!(exec("(?i:x[^a-z])", "", "XQ", 2), Outcome::NoMatch);
+        assert_eq!(exec("(a)(?i:\\1)", "", "aA", 4), matched(&[0, 2, 0, 1]));
+        assert_eq!(exec("(a)\\1", "", "aA", 4), Outcome::NoMatch);
+        assert_eq!(exec("(?i:a+)b", "", "aAAb", 2), matched(&[0, 4]));
+        assert_eq!(exec("(?m:^b)", "", "a\nb", 2), matched(&[2, 3]));
+        assert_eq!(exec("(?m:a$)|b$", "", "a\nb", 2), matched(&[0, 1]));
+        assert_eq!(exec("(?-m:^b)", "m", "a\nb", 2), Outcome::NoMatch);
+        assert_eq!(exec("(?s:.)", "", "\n", 2), matched(&[0, 1]));
+        assert_eq!(exec("(?s:a).", "", "a\n", 2), Outcome::NoMatch);
+        assert_eq!(exec("(?-s:.)", "s", "\n", 2), Outcome::NoMatch);
+        // Backtracking out of a group restores the enclosing bits.
+        assert_eq!(exec("(?:(?i:a)z|a)b", "", "aB", 2), Outcome::NoMatch);
+        assert_eq!(exec("(?:(?i:a)z|a)b", "", "ab", 2), matched(&[0, 2]));
+        assert_eq!(exec("(?!(?i:a)x)a", "", "a", 2), matched(&[0, 1]));
+        assert_eq!(exec("(?!(?i:a)x)a", "", "A", 2), Outcome::NoMatch);
+        assert_eq!(exec("(?=(?i:a))a", "", "A", 2), Outcome::NoMatch);
+        assert_eq!(exec("(?i:(?-i:a)b)", "", "aB", 2), matched(&[0, 2]));
+        assert_eq!(exec("(?i:(?-i:a)b)", "", "AB", 2), Outcome::NoMatch);
+        // Inside a lookbehind (compiled backward).
+        assert_eq!(exec("(?<=(?i:a)b)c", "", "Abc", 2), matched(&[2, 3]));
+        assert_eq!(exec("(?<=(?i:a)b)c", "", "ABc", 2), Outcome::NoMatch);
+        // `i` in `u` mode: simple case folding, the extended `\w` and `\b`.
+        assert_eq!(exec("(?i:\u{17f})", "u", "S", 2), matched(&[0, 1]));
+        assert_eq!(exec("\u{17f}", "u", "S", 2), Outcome::NoMatch);
+        assert_eq!(exec("(?i:\\w)", "u", "\u{17f}", 2), matched(&[0, 1]));
+        assert_eq!(exec("\\w", "u", "\u{17f}", 2), Outcome::NoMatch);
+        assert_eq!(exec("(?i:\\b)\u{17f}", "u", "\u{17f}", 2), matched(&[0, 1]));
+        assert_eq!(exec("\\b\u{17f}", "u", "\u{17f}", 2), Outcome::NoMatch);
+        assert_eq!(
+            exec("a(?i:\\B)\u{17f}", "u", "a\u{17f}", 2),
+            matched(&[0, 2])
+        );
+    }
+
+    #[test]
     fn canonicalize_non_unicode_keeps_non_ascii() {
         // U+017F uppercases to ASCII `S`, U+212A is its own uppercase: both
         // keep themselves without `u`.
@@ -1552,9 +1648,7 @@ mod regexp_vm {
             );
         };
         not_supported("\\p{L}", "u", SyntaxIssue::UnsupportedPropertyEscape);
-        not_supported("(?i:a)", "", SyntaxIssue::UnsupportedModifiers);
-        not_supported("a", "d", SyntaxIssue::UnsupportedHasIndices);
-        not_supported("(?<=a)", "dv", SyntaxIssue::UnsupportedHasIndices);
+        not_supported("(?i:a)", "dv", SyntaxIssue::UnsupportedUnicodeSets);
         not_supported("a", "v", SyntaxIssue::UnsupportedUnicodeSets);
         // Invalid patterns stay SyntaxErrors, whatever later-stage construct
         // they also hold, and whatever flag.
