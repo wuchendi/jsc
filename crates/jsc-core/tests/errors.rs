@@ -1506,3 +1506,72 @@ fn suppressed_error_reads_its_arguments_in_order() {
         "TypeError: Cannot convert a Symbol value to a string",
     );
 }
+
+// --- Error.isError ----------------------------------------------------------
+
+/// `Error.isError` is true for every object with `[[ErrorData]]`: native
+/// errors, `AggregateError`, engine-raised errors and subclass instances.
+#[test]
+fn is_error_true_for_every_error_kind_and_subclass() {
+    assert_bool(
+        "[new Error(), new TypeError(), new RangeError(), new ReferenceError(),
+          new SyntaxError(), new EvalError(), new URIError(), new AggregateError([]),
+          Error('x'), TypeError('y')].every((e) => Error.isError(e))",
+        true,
+    );
+    assert_bool(
+        "class MyError extends Error {}
+         class MyRange extends RangeError { constructor() { super('r'); } }
+         class MyAggregate extends AggregateError {}
+         Error.isError(new MyError()) && Error.isError(new MyRange())
+           && Error.isError(new MyAggregate([]))",
+        true,
+    );
+    assert_bool(
+        "let caught; try { null.x; } catch (e) { caught = e; } Error.isError(caught)",
+        true,
+    );
+}
+
+/// Fakes, proxies, constructors and primitives are not errors.
+#[test]
+fn is_error_false_for_fakes_proxies_and_primitives() {
+    assert_bool(
+        "const fake = { __proto__: Error.prototype, message: '', stack: new Error().stack };
+         [fake, Object.create(TypeError.prototype), new Proxy(new Error(), {}), {}, [],
+          function () {}, /a/, Error, TypeError, undefined, null, 1, 'e', true, 1n,
+          Symbol()].some((v) => Error.isError(v))",
+        false,
+    );
+    assert_bool("Error.isError()", false);
+}
+
+/// `Error.isError`'s descriptor, `length` and `name`; it is not a
+/// constructor, and the native error constructors inherit it.
+#[test]
+fn is_error_descriptor_length_name() {
+    assert_str(
+        "const d = Object.getOwnPropertyDescriptor(Error, 'isError');
+         [d.writable, d.enumerable, d.configurable, Error.isError.length, Error.isError.name].join(',')",
+        "true,false,true,1,isError",
+    );
+    assert_bool(
+        "try { new Error.isError(1); false } catch (e) { e instanceof TypeError }",
+        true,
+    );
+    assert_bool(
+        "TypeError.isError === Error.isError && !Object.hasOwn(TypeError, 'isError')",
+        true,
+    );
+}
+
+/// `Error.isError` in a program with no user accessor, and in one with a
+/// user getter returning the error.
+#[test]
+fn is_error_with_and_without_a_user_accessor() {
+    assert_bool("Error.isError(new RangeError('x'))", true);
+    assert_bool(
+        "const o = { get e() { return new TypeError('t'); } }; Error.isError(o.e) && !Error.isError(o)",
+        true,
+    );
+}

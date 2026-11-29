@@ -340,7 +340,7 @@ and the `Reflect` functions of §6.11), or, while the program can hold a
 proxy, reads the values under the own-key list of an object that may be one
 and hands them to user code (`shake::note_listed_values`: `Object.values` /
 `entries`, `Object.assign`, `CopyDataProperties`, `JSON.parse`'s reviver
-walk): either can reach a builtin by a name no body mentions. (An ordinary
+walk, `Promise.allKeyed` / `allSettledKeyed`): either can reach a builtin by a name no body mentions. (An ordinary
 object lists only enumerable keys and no builtin is enumerable unless a
 `defineProperty` above made it so; a proxy's `ownKeys` and
 `getOwnPropertyDescriptor` traps can list any key of its target as
@@ -1846,8 +1846,27 @@ configurable, not enumerable.
 
 **Global object.** Own properties: `globalThis`, `Infinity`, `NaN`,
 `undefined` (non-writable, non-enumerable, non-configurable), `Math`, `JSON`,
-`console`, every constructor above but `%TypedArray%`, `isNaN`, `isFinite`.
+`console`, every constructor above but `%TypedArray%`, `isNaN`, `isFinite`,
+`parseFloat`, `parseInt`, `decodeURI`, `decodeURIComponent`, `encodeURI`,
+`encodeURIComponent`.
 Top-level `this` is the global object.
+
+**Accessor gate.** The accessor dispatch of `__get` / `__set` (and the
+inline accessor arms) is compiled only when `Helpers::has_accessors` is
+true: `sections.rs::program_has_accessors` (the program builds an accessor,
+reads a size inline, holds a computed key, names a gated constructor, has
+an `IrNode::Str` in its name list, or meets any condition that leaves the
+module whole: `shake::dynamic_key`, `shake::runtime_key` or `holds_global`,
+under which a listed builtin is reachable by a name no body mentions, e.g.
+`s["uni" + "on"](b)` or `globalThis["Set"]`), or a proxy, `RegExp`, or BigInt
+binary-data program forces it. Without it `__get` returns an accessor pair
+as a raw value. So every builtin that performs a `Get` that can reach an
+accessor no user code builds (an intrinsic getter such as
+`%Set.prototype%`'s `size`) must list the names that keep it in
+`program_has_accessors`: the Set methods (`union` .. `isDisjointFrom`, which
+read `size` off their argument through `GetSetRecord`) are listed through
+`SetMethodOp::ALL`. A `Get` that can reach only a user accessor needs no
+name, because building that accessor (`MakeAccessor`) opens the gate.
 
 **Binary-data gate.** A program that never touches binary data emits and
 executes exactly what it would without it (every `tests/opcount` row is
@@ -1909,7 +1928,8 @@ names `defineProperty`, `defineProperties`, `create`,
 `stringify`; `get` while `%Reflect%` can be held, also as the method of a
 guarded builtin call whose key argument is not a constant (`Reflect.get(o,
 k)` lowers to an `IrNode::ProtoGuard` for `get`'s `Map` fast path and holds
-`get` as text, not as an `IrNode::Str`); `parse` or `assign`, an
+`get` as text, not as an `IrNode::Str`); `parse`, `assign`, `allKeyed` or
+`allSettledKeyed`, an
 inline `Object.values` / `entries`, `JSON.parse` or an object spread / rest
 while a proxy can be held);
 `replace` / `replaceAll` / `split` never create a `RegExp` and leave it
@@ -1920,7 +1940,10 @@ arm, and neither the engine's static strings nor the `RegExp`
 `__prop_throw` fragments (modes `52..=59`) are interned. An open gate also
 forces `has_accessors`: a `RegExp`'s `source`, `flags` and flag getters
 live on `%RegExp.prototype%`, so `__get` needs its accessor dispatch even
-when the program builds no accessor of its own. With it open,
+when the program builds no accessor of its own. (`program_has_accessors`
+likewise lists `allKeyed` / `allSettledKeyed` next to `assign`: like
+`Object.assign` they `[[Get]]` the value under every listed own key, which
+can be an accessor the program did not build.) With it open,
 runtime shaking applies the **holder rule**: an entry owned by `%RegExp%`,
 `%RegExp.prototype%` or `%RegExpStringIteratorPrototype%` (a method by its
 key, the Symbol methods, the getters, the species accessor, `prototype` /
@@ -2228,6 +2251,19 @@ promise operation calls the host.
   %Promise%` with its builtin `resolve`, its and `%Promise.prototype%`'s
   dirty bits clear and a `%Promise%` instance without own properties skips
   the `resolve` call and registers the reactions through `__promise_then`.
+  The keyed combinators `Promise.allKeyed` / `allSettledKeyed` share that
+  machinery over an object instead of an iterable: after `this.resolve` is
+  read a non-object argument rejects with a `TypeError`; each own key
+  (`[[OwnPropertyKeys]]`: strings, then symbols) that is an own enumerable
+  property when reached (`__own_enum`) is read with `[[Get]]`, appended to
+  a `keys` array (the state is `[values, remainingElements, settle, keys]`)
+  and handled like an iterated value; the result is a null-prototype object
+  with one data property per key, in walked order. Any throw rejects the
+  result promise. `Promise.try(callbackfn, ...args)` builds
+  `NewPromiseCapability(this)`, calls `callbackfn` with the copied rest
+  arguments, rejects the capability on a throw, returns a result promise
+  whose `constructor` is `this` as is, and resolves the capability with any
+  other result.
 - **`new Promise(executor)`** throws a `TypeError` for a non-callable
   executor (before `GetPrototypeFromConstructor`), then allocates a pending promise `P`
   (`__promise_new`) and its resolving `env` (`__promise_resolving`), then
@@ -3463,7 +3499,8 @@ are rejected by every receiver test, so most guards are already safe:
   is a computed access or a run-time-key builtin, already counted) or feeds
   a `[[Get]]` per listed key: the bodies doing that and handing the values
   to user code (`Object.values` / `entries`, `Object.assign`,
-  `CopyDataProperties`, `JSON.parse` with a reviver) record
+  `CopyDataProperties`, `JSON.parse` with a reviver, `Promise.allKeyed` /
+  `allSettledKeyed`) record
   `note_listed_values` while `proxies` is open, since a
   `getOwnPropertyDescriptor` trap can report a builtin enumerable (the
   renderer only prints the values). A get- or set-trap proxy program
@@ -3829,8 +3866,9 @@ listed is rejected at compile time with a spanned diagnostic (§8) or noted in
   `1 = 2`, `a + b = c`, `(a, b) = c`, `a?.b = 1`) is an early `SyntaxError`
   (`Invalid left-hand side in assignment`).
 - **Conditional** `c ? a : b`, optional chaining `a?.b`, `a?.[k]`, `a?.()`,
-  `a?.m()` (a nullish base short-circuits the rest of the chain to
-  `undefined`).
+  `a?.m()`, `o.m?.()`, `super.m?.()` (a nullish base short-circuits the rest
+  of the chain to `undefined`, before any argument runs; a member call binds
+  `this` as `o.m()` / `super.m()` do).
 - **Comma** `a, b, c` evaluates every operand left to right and yields the last
   (a plain value: `(0, o.m)()` calls without a receiver, while parentheses
   alone keep the reference: `(o.m)()` calls with `this = o`); `yield`/`await`
@@ -3956,7 +3994,8 @@ those of `switch` and loops are not tracked.
   `CLASS_ARGUMENTS` object from `argc`, the positional slots, and
   `$__spread_args`, with an own non-enumerable `@@iterator` =
   `%Array.prototype.values%`.
-- **Spread.** In calls, `new`, and array literals; a source is
+- **Spread.** In calls (optional-chain calls and `super.m(..)` included),
+  `new`, and array literals; a source is
   `IterableToList` over the `for-of` protocol (never closed). A clean array
   is appended directly, a clean string by character (`__str_to_array`) and
   a clean generator without a `yield*` drained by `__gen_to_array`; a
@@ -4364,6 +4403,10 @@ literal or object pattern key.
   non-enumerable `cause` = `options.cause`, read after the message's
   `ToString`; otherwise it has no `cause`.
   `Error.prototype.toString` formats `Name: message`.
+  `Error.isError(arg)` is `true` exactly for a `CLASS_ERROR` object (the
+  `[[ErrorData]]` slot): every native, engine-raised or `AggregateError`
+  instance and every subclass instance from `super()`, but not an ordinary
+  object inheriting from an error prototype, nor a proxy of an error.
 - `AggregateError(errors, message, options)` takes the message second and
   reads all three arguments first (past the `K` slots from a spread call's
   argument array), then runs `InstallErrorCause` from `options` and adds an
@@ -4571,7 +4614,8 @@ result, array-like element and mapped value (one microtask turn per step); a
 reactions read the settled value from slot 0, so they trap when `K` = 0.
 
 **Promises.** `new Promise(executor)`, `Promise.resolve`, `Promise.reject`,
-`Promise.all` / `allSettled` / `any` / `race`, `Promise.prototype.then` /
+`Promise.try`, `Promise.all` / `allSettled` / `any` / `race` / `allKeyed` /
+`allSettledKeyed`, `Promise.prototype.then` /
 `catch` / `finally` (§6.7).
 
 ### 7.9 Built-ins
@@ -4583,7 +4627,7 @@ extra ones ignored). Inline code is only a guarded fast path over them.
 
 | area | supported |
 |---|---|
-| global | `globalThis`, `NaN`, `Infinity`, `undefined`, `isNaN`, `isFinite`, `parseInt(s, radix)`, `parseFloat(s)` (both, like `Number(s)`, skip JS whitespace: Unicode `WhiteSpace`, `LineTerminator`, U+FEFF) |
+| global | `globalThis`, `NaN`, `Infinity`, `undefined`, `isNaN`, `isFinite`, `parseInt(s, radix)`, `parseFloat(s)` (both, like `Number(s)`, skip JS whitespace: Unicode `WhiteSpace`, `LineTerminator`, U+FEFF); `encodeURI`, `encodeURIComponent`, `decodeURI`, `decodeURIComponent` (`emit/builtins/uri.rs`: ES2025 Encode / Decode over `ToString(arg)` in two linear guest passes over the one-byte or two-byte units, the first validating and measuring (a lone surrogate or a malformed escape / UTF-8 sequence, overlong, surrogate or past U+10FFFF, throws `URIError: URI malformed`), the second writing a fresh string: uppercase `%XX`, one-byte for an encoding, two-byte for a decoding only when a decoded unit is past `0xFF`; `decodeURI` keeps the escape text of `uriReserved` and `#`) |
 | `console` | `log` |
 | `Object` | `Object(v)` / `new Object(v)` (ToObject), `Object.keys`, `Object.values`, `Object.entries`, `Object.defineProperty`, `defineProperties`, `getOwnPropertyDescriptor`, `getOwnPropertyDescriptors`, `getOwnPropertyNames`, `getOwnPropertySymbols`, `preventExtensions`, `isExtensible`, `seal`, `isSealed`, `freeze`, `isFrozen` (§6.3; primitives: the setters return them, `isExtensible` is `false`, `isSealed` / `isFrozen` are `true`), `create`, `getPrototypeOf`, `setPrototypeOf`, `assign`, `hasOwn`, `is`, `fromEntries` (over any iterable; a bad entry closes its iterator); `Object.prototype.hasOwnProperty`, `isPrototypeOf`, `propertyIsEnumerable`, `toString` (`[object Tag]`: a string `@@toStringTag` on the receiver's chain, else the builtin tag; `Map`, `Set`, `WeakMap`, `WeakSet`, `WeakRef`, `FinalizationRegistry`, `Promise`, `Generator`, `AsyncGenerator`, `Symbol`, `Math`, `JSON` and the Array / String / Map / Set Iterator prototypes own a configurable-only `@@toStringTag`), `toLocaleString`, `valueOf`, the `__proto__` accessor, `__defineGetter__`, `__defineSetter__`, `__lookupGetter__`, `__lookupSetter__` |
 | `Function` | `Function.prototype.call`, `apply` (`CreateListFromArrayLike`: arrays, `arguments`, any object with `length`), `bind` (bound function exotic objects, §5.5), `toString` (always the `NativeFunction` form `function name() { [native code] }`: no source text is kept; the name is omitted unless it is an `IdentifierName`, optionally after `get `/`set `); `%Function.prototype%` `length`/`name`, `caller`/`arguments` `%ThrowTypeError%` accessors, `[@@hasInstance]` (`OrdinaryHasInstance`; non-writable, non-enumerable, non-configurable); `Function(..)` throws `TypeError` |
@@ -4592,10 +4636,10 @@ extra ones ignored). Inline code is only a guarded fast path over them.
 | `Number` / `Boolean` | `Number(v)`, `Boolean(v)`, wrappers via `new`; `Number.isInteger`, `isSafeInteger`, `isFinite`, `isNaN` (no coercion), `Number.parseFloat` / `parseInt` (the global functions); `EPSILON`, `MAX_SAFE_INTEGER`, `MIN_SAFE_INTEGER`, `MAX_VALUE`, `MIN_VALUE`, `NaN`, `POSITIVE_INFINITY`, `NEGATIVE_INFINITY`; `Number.prototype.toString(radix)`, `toFixed`, `toExponential`, `toPrecision`, `toLocaleString` (= `toString()`), `valueOf`; `Boolean.prototype.toString`, `valueOf` |
 | `Math` | `sumPrecise(items)` (any iterable of numbers, else a `TypeError` after closing it; summed exactly in a fixed-point limb accumulator and rounded once; `NaN` / opposite infinities give `NaN`, no value or only `-0` gives `-0`), and every ES2025 function: `floor`, `ceil`, `round`, `trunc`, `abs`, `sqrt`, `sign`, `min`, `max`, `hypot` (variadic), `pow`, `clz32`, `fround`, `imul`, `f16round` (ES2026; binary16 through the guest `__f16_encode` / `__f16_decode`, §6.2) in wasm; `cbrt`, `log`, `log2`, `log10`, `log1p`, `exp`, `expm1`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh` as guest helpers (`emit/libm.rs`, a port of the `libm` crate's musl/msun algorithms, so results are the same on every host); `random` on the host (§6.1); `E`, `LN10`, `LN2`, `LOG10E`, `LOG2E`, `PI`, `SQRT1_2`, `SQRT2` |
 | `JSON` | `JSON.stringify(value, replacer, space)` (replacer function or property list, `space` number/string (a string's first 10 code units), `toJSON`, wrappers unwrapped, functions and symbols skipped, cycles throw, a lone surrogate written as `\udxxx`), `JSON.parse(text, reviver)` (in-wasm recursive descent, `\uXXXX` escapes incl. lone surrogates, reviver walk) |
-| `Map` / `Set` | `new Map(iterable)`, `new Set(iterable)`; Map `get`/`set`/`has`/`delete`/`clear`/`forEach`/`size`/`keys`/`values`/`entries` (also `[@@iterator]`); Set `add`/`has`/`delete`/`clear`/`forEach`/`size`/`values` (also `keys` and `[@@iterator]`)/`entries`; the iterators walk the live backing entries, so entries appended during iteration are seen |
+| `Map` / `Set` | `new Map(iterable)`, `new Set(iterable)`; Map `get`/`set`/`has`/`delete`/`clear`/`forEach`/`size`/`keys`/`values`/`entries` (also `[@@iterator]`); Set `add`/`has`/`delete`/`clear`/`forEach`/`size`/`values` (also `keys` and `[@@iterator]`)/`entries`; the iterators walk the live backing entries, so entries appended during iteration are seen. The Set methods `union`/`intersection`/`difference`/`symmetricDifference`/`isSubsetOf`/`isSupersetOf`/`isDisjointFrom` (`emit/builtins/set_methods.rs`) read their argument once through `GetSetRecord` (`size` by `ToNumber`, `NaN` a `TypeError`, negative a `RangeError`, then callable `has` and `keys`), then per the spec's `this.size <= other.size` branch either walk the live backing of `this` (or of the result copy, for `difference`) by slot index calling `has`, or step `keys()` (`next` read once; values canonicalized `-0` to `+0`); `isSupersetOf` / `isDisjointFrom` close that iterator on an early answer; results are fresh `%Set%` instances (no species) |
 | `WeakMap` / `WeakSet` | `new WeakMap(iterable)`, `new WeakSet(iterable)` (calling either without `new` is a `TypeError`; the iterable's entries go through the `set` / `add` read from the new object, like `Map` / `Set`); WeakMap `get`/`set`/`has`/`delete`, WeakSet `add`/`has`/`delete`. A key must be `CanBeHeldWeakly`: an object, or a symbol not in the `Symbol.for` registry (well-known symbols qualify). `set` / `add` of another key throws `TypeError: Invalid value used as weak map key` / `… in weak set`; `get` / `has` / `delete` of one return `undefined` / `false`. A wrong receiver throws `TypeError: Method WeakMap.prototype.set called on incompatible receiver` (per method). Entries die with their key: a value is reachable through the map only while its key is (ephemerons, §5.7); no size, iteration or `clear` |
 | `WeakRef` / `FinalizationRegistry` | `new WeakRef(target)` (`TypeError: WeakRef: target must be an object` unless `CanBeHeldWeakly`), `WeakRef.prototype.deref()` (the target, or `undefined` once collected); creation and every successful `deref()` keep the target alive until the end of the current job (`AddToKeptObjects`, cleared at the next microtask checkpoint, §6.7). `new FinalizationRegistry(cleanup)` (`TypeError: FinalizationRegistry: cleanup must be callable`), `register(target, held, token)` (`TypeError` for a target that cannot be held weakly, `SameValue(target, held)`, or a token that is neither `undefined` nor holdable weakly; returns `undefined`), `unregister(token)` (`TypeError` for a token that cannot be held weakly; removes every cell of `token`, collected or not, and returns whether any was removed). After a collection finds a registered target dead, the next `__drain()` checkpoint calls `cleanup(held)` once per cell (§6.7); a throwing `cleanup` ends the run like an uncaught exception. `cleanupSome` is not provided (a proposal, not ES2025). Both constructors require `new`; subclasses construct |
-| `Promise` | §6.7, §7.8; `then` / `finally` create their result through `SpeciesConstructor(this, %Promise%)` (`get [Symbol.species]` on `%Promise%`); `Promise.resolve` / `Promise.reject` construct from `this` (`PromiseResolve(C, x)` / `NewPromiseCapability(C)`; a non-constructor `this` throws `TypeError`); `Promise.all`, `allSettled`, `any` (all rejected: an `AggregateError` with `errors`), `race` over any iterable (§6.7) |
+| `Promise` | §6.7, §7.8; `then` / `finally` create their result through `SpeciesConstructor(this, %Promise%)` (`get [Symbol.species]` on `%Promise%`); `Promise.resolve` / `Promise.reject` construct from `this` (`PromiseResolve(C, x)` / `NewPromiseCapability(C)`; a non-constructor `this` throws `TypeError`); `Promise.all`, `allSettled`, `any` (all rejected: an `AggregateError` with `errors`), `race` over any iterable; `Promise.allKeyed` / `allSettledKeyed` over the own enumerable string and symbol keys of an object (a null-prototype result object; a non-object argument rejects with `TypeError`); `Promise.try(callbackfn, ...args)` (a throw rejects; a returned promise whose `constructor` is `this` is returned unwrapped) (§6.7) |
 | `Date` | `new Date()`, `new Date(value)` (a Date's time value, else `ToPrimitive(value)`: a string is parsed as by `Date.parse`, anything else `ToNumber`), `new Date(year, month[, date, hours, minutes, seconds, ms])` (UTC fields: `MakeDay` / `MakeTime`, `TimeClip`), `Date()` (current time as a string), `Date.now()`, `Date.UTC(year[, month, ..])`, `Date.parse(string)` (`ToString`, then a guest-side parser of exactly the Date Time String Format — `YYYY[-MM[-DD]]` or `±YYYYYY` (not `-000000`), optional `THH:mm[:ss[.sss]]` and `Z` / `±HH:mm`, range-checked fields, `24:00` only as `24:00:00.000`; date-only forms are UTC, a date-time without offset is local time = UTC — and the `toString` (`Www Mmm DD YYYY HH:mm:ss GMT±hhmm[ (..)]`) / `toUTCString` outputs; anything else is `NaN`, the result `TimeClip`ped); `getTime`, `valueOf`, `getFullYear`, `getMonth`, `getDate`, `getDay`, `getHours`, `getMinutes`, `getSeconds`, `getMilliseconds`, the `getUTC*` twins, `getTimezoneOffset` (`0`), Annex B `getYear`; `setMilliseconds`, `setSeconds`, `setMinutes`, `setHours`, `setDate`, `setMonth`, `setFullYear`, the `setUTC*` twins (same body, distinct functions), `setTime`, Annex B `setYear` (`thisTimeValue` first, then `ToNumber` of every argument in order, then a `NaN` time value returns `NaN` unstored — `setFullYear` / `setYear` start from `+0` — else `TimeClip` is stored and returned); `toISOString` (`RangeError` on an invalid date; expanded `±YYYYYY` years), `toJSON`, `toString` (`Thu Jan 01 1970 00:00:00 GMT+0000 (Coordinated Universal Time)`), `toDateString` (`Thu Jan 01 1970`), `toTimeString` (`00:00:00 GMT+0000 (Coordinated Universal Time)`), `toUTCString` (`Thu, 01 Jan 1970 00:00:00 GMT`; Annex B `toGMTString` is the same function object), `toLocaleString` / `toLocaleDateString` / `toLocaleTimeString` (the `toString` / `toDateString` / `toTimeString` texts) — the string forms sign a negative year and pad it to four digits (`-0001`) and render an invalid date as `Invalid Date` —, `[@@toPrimitive]` (configurable only) — local time is UTC (`LocalTZA = 0`), computed in wasm |
 | `Symbol` | `Symbol(desc)` (a fresh symbol; `new Symbol()` throws `TypeError`, though `Symbol` is a constructor for `IsConstructor`), `Symbol.for` / `Symbol.keyFor` (the hidden registry; `keyFor` of a non-symbol throws), the 15 well-known symbols (non-writable, non-enumerable, non-configurable; `Symbol.dispose` / `Symbol.asyncDispose` per §7.10.4); `Symbol.prototype.toString` (`Symbol(desc)`), `valueOf`, the `description` getter (a program that names `description` compiles the accessor dispatch of `__get`), `[@@toPrimitive]`, `[@@toStringTag]` `"Symbol"` (both configurable only), each over `thisSymbolValue` (a symbol or a `CLASS_SYMBOL` wrapper) |
 | `BigInt` | §6.10: `BigInt(v)` (a number must be integral, else `RangeError`; strings in every `StringIntegerLiteral` radix, else `SyntaxError`; `new BigInt()` throws `TypeError`, though `BigInt` is a constructor for `IsConstructor`), `BigInt.asIntN` / `asUintN`; `BigInt.prototype.toString(radix)`, `toLocaleString` (`toString()`, no locale data), `valueOf`, `@@toStringTag`; `Number(1n)`; every arithmetic, bitwise, shift, relational, equality and update operator on BigInts (§7.2) |

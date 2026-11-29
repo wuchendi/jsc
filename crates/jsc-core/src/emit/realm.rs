@@ -556,6 +556,8 @@ pub(super) enum Builtin {
     BoundCall,
     /// `Error.prototype.toString`.
     ErrorToString,
+    /// `Error.isError`.
+    ErrorIsError,
     /// A `Math` method (`Math.floor`, `Math.max`, ..).
     Math(MathOp),
     /// `JSON.stringify`.
@@ -684,6 +686,9 @@ pub(super) enum Builtin {
         /// `%Set.prototype%` rather than `%Map.prototype%`.
         set: bool,
     },
+    /// A `%Set.prototype%` set method taking a set-like argument
+    /// (`emit/builtins/set_methods.rs`).
+    SetMethod(SetMethodOp),
     /// A `%WeakMap.prototype%` (`set == false`: `delete`, `get`, `has`,
     /// `set`) / `%WeakSet.prototype%` (`add`, `delete`, `has`) method
     /// (`emit/builtins/weak.rs`).
@@ -746,6 +751,8 @@ pub(super) enum Builtin {
     ParseFloat,
     /// The global `parseInt` (also `Number.parseInt`).
     ParseInt,
+    /// A global URI function (DESIGN.md §7.9, `emit/builtins/uri.rs`).
+    Uri(UriOp),
     /// A `Symbol` static or `%Symbol.prototype%` builtin.
     Symbol(SymbolOp),
     /// An iteration builtin (DESIGN.md §6.4, §7.8).
@@ -1211,6 +1218,39 @@ impl ArrayBufferOp {
     }
 }
 
+/// The global URI functions of DESIGN.md §7.9 (ES2025 §19.2.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum UriOp {
+    /// `encodeURI(uri)`.
+    EncodeUri,
+    /// `encodeURIComponent(uriComponent)`.
+    EncodeUriComponent,
+    /// `decodeURI(encodedURI)`.
+    DecodeUri,
+    /// `decodeURIComponent(encodedURIComponent)`.
+    DecodeUriComponent,
+}
+
+impl UriOp {
+    /// Every URI function, in installation order.
+    pub(super) const ALL: [UriOp; 4] = [
+        Self::DecodeUri,
+        Self::DecodeUriComponent,
+        Self::EncodeUri,
+        Self::EncodeUriComponent,
+    ];
+
+    /// The builtin's `name` (also its global key).
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::EncodeUri => "encodeURI",
+            Self::EncodeUriComponent => "encodeURIComponent",
+            Self::DecodeUri => "decodeURI",
+            Self::DecodeUriComponent => "decodeURIComponent",
+        }
+    }
+}
+
 /// The `Uint8Array` base64 / hex builtins of DESIGN.md §7.9.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Base64Op {
@@ -1489,6 +1529,52 @@ impl ReflectFn {
     }
 }
 
+/// The `%Set.prototype%` set methods (`union` ..), each taking one set-like
+/// argument read through `GetSetRecord` (DESIGN.md §7.9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SetMethodOp {
+    /// `Set.prototype.union`.
+    Union,
+    /// `Set.prototype.intersection`.
+    Intersection,
+    /// `Set.prototype.difference`.
+    Difference,
+    /// `Set.prototype.symmetricDifference`.
+    SymmetricDifference,
+    /// `Set.prototype.isSubsetOf`.
+    IsSubsetOf,
+    /// `Set.prototype.isSupersetOf`.
+    IsSupersetOf,
+    /// `Set.prototype.isDisjointFrom`.
+    IsDisjointFrom,
+}
+
+impl SetMethodOp {
+    /// Every set method, in `%Set.prototype%` installation order.
+    pub(super) const ALL: [SetMethodOp; 7] = [
+        Self::Union,
+        Self::Intersection,
+        Self::Difference,
+        Self::SymmetricDifference,
+        Self::IsSubsetOf,
+        Self::IsSupersetOf,
+        Self::IsDisjointFrom,
+    ];
+
+    /// The method's name.
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Union => "union",
+            Self::Intersection => "intersection",
+            Self::Difference => "difference",
+            Self::SymmetricDifference => "symmetricDifference",
+            Self::IsSubsetOf => "isSubsetOf",
+            Self::IsSupersetOf => "isSupersetOf",
+            Self::IsDisjointFrom => "isDisjointFrom",
+        }
+    }
+}
+
 /// The `Iterator` builtins of DESIGN.md §7.9.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum IteratorOp {
@@ -1643,13 +1729,16 @@ impl IteratorOp {
 }
 
 /// The `Promise` statics, in installation order.
-const PROMISE_STATICS: [Builtin; 6] = [
+const PROMISE_STATICS: [Builtin; 9] = [
     Builtin::PromiseStatic(PromiseStaticOp::Combinator(CombinatorOp::All)),
+    Builtin::PromiseStatic(PromiseStaticOp::Combinator(CombinatorOp::AllKeyed)),
     Builtin::PromiseStatic(PromiseStaticOp::Combinator(CombinatorOp::AllSettled)),
+    Builtin::PromiseStatic(PromiseStaticOp::Combinator(CombinatorOp::AllSettledKeyed)),
     Builtin::PromiseStatic(PromiseStaticOp::Combinator(CombinatorOp::Any)),
     Builtin::PromiseStatic(PromiseStaticOp::Combinator(CombinatorOp::Race)),
     Builtin::PromiseStatic(PromiseStaticOp::Resolve),
     Builtin::PromiseStatic(PromiseStaticOp::Reject),
+    Builtin::PromiseStatic(PromiseStaticOp::Try),
 ];
 
 /// The `Promise` statics.
@@ -1659,7 +1748,10 @@ pub(super) enum PromiseStaticOp {
     Resolve,
     /// `Promise.reject`.
     Reject,
-    /// `Promise.all` / `allSettled` / `any` / `race`.
+    /// `Promise.try`.
+    Try,
+    /// `Promise.all` / `allSettled` / `any` / `race` / `allKeyed` /
+    /// `allSettledKeyed`.
     Combinator(CombinatorOp),
 }
 
@@ -1669,13 +1761,14 @@ impl PromiseStaticOp {
         match self {
             Self::Resolve => "resolve",
             Self::Reject => "reject",
+            Self::Try => "try",
             Self::Combinator(op) => op.name(),
         }
     }
 }
 
-/// The `Promise` combinators over an iterable (DESIGN.md
-/// §6.7).
+/// The `Promise` combinators over an iterable, and the keyed ones over the
+/// own enumerable properties of an object (DESIGN.md §6.7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CombinatorOp {
     /// `Promise.all`.
@@ -1686,11 +1779,22 @@ pub(super) enum CombinatorOp {
     Any,
     /// `Promise.race`.
     Race,
+    /// `Promise.allKeyed`.
+    AllKeyed,
+    /// `Promise.allSettledKeyed`.
+    AllSettledKeyed,
 }
 
 impl CombinatorOp {
     /// Every op, in [`Builtin::ALL`] order.
-    const ALL: [CombinatorOp; 4] = [Self::All, Self::AllSettled, Self::Any, Self::Race];
+    const ALL: [CombinatorOp; 6] = [
+        Self::All,
+        Self::AllSettled,
+        Self::Any,
+        Self::Race,
+        Self::AllKeyed,
+        Self::AllSettledKeyed,
+    ];
 
     /// The builtin's `name`.
     pub(super) fn name(self) -> &'static str {
@@ -1699,7 +1803,20 @@ impl CombinatorOp {
             Self::AllSettled => "allSettled",
             Self::Any => "any",
             Self::Race => "race",
+            Self::AllKeyed => "allKeyed",
+            Self::AllSettledKeyed => "allSettledKeyed",
         }
+    }
+
+    /// Whether the combinator walks the own enumerable properties of an
+    /// object rather than an iterable.
+    pub(super) fn keyed(self) -> bool {
+        matches!(self, Self::AllKeyed | Self::AllSettledKeyed)
+    }
+
+    /// Whether the combinator records `{ status, value | reason }` objects.
+    pub(super) fn settled(self) -> bool {
+        matches!(self, Self::AllSettled | Self::AllSettledKeyed)
     }
 }
 
@@ -1738,9 +1855,11 @@ pub(super) enum SpeciesOp {
     /// A resolve / reject element function of a `Promise` combinator: `env`
     /// is `[state, index, alreadyCalled]`, `state` the combinator's shared
     /// `[values, remainingElements, settle]` (`settle` the capability's
-    /// `resolve`, or its `reject` for `any`).
+    /// `resolve`, or its `reject` for `any`; a keyed combinator appends its
+    /// `keys`).
     Element {
-        /// The combinator (`all`, `allSettled` or `any`).
+        /// The combinator (`all`, `allSettled`, `any`, `allKeyed` or
+        /// `allSettledKeyed`).
         combinator: CombinatorOp,
         /// The rejection element (`allSettled`'s `onRejected`, `any`'s
         /// reject element) rather than the fulfillment one.
@@ -1750,7 +1869,7 @@ pub(super) enum SpeciesOp {
 
 impl SpeciesOp {
     /// Every op, in [`Builtin::ALL`] order.
-    const ALL: [SpeciesOp; 15] = [
+    const ALL: [SpeciesOp; 18] = [
         Self::Getter(BuiltinCtor::Array),
         Self::Getter(BuiltinCtor::Map),
         Self::Getter(BuiltinCtor::Set),
@@ -1776,6 +1895,18 @@ impl SpeciesOp {
         },
         Self::Element {
             combinator: CombinatorOp::Any,
+            reject: true,
+        },
+        Self::Element {
+            combinator: CombinatorOp::AllKeyed,
+            reject: false,
+        },
+        Self::Element {
+            combinator: CombinatorOp::AllSettledKeyed,
+            reject: false,
+        },
+        Self::Element {
+            combinator: CombinatorOp::AllSettledKeyed,
             reject: true,
         },
     ];
@@ -2573,7 +2704,7 @@ impl StringOp {
 
 impl Builtin {
     /// Every builtin, in funcref-table (and `__fn_info`) order.
-    pub(super) const ALL: [Builtin; 512] = [
+    pub(super) const ALL: [Builtin; 530] = [
         Self::FunctionPrototype,
         Self::HasOwnProperty,
         Self::ObjectToString,
@@ -2905,6 +3036,13 @@ impl Builtin {
         },
         Self::CollectionForEach { set: true },
         Self::CollectionSize { set: true },
+        Self::SetMethod(SetMethodOp::ALL[0]),
+        Self::SetMethod(SetMethodOp::ALL[1]),
+        Self::SetMethod(SetMethodOp::ALL[2]),
+        Self::SetMethod(SetMethodOp::ALL[3]),
+        Self::SetMethod(SetMethodOp::ALL[4]),
+        Self::SetMethod(SetMethodOp::ALL[5]),
+        Self::SetMethod(SetMethodOp::ALL[6]),
         Self::WeakOp {
             set: false,
             op: MapOp::Delete,
@@ -2961,6 +3099,10 @@ impl Builtin {
         Self::IsFinite,
         Self::ParseFloat,
         Self::ParseInt,
+        Self::Uri(UriOp::ALL[0]),
+        Self::Uri(UriOp::ALL[1]),
+        Self::Uri(UriOp::ALL[2]),
+        Self::Uri(UriOp::ALL[3]),
         Self::Symbol(SymbolOp::For),
         Self::Symbol(SymbolOp::KeyFor),
         Self::Symbol(SymbolOp::ToString),
@@ -3176,6 +3318,13 @@ impl Builtin {
         Self::RegExp(RegExpOp::ALL[19]),
         Self::RegExp(RegExpOp::ALL[20]),
         Self::RegExp(RegExpOp::ALL[21]),
+        Self::PromiseStatic(PromiseStaticOp::Try),
+        Self::PromiseStatic(PromiseStaticOp::Combinator(CombinatorOp::ALL[4])),
+        Self::PromiseStatic(PromiseStaticOp::Combinator(CombinatorOp::ALL[5])),
+        Self::Species(SpeciesOp::ALL[15]),
+        Self::Species(SpeciesOp::ALL[16]),
+        Self::Species(SpeciesOp::ALL[17]),
+        Self::ErrorIsError,
         Self::Ctor(BuiltinCtor::Error(ErrorKind::SuppressedError)),
         Self::Disposal(DisposalOp::Method(DisposeLookup::ALL[0])),
         Self::Disposal(DisposalOp::Method(DisposeLookup::ALL[1])),
@@ -3237,9 +3386,11 @@ impl Builtin {
             Self::Symbol(op) => op.name(),
             Self::BigInt(op) => op.name(),
             Self::Base64(op) => op.name(),
+            Self::Uri(op) => op.name(),
             Self::DateMethod(op) => op.name(),
             Self::DateBody(op) => op.name(),
             Self::CollectionOp { op, .. } | Self::WeakOp { op, .. } => op.name(),
+            Self::SetMethod(op) => op.name(),
             Self::WeakCell(WeakCellOp::Deref) => "deref",
             Self::WeakCell(WeakCellOp::Register) => "register",
             Self::WeakCell(WeakCellOp::Unregister) => "unregister",
@@ -3276,6 +3427,7 @@ impl Builtin {
             Self::ObjectStatic(ObjectBuiltinOp::Entries) => "entries",
             Self::ObjectReflect(op) => op.name(),
             Self::IsArray => "isArray",
+            Self::ErrorIsError => "isError",
             Self::ArrayOf => "of",
             Self::ArrayFrom => "from",
             Self::PromiseStatic(op) => op.name(),
@@ -3692,7 +3844,7 @@ const NUMBER_CONSTANTS: [(&str, f64); 8] = [
 
 /// The global object's own properties, one line per global binding (design
 /// 4.2).
-const GLOBALS: [(&str, u32, Value); 54] = [
+const GLOBALS: [(&str, u32, Value); 58] = [
     (
         "globalThis",
         METHOD_ATTRS,
@@ -3847,6 +3999,26 @@ const GLOBALS: [(&str, u32, Value); 54] = [
         Value::Method(Builtin::ParseFloat),
     ),
     ("parseInt", METHOD_ATTRS, Value::Method(Builtin::ParseInt)),
+    (
+        "decodeURI",
+        METHOD_ATTRS,
+        Value::Method(Builtin::Uri(UriOp::DecodeUri)),
+    ),
+    (
+        "decodeURIComponent",
+        METHOD_ATTRS,
+        Value::Method(Builtin::Uri(UriOp::DecodeUriComponent)),
+    ),
+    (
+        "encodeURI",
+        METHOD_ATTRS,
+        Value::Method(Builtin::Uri(UriOp::EncodeUri)),
+    ),
+    (
+        "encodeURIComponent",
+        METHOD_ATTRS,
+        Value::Method(Builtin::Uri(UriOp::EncodeUriComponent)),
+    ),
     (
         "ArrayBuffer",
         METHOD_ATTRS,
@@ -4038,6 +4210,7 @@ pub(super) fn registry() -> Vec<Entry> {
         entries.push(entry(namespace, builtin.name(), METHOD_ATTRS, method));
     }
     constructor_entries(&mut entries);
+    set_method_entries(&mut entries);
     array_buffer_entries(&mut entries);
     data_view_entries(&mut entries);
     proxy_entries(&mut entries);
@@ -4047,6 +4220,45 @@ pub(super) fn registry() -> Vec<Entry> {
     regexp_entries(&mut entries);
     entries.extend(GLOBALS.map(|(key, attrs, value)| entry(Intrinsic::Global, key, attrs, value)));
     entries
+}
+
+/// The static methods installed on the constructor `ctor`.
+fn ctor_statics(ctor: BuiltinCtor) -> &'static [Builtin] {
+    match ctor {
+        BuiltinCtor::Object => &OBJECT_STATICS,
+        BuiltinCtor::Array => &[
+            Builtin::IsArray,
+            Builtin::ArrayOf,
+            Builtin::ArrayFrom,
+            Builtin::Iter(IterOp::Async(AsyncIterOp::FromAsync(FromAsyncOp::Entry))),
+        ],
+        BuiltinCtor::String => &[
+            Builtin::StringFromCharCode,
+            Builtin::StringFromCodePoint,
+            Builtin::StringRaw,
+        ],
+        BuiltinCtor::Promise => &PROMISE_STATICS,
+        BuiltinCtor::Error(ErrorKind::Error) => &[Builtin::ErrorIsError],
+        BuiltinCtor::Date => &[
+            Builtin::DateNow,
+            Builtin::DateBody(DateBodyOp::Utc),
+            Builtin::DateBody(DateBodyOp::Parse),
+        ],
+        BuiltinCtor::Iterator => &[Builtin::Iterator(IteratorOp::From)],
+        BuiltinCtor::Symbol => &[
+            Builtin::Symbol(SymbolOp::For),
+            Builtin::Symbol(SymbolOp::KeyFor),
+        ],
+        BuiltinCtor::Number => &[
+            Builtin::NumberIs(NumberTest::Integer),
+            Builtin::NumberIs(NumberTest::SafeInteger),
+            Builtin::NumberIs(NumberTest::Finite),
+            Builtin::NumberIs(NumberTest::NaN),
+            Builtin::ParseFloat,
+            Builtin::ParseInt,
+        ],
+        _ => &[],
+    }
 }
 
 /// The constructors' own properties (`length`, `name`, the non-writable
@@ -4080,40 +4292,7 @@ fn constructor_entries(entries: &mut Vec<Entry>) {
             CONST_ATTRS,
             Value::Intrinsic(prototype),
         ));
-        let statics: &[Builtin] = match ctor {
-            BuiltinCtor::Object => &OBJECT_STATICS,
-            BuiltinCtor::Array => &[
-                Builtin::IsArray,
-                Builtin::ArrayOf,
-                Builtin::ArrayFrom,
-                Builtin::Iter(IterOp::Async(AsyncIterOp::FromAsync(FromAsyncOp::Entry))),
-            ],
-            BuiltinCtor::String => &[
-                Builtin::StringFromCharCode,
-                Builtin::StringFromCodePoint,
-                Builtin::StringRaw,
-            ],
-            BuiltinCtor::Promise => &PROMISE_STATICS,
-            BuiltinCtor::Date => &[
-                Builtin::DateNow,
-                Builtin::DateBody(DateBodyOp::Utc),
-                Builtin::DateBody(DateBodyOp::Parse),
-            ],
-            BuiltinCtor::Iterator => &[Builtin::Iterator(IteratorOp::From)],
-            BuiltinCtor::Symbol => &[
-                Builtin::Symbol(SymbolOp::For),
-                Builtin::Symbol(SymbolOp::KeyFor),
-            ],
-            BuiltinCtor::Number => &[
-                Builtin::NumberIs(NumberTest::Integer),
-                Builtin::NumberIs(NumberTest::SafeInteger),
-                Builtin::NumberIs(NumberTest::Finite),
-                Builtin::NumberIs(NumberTest::NaN),
-                Builtin::ParseFloat,
-                Builtin::ParseInt,
-            ],
-            _ => &[],
-        };
+        let statics = ctor_statics(ctor);
         for &builtin in statics {
             let method = Value::Method(builtin);
             entries.push(entry(intrinsic, builtin.name(), METHOD_ATTRS, method));
@@ -4155,6 +4334,19 @@ fn constructor_entries(entries: &mut Vec<Entry>) {
     iterator_prototype_entries(entries);
     well_known_entries(entries);
     species_entries(entries);
+}
+
+/// The set methods of `%Set.prototype%` (DESIGN.md §7.9), last in its table
+/// so the lookups of its other keys scan as far as before.
+fn set_method_entries(entries: &mut Vec<Entry>) {
+    for op in SetMethodOp::ALL {
+        entries.push(Entry {
+            intrinsic: Intrinsic::Prototype(BuiltinCtor::Set),
+            key: Key::Str(op.name()),
+            attrs: METHOD_ATTRS,
+            value: Value::Method(Builtin::SetMethod(op)),
+        });
+    }
 }
 
 /// The own properties of `%Proxy%` (DESIGN.md §6.11).

@@ -885,3 +885,18 @@ fn disposal_strings_stay_behind_the_gate() {
     let using = compile_with("{ using x = null; }", options(false)).expect("compiles");
     assert!(carries(&using));
 }
+
+/// The `Set.prototype` set methods are kept only by a program that names
+/// them: a `Set` program that does not carries none of their bodies.
+#[test]
+fn set_methods_are_kept_only_when_named() {
+    let plain = "const s = new Set([1, 2]); s.add(3); s.size";
+    let named = "const s = new Set([1, 2]); s.add(3); s.union(new Set([4])).size";
+    let (plain_size, named_size) = (size(plain, false), size(named, false));
+    assert!(
+        plain_size + 500 < named_size,
+        "{plain_size} vs {named_size}"
+    );
+    same(plain, "3");
+    same(named, "4");
+}

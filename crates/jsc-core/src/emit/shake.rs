@@ -120,7 +120,7 @@ pub(super) fn note_runtime_key() {
 /// Record that the body being emitted reads, with `[[Get]]`, the value under
 /// each key of the own-key list of an object, and hands it to user code
 /// (`Object.values` / `entries`, `Object.assign`, `CopyDataProperties`, a
-/// `JSON.parse` reviver walk). An ordinary object lists only its enumerable
+/// `JSON.parse` reviver walk, `Promise.allKeyed` / `allSettledKeyed`). An ordinary object lists only its enumerable
 /// keys and no builtin is enumerable, but a proxy's `ownKeys` and
 /// `getOwnPropertyDescriptor` traps can list any key of its target as
 /// enumerable, whose value the `[[Get]]` then forwards: a use only while the
@@ -189,8 +189,9 @@ const RUNTIME_KEY_NAMES: [&str; 8] = [
 const REFLECT_RUNTIME_KEY_NAMES: [&str; 3] = ["defineProperty", "get", "getOwnPropertyDescriptor"];
 
 /// The realm keys of the builtins that call [`note_listed_values`] (a use
-/// only while the program can hold a proxy): `JSON.parse`, `Object.assign`.
-const LISTED_VALUES_NAMES: [&str; 2] = ["parse", "assign"];
+/// only while the program can hold a proxy): `JSON.parse`, `Object.assign`,
+/// `Promise.allKeyed` / `allSettledKeyed`.
+const LISTED_VALUES_NAMES: [&str; 4] = ["parse", "assign", "allKeyed", "allSettledKeyed"];
 
 /// Whether the user node `node` can keep a body that calls
 /// [`note_runtime_key`] or [`note_listed_values`], which leaves the program
