@@ -1714,7 +1714,10 @@ fn program_has_accessors(program: &IrProgram) -> bool {
         .chain(&BINARY_NAMES)
         .any(|name| s == name)
             // A set method reads `size` (the `%Set.prototype%` / `%Map.prototype%`
-            // getter, a user getter) off its argument (DESIGN.md §6.4).
+            // getter, a user getter) off its argument (DESIGN.md §6.4). The
+            // `Iterator` statics (`concat`, `zip`, `zipKeyed`) need no name:
+            // they are reachable only through `%Iterator%`, which the
+            // `Iterator` arms above already gate on.
             || realm::SetMethodOp::ALL.iter().any(|op| s == op.name())
         }
         IrNode::Index { index: key, .. }
