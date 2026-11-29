@@ -64,6 +64,7 @@ pub(in crate::emit) fn strings() -> impl Iterator<Item = &'static str> {
     .chain(FLAG_LETTERS)
     .chain(RegExpOp::FLAGS.map(|flag| flag.1))
     .chain(keyed)
+    .chain(super::regexp_symbols_replace::strings())
 }
 
 fn m8(offset: u32) -> MemArg {
@@ -108,7 +109,7 @@ fn is_regexp(function: &mut impl Sink, local: u32) {
 
 /// `__prop_throw(recv, key, mode)` with the static string `key`, then return
 /// `undefined`.
-fn throw_keyed(
+pub(super) fn throw_keyed(
     function: &mut impl Sink,
     recv: u32,
     key: &str,
@@ -736,6 +737,9 @@ pub(super) fn emit(
         RegExpOp::ToString => emit_to_string(function, frame, strings, helpers),
         RegExpOp::Flags => emit_flags(function, frame, strings, helpers),
         RegExpOp::Source | RegExpOp::Flag(_) => emit_getter(op, function, frame, strings, helpers),
+        RegExpOp::Replace | RegExpOp::Split => {
+            super::regexp_symbols_replace::emit(op, function, frame, strings, helpers);
+        }
     }
 }
 
@@ -849,7 +853,43 @@ fn emit_ctor(
         LocalGet(proto), Call(helpers.rx_alloc()), LocalSet(o),
     );
     return_if_pending(function);
+    emit_clone(function, frame, [pattern, p, fl, o], helpers);
     wasm!(function; LocalGet(o), LocalGet(p), LocalGet(fl), Call(helpers.rx_init()));
+}
+
+/// The clone path of [`emit_ctor`] (design/regexp.md §5.1, §6.5): a
+/// `RegExp` pattern (its `[[OriginalSource]]` in i64 `p`) with a flags
+/// string in i64 `fl` whose `d i m s u v` bits equal the pattern's reuses
+/// its program: only `g` / `y` differ, which `RegExpBuiltinExec` reads, and
+/// `ToString` of the two strings is the identity, so `RegExpInitialize`
+/// skips the recompile, which is unobservable. The new `RegExp` in i64 `o`
+/// is returned.
+fn emit_clone(
+    function: &mut FnBuilder<'_>,
+    frame: Frame,
+    [pattern, p, fl, o]: [u32; 4],
+    helpers: Helpers<'_>,
+) {
+    let (prog, src, flags, base) = (frame.w32(2), frame.w32(3), frame.w32(4), frame.w32(5));
+    let mask = 0xFF & !(FLAG_G | FLAG_Y);
+    is_regexp(function, pattern);
+    emit_is_string(function, fl);
+    wasm!(function;
+        I32And,
+        If(BlockType::Empty),
+        LocalGet(pattern), I32WrapI64, LocalTee(base),
+        I32Load(m32(abi::REGEXP_PROGRAM_OFFSET)), LocalSet(prog),
+        LocalGet(fl), I32WrapI64, LocalTee(flags), Call(helpers.rx_flags()), LocalTee(src),
+        I32Const(-1), I32Ne,
+        LocalGet(src), LocalGet(base), I32Load(m32(abi::REGEXP_BITS_OFFSET)), I32Xor,
+        I32Const(mask), I32And, I32Eqz, I32And,
+        LocalGet(prog), I32Const(0), I32Ne, I32And,
+        If(BlockType::Empty),
+        LocalGet(p), I32WrapI64, LocalSet(src),
+        LocalGet(o), I32WrapI64, LocalSet(base),
+    );
+    store_slots(function, base, [src, flags, prog], helpers);
+    wasm!(function; LocalGet(o), Return, End, End);
 }
 
 /// `RegExp.prototype.exec(string)` (§22.2.6.2): `RequireInternalSlot(R,

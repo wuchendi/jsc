@@ -862,7 +862,7 @@ fn emit_match_result(
 }
 
 /// Append the string in i64 `v` to the string in i64 `acc`.
-fn append(function: &mut FnBuilder<'_>, acc: u32, v: u32, helpers: Helpers<'_>) {
+pub(super) fn append(function: &mut FnBuilder<'_>, acc: u32, v: u32, helpers: Helpers<'_>) {
     wasm!(function;
         LocalGet(acc), I32WrapI64, LocalGet(v), I32WrapI64, Call(helpers.concat),
         I64ExtendI32U, I64Const(HEAP_BITS), I64Or, LocalSet(acc),
@@ -931,10 +931,10 @@ fn mem16() -> MemArg {
 /// The i32 views of a string: its block base `p`, width `w` (`0` one-byte,
 /// `1` two-byte) and length `n` in code units.
 #[derive(Clone, Copy)]
-struct Str {
-    p: u32,
-    w: u32,
-    n: u32,
+pub(super) struct Str {
+    pub(super) p: u32,
+    pub(super) w: u32,
+    pub(super) n: u32,
 }
 
 impl Str {
@@ -948,7 +948,7 @@ impl Str {
     }
 
     /// Set the views from the string jsval in i64 `v`.
-    fn open(self, function: &mut FnBuilder<'_>, v: u32) {
+    pub(super) fn open(self, function: &mut FnBuilder<'_>, v: u32) {
         wasm!(function; LocalGet(v), I32WrapI64, LocalSet(self.p));
         emit_str_two_byte(function, self.p);
         wasm!(function; LocalSet(self.w), LocalGet(self.p));
@@ -957,7 +957,7 @@ impl Str {
     }
 
     /// Push the code unit at the index `index` pushes.
-    fn unit(self, function: &mut FnBuilder<'_>, index: impl Fn(&mut FnBuilder<'_>)) {
+    pub(super) fn unit(self, function: &mut FnBuilder<'_>, index: impl Fn(&mut FnBuilder<'_>)) {
         wasm!(function; LocalGet(self.w), If(BlockType::Result(ValType::I32)), LocalGet(self.p));
         index(function);
         wasm!(function; I32Const(1), I32Shl, I32Add, I32Load16U(mem16()), Else, LocalGet(self.p));
@@ -966,7 +966,7 @@ impl Str {
     }
 
     /// Push the code unit at the index in i32 local `i`.
-    fn unit_at(self, function: &mut FnBuilder<'_>, i: u32) {
+    pub(super) fn unit_at(self, function: &mut FnBuilder<'_>, i: u32) {
         emit_str_unit(function, self.p, i, self.w);
     }
 
@@ -1045,7 +1045,7 @@ fn emit_relative(function: &mut FnBuilder<'_>, x: u32, n: u32) {
 /// Push `ToUint16` / `ToUint32` (`modulus` `2^16` / `2^32`) of the number
 /// jsval in i64 `v` as an i32: the truncated value modulo `modulus`, exact
 /// for every double (`x` is f64 scratch); `NaN` and the infinities are `0`.
-fn emit_to_uint(function: &mut FnBuilder<'_>, v: u32, modulus: f64, x: u32) {
+pub(super) fn emit_to_uint(function: &mut FnBuilder<'_>, v: u32, modulus: f64, x: u32) {
     wasm!(function;
         LocalGet(v), F64ReinterpretI64, F64Trunc, LocalTee(x),
         LocalGet(x), F64Const(Ieee64::from(modulus)), F64Div, F64Floor,
@@ -1079,7 +1079,7 @@ fn emit_unit_in(
 /// i32 `dst` = a fresh canonical string of the units of `src` from the index
 /// `from` pushes, as many as `count` pushes (in range); `[dst, n, i]` are
 /// i32 scratch, `n` holding the count.
-fn emit_substring(
+pub(super) fn emit_substring(
     function: &mut FnBuilder<'_>,
     alloc: u32,
     src: Str,
@@ -1107,7 +1107,7 @@ fn emit_substring(
 
 /// [`emit_substring`] appended to the string in i64 `acc` (nothing for an
 /// empty range).
-fn emit_append_units(
+pub(super) fn emit_append_units(
     function: &mut FnBuilder<'_>,
     helpers: Helpers<'_>,
     acc: u32,
@@ -1881,7 +1881,20 @@ fn emit_replace(
     to_string(function, v, helpers);
     append(function, acc, v, helpers);
     wasm!(function; Else);
-    emit_substitution(function, frame, helpers);
+    let tm = Str::at(frame, &locals, 6);
+    let sub = Substitution {
+        acc,
+        s: sv,
+        matched: t.p,
+        pos,
+        end,
+        template: tm,
+        template_value: replacer,
+        cursor: [locals[11], locals[12], locals[13]],
+        tmp,
+        captures: None,
+    };
+    emit_substitution(function, sub, helpers);
     wasm!(function; End);
     if op == StringOp::ReplaceAll {
         wasm!(function;
@@ -1904,20 +1917,66 @@ fn emit_replace(
     wasm!(function; LocalGet(acc));
 }
 
-/// Append `GetSubstitution` of the template string in i64 temp 2 for the
-/// match `[pos, end)` of [`emit_replace`] to its result: `$$` is `$`, `$&`
-/// the match, `` $` `` the units before it, `$'` those after it; every other
-/// `$` (a capture reference, with none captured, or `$<`) stays literal.
-fn emit_substitution(function: &mut FnBuilder<'_>, frame: Frame, helpers: Helpers<'_>) {
-    let acc = frame.x64(0);
-    let locals = i32_locals(frame);
-    let (sv, t, tm) = (
-        Str::at(frame, &locals, 0),
-        Str::at(frame, &locals, 3),
-        Str::at(frame, &locals, 6),
-    );
-    let [pos, end, k, lit, c] = [locals[9], locals[10], locals[11], locals[12], locals[13]];
-    let tmp = [locals[15], locals[16], locals[17]];
+/// The places of [`emit_substitution`] (`GetSubstitution`, §22.1.3.19.1).
+#[derive(Clone, Copy)]
+pub(super) struct Substitution {
+    /// The i64 string the replacement is appended to.
+    pub(super) acc: u32,
+    /// The views of `str`.
+    pub(super) s: Str,
+    /// The rooted i32 base of `matched`.
+    pub(super) matched: u32,
+    /// The i32 `position`.
+    pub(super) pos: u32,
+    /// The i32 end of the match, `min(position + len(matched), len(str))`.
+    pub(super) end: u32,
+    /// The views of the template string.
+    pub(super) template: Str,
+    /// The i64 local holding the template string.
+    pub(super) template_value: u32,
+    /// i32 scratch: the template cursor, the start of the pending literal
+    /// run and the unit after a `$`.
+    pub(super) cursor: [u32; 3],
+    /// i32 scratch of [`emit_append_units`].
+    pub(super) tmp: [u32; 3],
+    /// `captures` and `namedCaptures`; `None` on the String path (no
+    /// captures, `namedCaptures` `undefined`), whose `$n` and `$<` stay
+    /// literal.
+    pub(super) captures: Option<Captures>,
+}
+
+/// The `captures` and `namedCaptures` of a [`Substitution`].
+#[derive(Clone, Copy)]
+pub(super) struct Captures {
+    /// The i64 dense array of the captures (strings or `undefined`).
+    pub(super) list: u32,
+    /// The i32 number of captures.
+    pub(super) count: u32,
+    /// The i64 `namedCaptures`: `undefined` or an object.
+    pub(super) named: u32,
+    /// i64 scratch.
+    pub(super) v: u32,
+    /// i32 scratch: the capture index and the length of the reference.
+    pub(super) index: u32,
+    /// i32 scratch.
+    pub(super) span: u32,
+}
+
+/// Append `GetSubstitution(matched, str, position, captures,
+/// namedCaptures, template)` (§22.1.3.19.1) to `sub.acc`: `$$` is `$`, `$&`
+/// the match, `` $` `` the units before it, `$'` those after it; with
+/// captures, `$n` / `$nn` (1..=99, the two-digit form when it names a
+/// capture) is the capture (`undefined` is empty) and `$<name>` is
+/// `ToString(Get(namedCaptures, name))` (`undefined` is empty) when
+/// `namedCaptures` is an object and a `>` follows. Every other `$` stays
+/// literal.
+pub(super) fn emit_substitution(
+    function: &mut FnBuilder<'_>,
+    sub: Substitution,
+    helpers: Helpers<'_>,
+) {
+    let (acc, sv, tm, tmp) = (sub.acc, sub.s, sub.template, sub.tmp);
+    let [k, lit, c] = sub.cursor;
     let append_units = |function: &mut FnBuilder<'_>,
                         src: Str,
                         from: &dyn Fn(&mut FnBuilder<'_>),
@@ -1927,7 +1986,7 @@ fn emit_substitution(function: &mut FnBuilder<'_>, frame: Frame, helpers: Helper
     let when = |function: &mut FnBuilder<'_>, unit: u8| {
         wasm!(function; LocalGet(c), I32Const(unit.into()), I32Eq, If(BlockType::Empty));
     };
-    tm.open(function, frame.i64(2));
+    tm.open(function, sub.template_value);
     wasm!(function;
         I32Const(0), LocalSet(k), I32Const(0), LocalSet(lit),
         Block(BlockType::Empty), Loop(BlockType::Empty),
@@ -1948,7 +2007,7 @@ fn emit_substitution(function: &mut FnBuilder<'_>, frame: Frame, helpers: Helper
         );
     });
     when(function, b'&');
-    wasm!(function; LocalGet(acc), I32WrapI64, LocalGet(t.p), Call(helpers.concat));
+    wasm!(function; LocalGet(acc), I32WrapI64, LocalGet(sub.matched), Call(helpers.concat));
     box_heap(function);
     wasm!(function; LocalSet(acc), End);
     when(function, b'`');
@@ -1956,18 +2015,24 @@ fn emit_substitution(function: &mut FnBuilder<'_>, frame: Frame, helpers: Helper
         function,
         sv,
         &|f| wasm!(f; I32Const(0)),
-        &|f| wasm!(f; LocalGet(pos)),
+        &|f| wasm!(f; LocalGet(sub.pos)),
     );
     wasm!(function; End);
     when(function, b'\'');
-    append_units(function, sv, &|f| wasm!(f; LocalGet(end)), &|f| {
-        wasm!(f; LocalGet(sv.n), LocalGet(end), I32Sub);
+    append_units(function, sv, &|f| wasm!(f; LocalGet(sub.end)), &|f| {
+        wasm!(f; LocalGet(sv.n), LocalGet(sub.end), I32Sub);
     });
     wasm!(function;
         End,
         LocalGet(k), I32Const(2), I32Add, LocalTee(k), LocalSet(lit),
         Else,
-        LocalGet(k), I32Const(1), I32Add, LocalSet(k),
+    );
+    if let Some(caps) = sub.captures {
+        emit_capture_reference(function, sub, caps, helpers);
+    } else {
+        wasm!(function; LocalGet(k), I32Const(1), I32Add, LocalSet(k));
+    }
+    wasm!(function;
         End,
         Br(0),
         End, End,
@@ -1975,6 +2040,158 @@ fn emit_substitution(function: &mut FnBuilder<'_>, frame: Frame, helpers: Helper
     append_units(function, tm, &|f| wasm!(f; LocalGet(lit)), &|f| {
         wasm!(f; LocalGet(tm.n), LocalGet(lit), I32Sub);
     });
+}
+
+/// The `$n` / `$nn` / `$<name>` arm of [`emit_substitution`] at the `$` at
+/// the cursor (the unit after it in `c`): the pending literal run and the
+/// reference's replacement are appended and the cursor moves past it; a
+/// reference that names nothing leaves the `$` literal (the cursor steps
+/// one unit).
+fn emit_capture_reference(
+    function: &mut FnBuilder<'_>,
+    sub: Substitution,
+    caps: Captures,
+    helpers: Helpers<'_>,
+) {
+    let (acc, tm, tmp) = (sub.acc, sub.template, sub.tmp);
+    let [k, lit, c] = sub.cursor;
+    let (index, span, v) = (caps.index, caps.span, caps.v);
+    let flush = |function: &mut FnBuilder<'_>| {
+        emit_append_units(
+            function,
+            helpers,
+            acc,
+            tm,
+            |f| wasm!(f; LocalGet(lit)),
+            |f| wasm!(f; LocalGet(k), LocalGet(lit), I32Sub),
+            tmp,
+        );
+    };
+    // `index` = the capture `$n` / `$nn` names (`0`: none), `span` its
+    // length with the `$`.
+    let in_range = |function: &mut FnBuilder<'_>| {
+        wasm!(function;
+            LocalGet(index), I32Const(1), I32Sub, LocalGet(caps.count), I32LtU,
+        );
+    };
+    wasm!(function;
+        LocalGet(c), I32Const(i32::from(b'0')), I32Sub, I32Const(10), I32LtU,
+        If(BlockType::Empty),
+        I32Const(0), LocalSet(index),
+        LocalGet(k), I32Const(2), I32Add, LocalGet(tm.n), I32LtU,
+        If(BlockType::Empty),
+    );
+    tm.unit(function, |f| wasm!(f; LocalGet(k), I32Const(2), I32Add));
+    wasm!(function;
+        I32Const(i32::from(b'0')), I32Sub, LocalTee(span), I32Const(10), I32LtU,
+        If(BlockType::Empty),
+        LocalGet(c), I32Const(i32::from(b'0')), I32Sub, I32Const(10), I32Mul, LocalGet(span), I32Add,
+        LocalSet(index),
+        I32Const(3), LocalSet(span),
+    );
+    in_range(function);
+    wasm!(function;
+        I32Eqz, If(BlockType::Empty), I32Const(0), LocalSet(index), End,
+        End,
+        End,
+        LocalGet(index), I32Eqz,
+        If(BlockType::Empty),
+        LocalGet(c), I32Const(i32::from(b'0')), I32Sub, LocalSet(index),
+        I32Const(2), LocalSet(span),
+    );
+    in_range(function);
+    wasm!(function;
+        I32Eqz, If(BlockType::Empty), I32Const(0), LocalSet(index), End,
+        End,
+        LocalGet(index),
+        If(BlockType::Empty),
+    );
+    flush(function);
+    wasm!(function; LocalGet(caps.list), I32WrapI64);
+    emit_array_elems(function);
+    wasm!(function;
+        LocalGet(index), I32Const(1), I32Sub, I32Const(3), I32Shl, I32Add,
+        I64Load(elem_slot(0)), LocalTee(v), I64Const(UNDEFINED_BITS), I64Ne,
+        If(BlockType::Empty),
+    );
+    append(function, acc, v, helpers);
+    wasm!(function;
+        End,
+        LocalGet(k), LocalGet(span), I32Add, LocalTee(k), LocalSet(lit),
+        Else,
+        LocalGet(k), I32Const(1), I32Add, LocalSet(k),
+        End,
+        Else,
+    );
+    emit_named_reference(function, sub, caps, helpers);
+    wasm!(function; End);
+}
+
+/// The `$<name>` arm of [`emit_capture_reference`]: with `namedCaptures` an
+/// object and a `>` after the `$<`, the pending literal run and
+/// `ToString(Get(namedCaptures, name))` (`undefined` is empty) are appended
+/// and the cursor moves past the `>`; otherwise the `$` stays literal. A
+/// throw returns.
+fn emit_named_reference(
+    function: &mut FnBuilder<'_>,
+    sub: Substitution,
+    caps: Captures,
+    helpers: Helpers<'_>,
+) {
+    let (acc, tm, tmp) = (sub.acc, sub.template, sub.tmp);
+    let [k, lit, c] = sub.cursor;
+    let (gt, v) = (caps.span, caps.v);
+    wasm!(function;
+        I32Const(-1), LocalSet(gt),
+        LocalGet(c), I32Const(i32::from(b'<')), I32Eq,
+        LocalGet(caps.named), I64Const(UNDEFINED_BITS), I64Ne, I32And,
+        If(BlockType::Empty),
+        LocalGet(k), I32Const(2), I32Add, LocalSet(caps.index),
+        Block(BlockType::Empty), Loop(BlockType::Empty),
+        LocalGet(caps.index), LocalGet(tm.n), I32GeU, BrIf(1),
+    );
+    tm.unit_at(function, caps.index);
+    wasm!(function;
+        I32Const(i32::from(b'>')), I32Eq,
+        If(BlockType::Empty), LocalGet(caps.index), LocalSet(gt), Br(2), End,
+        LocalGet(caps.index), I32Const(1), I32Add, LocalSet(caps.index),
+        Br(0),
+        End, End,
+        End,
+        LocalGet(gt), I32Const(-1), I32Eq,
+        If(BlockType::Empty),
+        LocalGet(k), I32Const(1), I32Add, LocalSet(k),
+        Else,
+    );
+    emit_append_units(
+        function,
+        helpers,
+        acc,
+        tm,
+        |f| wasm!(f; LocalGet(lit)),
+        |f| wasm!(f; LocalGet(k), LocalGet(lit), I32Sub),
+        tmp,
+    );
+    emit_substring(
+        function,
+        helpers.alloc,
+        tm,
+        |f| wasm!(f; LocalGet(k), I32Const(2), I32Add),
+        |f| wasm!(f; LocalGet(gt), LocalGet(k), I32Sub, I32Const(2), I32Sub),
+        tmp,
+    );
+    wasm!(function; LocalGet(caps.named), LocalGet(tmp[0]));
+    box_heap(function);
+    wasm!(function; I32Const(1), Call(helpers.to_key), Call(helpers.get), LocalSet(v));
+    return_if_pending(function);
+    wasm!(function; LocalGet(v), I64Const(UNDEFINED_BITS), I64Ne, If(BlockType::Empty));
+    to_string(function, v, helpers);
+    append(function, acc, v, helpers);
+    wasm!(function;
+        End,
+        LocalGet(gt), I32Const(1), I32Add, LocalTee(k), LocalSet(lit),
+        End,
+    );
 }
 
 /// `String.fromCharCode(...codeUnits)` / `String.fromCodePoint(...codePoints)`:

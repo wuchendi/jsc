@@ -1262,8 +1262,8 @@ pub(super) enum ProxyOp {
     Call,
 }
 
-/// The `RegExp` builtins of design/regexp.md §6 (X1: no Symbol methods, no
-/// `compile`, no legacy statics).
+/// The `RegExp` builtins of design/regexp.md §6 (no `compile`, no legacy
+/// statics).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RegExpOp {
     /// `%RegExp%` itself (§22.2.4.1).
@@ -1283,6 +1283,10 @@ pub(super) enum RegExpOp {
     /// The getter of the flag with this bit (`d=1 g=2 i=4 m=8 s=16 u=32
     /// v=64 y=128`): `hasIndices`, `global`, ...
     Flag(i32),
+    /// `RegExp.prototype[@@replace]` (§22.2.6.11).
+    Replace,
+    /// `RegExp.prototype[@@split]` (§22.2.6.14).
+    Split,
 }
 
 impl RegExpOp {
@@ -1300,7 +1304,7 @@ impl RegExpOp {
     ];
 
     /// Every op, in [`Builtin::ALL`] order.
-    pub(super) const ALL: [RegExpOp; 15] = [
+    pub(super) const ALL: [RegExpOp; 17] = [
         Self::Ctor,
         Self::Species,
         Self::Exec,
@@ -1316,6 +1320,8 @@ impl RegExpOp {
         Self::Flag(32),
         Self::Flag(64),
         Self::Flag(128),
+        Self::Replace,
+        Self::Split,
     ];
 
     /// The builtin's `name`.
@@ -1328,6 +1334,8 @@ impl RegExpOp {
             Self::ToString => "toString",
             Self::Flags => "get flags",
             Self::Source => "get source",
+            Self::Replace => "[Symbol.replace]",
+            Self::Split => "[Symbol.split]",
             Self::Flag(bit) => Self::FLAGS
                 .iter()
                 .find(|flag| flag.0 == bit)
@@ -1338,7 +1346,7 @@ impl RegExpOp {
     /// The builtin's `length`.
     pub(super) fn length(self) -> u32 {
         match self {
-            Self::Ctor => 2,
+            Self::Ctor | Self::Replace | Self::Split => 2,
             Self::Exec | Self::Test => 1,
             Self::Species | Self::ToString | Self::Flags | Self::Source | Self::Flag(_) => 0,
         }
@@ -2503,7 +2511,7 @@ impl StringOp {
 
 impl Builtin {
     /// Every builtin, in funcref-table (and `__fn_info`) order.
-    pub(super) const ALL: [Builtin; 499] = [
+    pub(super) const ALL: [Builtin; 501] = [
         Self::FunctionPrototype,
         Self::HasOwnProperty,
         Self::ObjectToString,
@@ -3099,6 +3107,8 @@ impl Builtin {
         Self::RegExp(RegExpOp::ALL[12]),
         Self::RegExp(RegExpOp::ALL[13]),
         Self::RegExp(RegExpOp::ALL[14]),
+        Self::RegExp(RegExpOp::ALL[15]),
+        Self::RegExp(RegExpOp::ALL[16]),
     ];
 
     /// The function's `name`.
@@ -4056,7 +4066,8 @@ fn proxy_entries(entries: &mut Vec<Entry>) {
 
 /// The own properties of `%RegExp%` (`length`, `name`, the non-writable
 /// `prototype`, `get [@@species]`) and of `%RegExp.prototype%`
-/// (`constructor`, `exec`, the getters, `test`, `toString`), in the spec's
+/// (`constructor`, `exec`, the getters, `[@@replace]`, `[@@split]`, `test`,
+/// `toString`), in the spec's
 /// property order (design/regexp.md §6.1, §6.4).
 fn regexp_entries(entries: &mut Vec<Entry>) {
     let ctor = Intrinsic::RegExp;
@@ -4084,6 +4095,12 @@ fn regexp_entries(entries: &mut Vec<Entry>) {
             Value::Method(Builtin::RegExp(op)),
         )
     };
+    let symbol = |well_known: WellKnown, op: RegExpOp| Entry {
+        intrinsic: proto,
+        key: Key::Symbol(well_known),
+        attrs: METHOD_ATTRS,
+        value: Value::Method(Builtin::RegExp(op)),
+    };
     entries.extend([
         entry(ctor, "length", FN_FACT_ATTRS, Value::Num(2.0)),
         entry(ctor, "name", FN_FACT_ATTRS, Value::Str("RegExp")),
@@ -4105,7 +4122,9 @@ fn regexp_entries(entries: &mut Vec<Entry>) {
         getter(RegExpOp::Flag(1)),
         getter(RegExpOp::Flag(4)),
         getter(RegExpOp::Flag(8)),
+        symbol(WellKnown::Replace, RegExpOp::Replace),
         getter(RegExpOp::Source),
+        symbol(WellKnown::Split, RegExpOp::Split),
         getter(RegExpOp::Flag(128)),
         method(RegExpOp::Test),
         method(RegExpOp::ToString),

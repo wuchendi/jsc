@@ -45,6 +45,7 @@ mod promise;
 mod proxy;
 mod reflect;
 mod regexp;
+mod regexp_symbols_replace;
 mod string;
 mod symbol;
 mod typed_array;
