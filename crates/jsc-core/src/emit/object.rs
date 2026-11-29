@@ -2025,6 +2025,10 @@ pub(super) fn emit_map_op<S: Sink>(
             function.instruction(&Instruction::LocalGet(handle));
             function.instruction(&Instruction::I32WrapI64);
             push_arg(function, 0);
+            // The key waits on the stack while the value evaluates: a function
+            // literal argument is passed in place and allocates, so a fresh
+            // closure key is rooted until `__map_set` takes it.
+            function.root_node(args.first().unwrap_or(&IrNode::Undefined));
             push_arg(function, 1);
             function.instruction(&Instruction::Call(helpers.map_set));
             function.instruction(&Instruction::LocalGet(handle));
