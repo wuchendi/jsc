@@ -6,7 +6,8 @@
 //! X2: the Symbol methods over `RegExpExec` (`@@replace` with the shared
 //! `GetSubstitution`) and the `RegExp` String Iterator; stage X3: lookbehind
 //! (backward matching), named and duplicate named groups, `groups` and
-//! `$<name>`, modifiers `(?ims-ims:…)` and `hasIndices` (`indices`).
+//! `$<name>`, modifiers `(?ims-ims:…)` and `hasIndices` (`indices`); stage
+//! X4: `RegExp.escape`.
 #![allow(clippy::expect_used)]
 
 mod common;
@@ -1137,5 +1138,48 @@ fn modifiers_restore_after_group() {
              /x(?m:$)|y$/.test("y\n"), /(?i:a)|b/.test("B"), /(?-i:a)A/i.test("aa"),
              /(?:(?i:a)|b)+c/.exec("bAbC"), /(?:(?i:a)|b)+c/.exec("bAbc")[0]])"#,
         r#"[false,true,false,true,false,true,false,false,true,true,false,false,true,null,"bAbc"]"#,
+    );
+}
+
+/// `RegExp.escape(S)` (§22.2.5.1, design/regexp.md §5.12): a leading ASCII
+/// letter or decimal digit is `\xHH`; `SyntaxCharacter` and `/` get a
+/// backslash; the `ControlEscape` units are `\t \n \v \f \r`; the
+/// other punctuators, white space and line terminators are `\xHH` /
+/// `\uHHHH` (lowercase hex), lone surrogates `\uHHHH`; everything else
+/// (a surrogate pair included) is copied. A non-string throws a
+/// `TypeError`; `escape` is a non-enumerable `length` 1 method of
+/// `%RegExp%` only.
+#[test]
+fn escape_all_rules() {
+    assert_string(
+        r#"const e = RegExp.escape;
+           JSON.stringify([e("abc"), e("Zz"), e("9a"), e("_a"), e(".a1"), e("\\B"),
+             e("^$\\.*+?()[]{}|/"), e(",-=<>#&!%:;@~'`\""), e("\t\n\v\f\r"),
+             e(" \u00a0\u1680\u2000\u200a\u202f\u205f\u3000\ufeff"),
+             e("\u2028\u2029"), e("\ud800x\udfff"), e("\udc00\ud800"), e("x-y")])"#,
+        r#"["\\x61bc","\\x5az","\\x39a","_a","\\.a1","\\\\B","\\^\\$\\\\\\.\\*\\+\\?\\(\\)\\[\\]\\{\\}\\|\\/","\\x2c\\x2d\\x3d\\x3c\\x3e\\x23\\x26\\x21\\x25\\x3a\\x3b\\x40\\x7e\\x27\\x60\\x22","\\t\\n\\v\\f\\r","\\x20\\xa0\\u1680\\u2000\\u200a\\u202f\\u205f\\u3000\\ufeff","\\u2028\\u2029","\\ud800x\\udfff","\\udc00\\ud800","\\x78\\x2dy"]"#,
+    );
+    assert_string(
+        r#"const e = RegExp.escape;
+           JSON.stringify([e("") === "", e("\u00e9\u0100") === "\u00e9\u0100",
+             e("\u200b\u0085") === "\u200b\u0085",
+             e("\ud83d\ude00.") === "\ud83d\ude00\\.",
+             e("a\ud83d\ude00") === "\\x61\ud83d\ude00",
+             e("\ud83d\ude00a") === "\ud83d\ude00a",
+             e("\ud83d\ud83d\ude00") === "\\ud83d\ud83d\ude00",
+             e("\u4f60\u597d") === "\u4f60\u597d"])"#,
+        "[true,true,true,true,true,true,true,true]",
+    );
+    assert_string(
+        r#"const r = [1, null, undefined, true, 1n, Symbol(), new String("a"),
+             { toString() { throw 0; } }].map((v) => {
+             try { RegExp.escape(v); return "no"; } catch (err) { return err instanceof TypeError; }
+           });
+           try { new RegExp.escape("a"); r.push("no"); } catch (err) { r.push(err instanceof TypeError); }
+           const d = Object.getOwnPropertyDescriptor(RegExp, "escape");
+           r.push(RegExp.escape.length, RegExp.escape.name, d.writable, d.enumerable,
+             d.configurable, "escape" in RegExp.prototype, typeof /a/.escape);
+           JSON.stringify(r)"#,
+        r#"[true,true,true,true,true,true,true,true,true,1,"escape",true,false,true,false,"undefined"]"#,
     );
 }
