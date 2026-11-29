@@ -1854,8 +1854,11 @@ Top-level `this` is the global object.
 **Accessor gate.** The accessor dispatch of `__get` / `__set` (and the
 inline accessor arms) is compiled only when `Helpers::has_accessors` is
 true: `sections.rs::program_has_accessors` (the program builds an accessor,
-reads a size inline, holds a computed key, names a gated constructor, or has
-an `IrNode::Str` in its name list), or a proxy, `RegExp`, or BigInt
+reads a size inline, holds a computed key, names a gated constructor, has
+an `IrNode::Str` in its name list, or meets any condition that leaves the
+module whole: `shake::dynamic_key`, `shake::runtime_key` or `holds_global`,
+under which a listed builtin is reachable by a name no body mentions, e.g.
+`s["uni" + "on"](b)` or `globalThis["Set"]`), or a proxy, `RegExp`, or BigInt
 binary-data program forces it. Without it `__get` returns an accessor pair
 as a raw value. So every builtin that performs a `Get` that can reach an
 accessor no user code builds (an intrinsic getter such as

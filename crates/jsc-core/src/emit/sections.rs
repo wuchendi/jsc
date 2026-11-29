@@ -1607,9 +1607,23 @@ fn program_has_reflect(program: &IrProgram) -> bool {
     })
 }
 
+/// Whether `__get` / `__set` need their accessor dispatch for the program's
+/// own code (DESIGN.md §6.4 "Accessor gate"): it builds an accessor, reads a
+/// size inline, names a gated constructor or a name in the list below (a
+/// builtin whose `Get` reaches an intrinsic getter), uses a computed key, or
+/// meets a condition that leaves the module whole ([`shake::dynamic_key`],
+/// [`shake::runtime_key`], [`holds_global`]), under which such a builtin is
+/// reachable by a name no body mentions (`s["uni" + "on"](b)`).
 fn program_has_accessors(program: &IrProgram) -> bool {
     let computed = |key: &IrNode| !matches!(key, IrNode::Str(_) | IrNode::Num(_));
+    let (reflect, proxies) = (program_has_reflect(program), program_has_proxies(program));
     program_any(program, |n| match n {
+        _ if shake::dynamic_key(n)
+            || shake::runtime_key(n, reflect, proxies)
+            || holds_global(n) =>
+        {
+            true
+        }
         IrNode::MakeAccessor { .. }
         | IrNode::SizeRead { .. }
         | IrNode::Intrinsic(GlobalIntrinsic::Ctor(

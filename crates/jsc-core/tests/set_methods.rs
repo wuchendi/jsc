@@ -439,3 +439,27 @@ fn set_methods_with_plain_set_likes_without_accessors() {
         );
     }
 }
+
+/// Set methods reached by a name no body mentions, in programs without any
+/// accessor: the left-whole conditions open the accessor dispatch too.
+#[test]
+fn set_methods_reached_without_their_names() {
+    assert_output(
+        "const s = new Set([1, 2]), b = new Set([2, 3]); console.log([...s[\"uni\" + \"on\"](b)].join())",
+        "1,2,3\n",
+    );
+    assert_output(
+        "let a = new Set([1, 2, 3]), b = new Set([2, 3, 4]); let m = \"intersection\"; \
+         console.log([...a[m](b)].join())",
+        "2,3\n",
+    );
+    assert_output(
+        "console.log([...new globalThis[\"Set\"]([1, 2]).union(new Set([3]))].join())",
+        "1,2,3\n",
+    );
+    assert_output(
+        "const S = globalThis[\"Se\" + \"t\"]; const a = new S([1, 2]); \
+         const m = [\"is\", \"Subset\", \"Of\"].join(\"\"); console.log(a[m](new S([1, 2, 3])))",
+        "true\n",
+    );
+}
