@@ -442,3 +442,35 @@ fn long_zips_survive_gc_stress() {
         "89700 24850 202\n",
     );
 }
+
+// --- the accessor gate (DESIGN.md §6.4) ----------------------------------------------
+
+#[test]
+fn statics_work_without_any_user_accessor() {
+    // No getter or setter anywhere: naming `Iterator` keeps the accessor
+    // dispatch of `__get`, and the bodies need nothing more.
+    assert_string(
+        "const a = [...Iterator.concat([1], new Set([2]))].join();
+         const b = JSON.stringify([...Iterator.zip([[1, 2], [3]], { mode: 'longest', padding: [0, 9] })]);
+         const c = JSON.stringify([...Iterator.zipKeyed({ x: [1], y: [2, 3] }, { mode: 'longest' })]);
+         a + ' ' + b + ' ' + c",
+        r#"1,2 [[1,3],[2,9]] [{"x":1,"y":2},{"y":3}]"#,
+    );
+}
+
+#[test]
+fn statics_run_user_and_intrinsic_getters() {
+    assert_string(
+        "const item = { get [Symbol.iterator]() { return function () { return [1].values(); }; } };
+         const values = { get a() { return [7, 8]; } };
+         const options = { get mode() { return 'longest'; } };
+         const z = [...Iterator.zipKeyed(values, options)].map((r) => r.a).join();
+         [...Iterator.concat(item)].join() + ' ' + z",
+        "1 7,8",
+    );
+    // `Get(padding, key)` reaches the intrinsic `size` getter of a Map.
+    assert_string(
+        "JSON.stringify([...Iterator.zipKeyed({ size: [], b: [1] }, { mode: 'longest', padding: new Map([[0, 0]]) })])",
+        r#"[{"size":1,"b":1}]"#,
+    );
+}

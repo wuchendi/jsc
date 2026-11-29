@@ -1874,8 +1874,13 @@ accessor no user code builds (an intrinsic getter such as
 `%Set.prototype%`'s `size`) must list the names that keep it in
 `program_has_accessors`: the Set methods (`union` .. `isDisjointFrom`, which
 read `size` off their argument through `GetSetRecord`) are listed through
-`SetMethodOp::ALL`. A `Get` that can reach only a user accessor needs no
-name, because building that accessor (`MakeAccessor`) opens the gate.
+`SetMethodOp::ALL`. The `Iterator` statics (`from`, `concat`, `zip`,
+`zipKeyed`, whose `Get`s of `@@iterator`, `next`, `value`, `mode`,
+`padding` and `zipKeyed` values can reach any getter) need no name of
+their own: they are reachable only through `%Iterator%`, and naming
+`Iterator` (global, intrinsic or string) already opens the gate. A `Get`
+that can reach only a user accessor needs no name, because building that
+accessor (`MakeAccessor`) opens the gate.
 
 **Binary-data gate.** A program that never touches binary data emits and
 executes exactly what it would without it (every `tests/opcount` row is
