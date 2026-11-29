@@ -1630,6 +1630,8 @@ fn program_has_accessors(program: &IrProgram) -> bool {
             "defineProperties",
             "create",
             "assign",
+            "allKeyed",
+            "allSettledKeyed",
             "__proto__",
             "__defineGetter__",
             "__defineSetter__",

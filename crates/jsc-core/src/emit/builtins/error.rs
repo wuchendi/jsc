@@ -1,4 +1,4 @@
-//! `%Error.prototype%` methods.
+//! `%Error.prototype%` methods and `Error.isError`.
 
 #[allow(clippy::wildcard_imports)]
 use super::*;
@@ -42,9 +42,24 @@ fn string_field(
     return_if_pending(function);
 }
 
+/// Emit the body of `Error.prototype.toString` or `Error.isError`.
+pub(super) fn emit(
+    builtin: Builtin,
+    function: &mut FnBuilder<'_>,
+    frame: Frame,
+    strings: &StrOffsets,
+    helpers: Helpers<'_>,
+) {
+    if builtin == Builtin::ErrorIsError {
+        emit_is_error(function, frame);
+    } else {
+        emit_to_string(function, frame, strings, helpers);
+    }
+}
+
 /// `Error.prototype.toString()`: `name` (default `"Error"`) and `message`
 /// (default `""`) joined by `": "`, either alone when the other is empty.
-pub(super) fn emit_to_string(
+fn emit_to_string(
     function: &mut FnBuilder<'_>,
     frame: Frame,
     strings: &StrOffsets,
@@ -83,4 +98,16 @@ pub(super) fn emit_to_string(
         End,
         I64ExtendI32U, I64Const(HEAP_BITS), I64Or,
     );
+}
+
+/// `Error.isError(arg)`: whether `arg` has an `[[ErrorData]]` slot, i.e. is a
+/// `CLASS_ERROR` object (DESIGN.md §7.7) — every native or engine-raised error
+/// and every instance a subclass constructor gets from `super()`, but not an
+/// ordinary object inheriting from `%Error.prototype%`, nor a proxy.
+fn emit_is_error(function: &mut FnBuilder<'_>, frame: Frame) {
+    let arg = frame.i64(0);
+    frame.arg(function, 0);
+    wasm!(function; LocalSet(arg), I64Const(TRUE_BITS), I64Const(FALSE_BITS));
+    emit_is_wrapper(function, arg, abi::CLASS_ERROR);
+    wasm!(function; Select);
 }

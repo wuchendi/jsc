@@ -116,3 +116,27 @@ fn set_method_modules_validate() {
         validate(src, true, 1);
     }
 }
+
+/// Programs that keep `Promise.try`, `Promise.allKeyed`,
+/// `Promise.allSettledKeyed` and `Error.isError`: a dynamic key (the whole
+/// module) with each called by name, and each called by name alone.
+const PROMISE_KEYED_PROGRAMS: [&str; 2] = [
+    "let o = {}; let k = \"a\" + \"b\"; o[k] = 1; \
+     Promise.try((a, b) => a + b, 1, 2).then((v) => console.log(v)); \
+     Promise.try(() => { throw 1; }).catch((e) => console.log(e)); \
+     Promise.allKeyed({ x: 1, y: Promise.resolve(2) }).then((r) => console.log(r.x + r.y)); \
+     Promise.allSettledKeyed({ x: Promise.reject(3) }).then((r) => console.log(r.x.status)); \
+     Promise.allKeyed(1).catch((e) => console.log(e instanceof TypeError)); \
+     console.log(o.ab, Error.isError(new TypeError()), Error.isError({}))",
+    "Promise.try(() => 1); Promise.allKeyed({ a: 1 }); Promise.allSettledKeyed({ a: 1 }); \
+     console.log(Error.isError(new Error()))",
+];
+
+#[test]
+fn promise_keyed_try_is_error_modules_validate() {
+    for src in PROMISE_KEYED_PROGRAMS {
+        validate(src, false, 0);
+        validate(src, true, 0);
+        validate(src, true, 1);
+    }
+}
