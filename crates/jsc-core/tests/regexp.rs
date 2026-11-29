@@ -1152,6 +1152,16 @@ fn modifiers_restore_after_group() {
 /// `TypeError`; `escape` is a non-enumerable `length` 1 method of
 /// `%RegExp%` only.
 #[test]
+fn escape_only_initial_alphanumeric() {
+    assert_string(
+        r#"const e = RegExp.escape;
+           JSON.stringify([e("a.b*c"), e("foo bar"), e("1a2"), e("_a"), e(""), e("a"),
+             e("Z9z")])"#,
+        r#"["\\x61\\.b\\*c","\\x66oo\\x20bar","\\x31a2","_a","","\\x61","\\x5a9z"]"#,
+    );
+}
+
+#[test]
 fn escape_all_rules() {
     assert_string(
         r#"const e = RegExp.escape;
