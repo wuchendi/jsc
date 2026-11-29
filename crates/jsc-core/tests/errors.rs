@@ -270,6 +270,62 @@ fn finally_all_three_shape() {
     );
 }
 
+/// A call inside `finally` does not drop the completion routed through it:
+/// every callee's own direct return (and its own `finally`) reuses the
+/// pending-completion channel, which the `finally` sets aside around its body.
+#[test]
+fn finally_calls_keep_the_pending_return() {
+    assert_output(
+        "function g() { return 'g'; }
+         function h() { try { return 'h'; } finally { g(); } }
+         function f1() { try { return 1; } finally { g(); } }
+         function f2() { try { return 1 + [2].length; } finally { h(); } }
+         function f3() { const o = { k: 'v' }; try { return o; } finally { g(); [1].map(x => x); } }
+         function f4() { try { return 'a'; } finally { try { return 'b'; } finally { g(); } } }
+         const arrow = () => { try { return 'arrow'; } finally { g(); } };
+         console.log(f1(), f2(), f3().k, f4(), arrow(), h())",
+        "1 2 v b arrow h\n",
+    );
+}
+
+/// `break` / `continue` / labelled `break` through a `finally` that calls a
+/// function keep their loop targets.
+#[test]
+fn finally_calls_keep_the_pending_break_and_continue() {
+    assert_output(
+        "function g() { return 'g'; }
+         const log = [];
+         for (let i = 0; i < 4; i++) {
+           try { if (i === 1) continue; if (i === 3) break; log.push(i); } finally { g(); }
+         }
+         outer: for (const k of [1, 2]) {
+           for (const j of [1, 2]) { try { if (j === 1) continue outer; } finally { g(); } }
+           log.push('never');
+         }
+         lab: { try { break lab; } finally { g(); } log.push('never'); }
+         log.push('end');
+         console.log(log.join())",
+        "0,2,end\n",
+    );
+}
+
+/// A throw out of a `finally` supersedes the pending return; an outer
+/// `finally` afterwards does not resume the stale return.
+#[test]
+fn finally_throw_supersedes_the_pending_return() {
+    assert_output(
+        "function g() { return 'g'; }
+         function f() {
+           try { try { return 1; } finally { g(); throw new Error('x'); } }
+           catch (e) { g(); }
+           finally { g(); }
+           return 'after';
+         }
+         console.log(f())",
+        "after\n",
+    );
+}
+
 // --- Error/TypeError/RangeError objects ---------------------------------------
 
 /// `new Error(msg)` is a plain heap object carrying `.name`/`.message`; a thrown

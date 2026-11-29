@@ -315,6 +315,71 @@ fn await_using_rejections_and_async_generators() {
     );
 }
 
+/// The scope's completion survives the disposal `finally`: returns, loop
+/// jumps and throws, also when the disposer returns a value.
+#[test]
+fn the_completion_survives_the_disposal() {
+    assert_output(
+        &format!(
+            "{R}
+             const v = {{ [Symbol.dispose]() {{ log.push('v'); return 'disposer'; }} }};
+             function lit() {{ using x = v; return 1; }}
+             function comp(n) {{ using x = v; return n * 2 + [1, 2].length; }}
+             function obj() {{ using x = v; return {{ k: 'o' }}; }}
+             function nested() {{ using a = r('a'); {{ using b = r('b'); return 'inner'; }} }}
+             function outer() {{ using a = r('oa'); {{ using b = r('ob'); }} return 'outer'; }}
+             const arrow = () => {{ using x = v; return 'arrow'; }};
+             function forOf() {{ for (const i of [1, 2, 3]) {{ using x = r('f' + i); if (i === 2) return i; }} }}
+             console.log(lit(), comp(3), obj().k, nested(), outer(), arrow(), forOf());
+             console.log(log.join())"
+        ),
+        "1 8 o inner outer arrow 2\nv,v,v,b,a,ob,oa,v,f1,f2\n",
+    );
+    assert_output(
+        &format!(
+            "{R}
+             const out = [];
+             for (let i = 0; i < 4; i++) {{
+               using x = r('i' + i);
+               if (i === 1) continue;
+               if (i === 3) break;
+               out.push(i);
+             }}
+             l1: for (const k of [1, 2]) {{ for (const j of [1, 2]) {{ using w = r('w' + k + j); continue l1; }} out.push('never'); }}
+             lab: {{ using z = r('z'); break lab; }}
+             out.push('after');
+             const err = new Error('boom');
+             function t() {{ using x = r('t'); throw err; }}
+             try {{ t(); }} catch (e) {{ out.push(e === err); }}
+             console.log(out.join(), log.join())"
+        ),
+        "0,2,after,true i0,i1,i2,i3,w11,w21,z,t\n",
+    );
+}
+
+/// The same in async functions (`using` and `await using`) and generators.
+#[test]
+fn the_completion_survives_async_and_generator_disposal() {
+    assert_output(
+        "const log = [];
+         const s = { [Symbol.dispose]() { log.push('s'); return 'ignored'; } };
+         const a = { [Symbol.asyncDispose]() { log.push('a'); return Promise.resolve('ignored'); } };
+         async function f1() { using x = s; return 1; }
+         async function f2() { await using x = a; return { k: 2 }; }
+         async function f3() { await using x = s; using y = s; await null; return 'three'; }
+         async function f4() { await using x = a; throw new Error('e4'); }
+         function* g() { using x = s; yield 'y'; return 'done'; }
+         async function main() {
+           console.log(await f1(), (await f2()).k, await f3());
+           try { await f4(); } catch (e) { console.log(e.message); }
+           const it = g();
+           console.log(JSON.stringify(it.next()), JSON.stringify(it.next()), log.join());
+         }
+         main();",
+        "1 2 three\ne4\n{\"value\":\"y\",\"done\":false} {\"value\":\"done\",\"done\":true} s,a,s,s,a,s\n",
+    );
+}
+
 // --- gc_stress (DESIGN.md §7.10.6) ----------------------------------------------
 
 #[test]
@@ -341,6 +406,18 @@ fn for_of_allocating_per_iteration_gc_stress() {
          for (using x of src()) { const tmp = [x.s, { k: x.s }]; }
          console.log(n)",
         "50\n",
+    );
+}
+
+#[test]
+fn returned_object_survives_an_allocating_disposer_gc_stress() {
+    assert_same_under_gc_stress(
+        "const d = { [Symbol.dispose]() { const junk = []; for (let i = 0; i < 50; i++) junk.push({ i, s: 'x' + i }); return junk; } };
+         function f(n) { using x = d; return { n, tag: 'r' + n }; }
+         let out = '';
+         for (let i = 0; i < 5; i++) { const o = f(i); out += o.tag; }
+         console.log(out)",
+        "r0r1r2r3r4\n",
     );
 }
 
