@@ -22,10 +22,14 @@ const MALFORMED: CalleeErrorText<'static> = ["URI malformed", "URIError: URI mal
 const STRING_LENGTH: CalleeErrorText<'static> =
     ["Invalid string length", "RangeError: Invalid string length"];
 
-/// The static strings of this family.
-pub(super) fn strings() -> impl Iterator<Item = &'static str> {
-    [MALFORMED, STRING_LENGTH].into_iter().flatten().chain([""])
-}
+/// The static strings of this family, interned only behind its name gate
+/// (DESIGN.md §6.4; `""` is always interned).
+pub(super) const STRINGS: [&str; 4] = [
+    MALFORMED[0],
+    MALFORMED[1],
+    STRING_LENGTH[0],
+    STRING_LENGTH[1],
+];
 
 /// The code units every encode leaves unescaped (`uriUnescaped`).
 const URI_UNESCAPED: &str =

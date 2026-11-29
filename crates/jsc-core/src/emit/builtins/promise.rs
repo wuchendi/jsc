@@ -93,10 +93,17 @@ pub(super) fn strings() -> impl Iterator<Item = &'static str> {
         .chain(SELF_RESOLUTION)
         .chain(NOT_CONSTRUCTOR)
         .chain(RESOLVE_NOT_CALLABLE)
-        .chain(KEYED_NOT_OBJECT)
-        .chain(TRY_NOT_CALLABLE)
         .chain(["then", CONSTRUCTOR, "resolve"])
 }
+
+/// The static strings of `Promise.try` / `allKeyed` / `allSettledKeyed`,
+/// interned only behind their name gate (DESIGN.md §6.4).
+pub(super) const KEYED_STRINGS: [&str; 4] = [
+    KEYED_NOT_OBJECT[0],
+    KEYED_NOT_OBJECT[1],
+    TRY_NOT_CALLABLE[0],
+    TRY_NOT_CALLABLE[1],
+];
 
 /// The `() -> i64` self-resolution constructor: a fresh [`SELF_RESOLUTION`]
 /// `TypeError`. `__promise_settle` rejects a promise fulfilled with itself
