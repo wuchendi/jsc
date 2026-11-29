@@ -37,6 +37,12 @@ const RAW_DATA: i32 = 8;
 /// `source` of the empty pattern and of `%RegExp.prototype%`.
 const EMPTY_SOURCE: &str = "(?:)";
 
+/// The `TypeError` of `RegExp.escape` over a non-string.
+const ESCAPE_NOT_STRING: CalleeErrorText<'static> = [
+    "RegExp.escape argument must be a string",
+    "TypeError: RegExp.escape argument must be a string",
+];
+
 /// The match result's named properties, in creation order.
 const RESULT_KEYS: [&str; 4] = ["index", "input", "groups", "indices"];
 
@@ -64,6 +70,8 @@ pub(in crate::emit) fn strings() -> impl Iterator<Item = &'static str> {
         "source",
         "constructor",
         "prototype",
+        ESCAPE_NOT_STRING[0],
+        ESCAPE_NOT_STRING[1],
     ]
     .into_iter()
     .chain(RESULT_KEYS)
@@ -950,6 +958,249 @@ pub(in crate::emit) fn emit_rx_escape(
     finish_builder(f)
 }
 
+/// The locals of [`emit_escape`].
+#[derive(Clone, Copy)]
+struct Encode {
+    /// The rooted base of the input string.
+    s: u32,
+    len: u32,
+    /// The input's width (`1` two-byte).
+    w: u32,
+    i: u32,
+    c: u32,
+    /// The output length (counting) or write position.
+    n: u32,
+    /// The unit's [`encode_kind`].
+    k: u32,
+    /// The rooted base of the output string.
+    dst: u32,
+}
+
+/// [`encode_kind`]: copied unchanged.
+const ENC_COPY: i32 = 0;
+/// [`encode_kind`]: a backslash, then the unit.
+const ENC_BACKSLASH: i32 = 1;
+/// [`encode_kind`]: a `ControlEscape` (`\t \n \v \f \r`).
+const ENC_CONTROL: i32 = 2;
+/// [`encode_kind`]: `\xHH` (unit `<= 0xFF`) or `\uHHHH`.
+const ENC_HEX: i32 = 3;
+/// [`encode_kind`]: a surrogate pair, both units copied.
+const ENC_PAIR: i32 = 4;
+
+/// `SyntaxCharacter` and `/`: escaped with a backslash.
+const ENC_SYNTAX: &[u8] = b"^$\\.*+?()[]{}|/";
+/// The other punctuators and U+0020 SPACE: escaped as `\xHH`.
+const ENC_PUNCT: &[u8] = b",-=<>#&!%:;@~'`\" ";
+/// The `WhiteSpace` / `LineTerminator` code points above `0x7F` (`Zs`,
+/// U+FEFF, U+2028, U+2029) as inclusive ranges: escaped as `\xHH` /
+/// `\uHHHH`.
+const ENC_SPACES: [(i32, i32); 8] = [
+    (0xA0, 0xA0),
+    (0x1680, 0x1680),
+    (0x2000, 0x200A),
+    (0x2028, 0x2029),
+    (0x202F, 0x202F),
+    (0x205F, 0x205F),
+    (0x3000, 0x3000),
+    (0xFEFF, 0xFEFF),
+];
+
+/// The `(low, high)` 64-bit halves of the ASCII bit set of `chars`.
+fn ascii_set(chars: &[u8]) -> (i64, i64) {
+    let (mut lo, mut hi) = (0_u64, 0_u64);
+    for &c in chars {
+        if c < 64 {
+            lo |= 1 << c;
+        } else {
+            hi |= 1 << (c & 63);
+        }
+    }
+    (lo.cast_signed(), hi.cast_signed())
+}
+
+/// Push `1` when the unit in i32 `c` is an ASCII member of `chars`.
+fn in_ascii_set(f: &mut FnBuilder<'_>, c: u32, chars: &[u8]) {
+    let (lo, hi) = ascii_set(chars);
+    wasm!(f;
+        I64Const(lo), I64Const(hi), LocalGet(c), I32Const(64), I32LtU, Select,
+        LocalGet(c), I64ExtendI32U, I64ShrU, I32WrapI64, I32Const(1), I32And,
+        LocalGet(c), I32Const(0x80), I32LtU, I32And,
+    );
+}
+
+/// Set i32 `e.k` to the `EncodeForRegExpEscape` kind (§22.2.5.1.1) of unit
+/// `e.c` at `e.i`: a surrogate pair is copied and a lone surrogate is
+/// `\uHHHH`; a leading ASCII letter or decimal digit is `\xHH`; then
+/// [`ENC_SYNTAX`], the `ControlEscape` units `9..=13`, [`ENC_PUNCT`] and
+/// [`ENC_SPACES`]; anything else is copied.
+fn encode_kind(f: &mut FnBuilder<'_>, e: Encode) {
+    wasm!(f;
+        LocalGet(e.c), I32Const(0xF800), I32And, I32Const(0xD800), I32Eq,
+        If(BlockType::Empty),
+        I32Const(ENC_HEX), LocalSet(e.k),
+        LocalGet(e.c), I32Const(0xFC00), I32And, I32Const(0xD800), I32Eq,
+        If(BlockType::Empty),
+    );
+    emit_surrogate_pair_at(f, e.s, e.i, e.len);
+    wasm!(f;
+        If(BlockType::Empty), I32Const(ENC_PAIR), LocalSet(e.k), End,
+        End,
+        Else,
+        LocalGet(e.i), I32Eqz,
+        LocalGet(e.c), I32Const(0x20), I32Or, I32Const(i32::from(b'a')), I32Sub,
+        I32Const(26), I32LtU,
+        LocalGet(e.c), I32Const(i32::from(b'0')), I32Sub, I32Const(10), I32LtU, I32Or,
+        I32And,
+        If(BlockType::Empty),
+        I32Const(ENC_HEX), LocalSet(e.k),
+        Else,
+    );
+    in_ascii_set(f, e.c, ENC_SYNTAX);
+    wasm!(f;
+        If(BlockType::Empty),
+        I32Const(ENC_BACKSLASH), LocalSet(e.k),
+        Else,
+        LocalGet(e.c), I32Const(9), I32Sub, I32Const(5), I32LtU,
+        If(BlockType::Empty),
+        I32Const(ENC_CONTROL), LocalSet(e.k),
+        Else,
+    );
+    in_ascii_set(f, e.c, ENC_PUNCT);
+    for (lo, hi) in ENC_SPACES {
+        wasm!(f; LocalGet(e.c), I32Const(lo), I32Sub, I32Const(hi - lo + 1), I32LtU, I32Or);
+    }
+    wasm!(f;
+        I32Const(ENC_HEX), I32Const(ENC_COPY), Select, LocalSet(e.k),
+        End, End, End, End,
+    );
+}
+
+/// One pass of `RegExp.escape` over `e.s`: `count` adds each output run's
+/// length to `e.n`; otherwise each unit is stored at `e.n` (then advanced)
+/// into `e.dst`, of the input's width. Hex digits are lowercase.
+fn encode_pass(f: &mut FnBuilder<'_>, e: Encode, count: bool) {
+    let put = |f: &mut FnBuilder<'_>, unit: &dyn Fn(&mut FnBuilder<'_>)| {
+        if !count {
+            emit_store_unit(f, e.dst, e.n, e.w, unit);
+        }
+        wasm!(f; LocalGet(e.n), I32Const(1), I32Add, LocalSet(e.n));
+    };
+    let lit = |f: &mut FnBuilder<'_>, byte: u8| put(f, &|f| wasm!(f; I32Const(i32::from(byte))));
+    let nibble = |f: &mut FnBuilder<'_>, shift: i32| {
+        put(f, &|f| {
+            wasm!(f;
+                LocalGet(e.c), I32Const(shift), I32ShrU, I32Const(15), I32And,
+                I32Const(i32::from(b'0')), I32Const(i32::from(b'a') - 10),
+                LocalGet(e.c), I32Const(shift), I32ShrU, I32Const(15), I32And,
+                I32Const(10), I32LtU, Select, I32Add,
+            );
+        });
+    };
+    wasm!(f;
+        I32Const(0), LocalSet(e.i),
+        I32Const(0), LocalSet(e.n),
+        Block(BlockType::Empty), Loop(BlockType::Empty),
+        LocalGet(e.i), LocalGet(e.len), I32GeU, BrIf(1),
+    );
+    emit_str_unit(f, e.s, e.i, e.w);
+    wasm!(f; LocalSet(e.c));
+    encode_kind(f, e);
+    wasm!(f;
+        LocalGet(e.k), I32Const(ENC_COPY), I32Eq,
+        LocalGet(e.k), I32Const(ENC_PAIR), I32Eq, I32Or,
+        If(BlockType::Empty),
+    );
+    put(f, &|f| wasm!(f; LocalGet(e.c)));
+    wasm!(f;
+        LocalGet(e.k), I32Const(ENC_PAIR), I32Eq,
+        If(BlockType::Empty),
+        LocalGet(e.i), I32Const(1), I32Add, LocalSet(e.i),
+    );
+    emit_str_unit(f, e.s, e.i, e.w);
+    wasm!(f; LocalSet(e.c));
+    put(f, &|f| wasm!(f; LocalGet(e.c)));
+    wasm!(f; End, Else);
+    lit(f, b'\\');
+    wasm!(f; LocalGet(e.k), I32Const(ENC_BACKSLASH), I32Eq, If(BlockType::Empty));
+    put(f, &|f| wasm!(f; LocalGet(e.c)));
+    wasm!(f; Else, LocalGet(e.k), I32Const(ENC_CONTROL), I32Eq, If(BlockType::Empty));
+    let controls = [(9, b't'), (10, b'n'), (11, b'v'), (12, b'f')];
+    for (unit, letter) in controls {
+        wasm!(f; LocalGet(e.c), I32Const(unit), I32Eq, If(BlockType::Empty));
+        lit(f, letter);
+        wasm!(f; Else);
+    }
+    lit(f, b'r');
+    for _ in controls {
+        wasm!(f; End);
+    }
+    wasm!(f; Else, LocalGet(e.c), I32Const(0xFF), I32LeU, If(BlockType::Empty));
+    lit(f, b'x');
+    wasm!(f; Else);
+    lit(f, b'u');
+    nibble(f, 12);
+    nibble(f, 8);
+    wasm!(f; End);
+    nibble(f, 4);
+    nibble(f, 0);
+    wasm!(f;
+        End, End, End,
+        LocalGet(e.i), I32Const(1), I32Add, LocalSet(e.i),
+        Br(0),
+        End, End,
+    );
+}
+
+/// `RegExp.escape(S)` (§22.2.5.1): a non-string throws a `TypeError`;
+/// otherwise [`encode_pass`] counts, then writes a fresh string of the
+/// input's width (narrowed to the canonical form). Out of memory returns
+/// `undefined` with the `RangeError` pending.
+fn emit_escape(
+    function: &mut FnBuilder<'_>,
+    frame: Frame,
+    strings: &StrOffsets,
+    helpers: Helpers<'_>,
+) {
+    let arg = frame.i64(0);
+    let e = Encode {
+        s: frame.base(0),
+        len: frame.w32(0),
+        w: frame.w32(1),
+        i: frame.w32(2),
+        c: frame.w32(3),
+        n: frame.w32(4),
+        k: frame.w32(5),
+        dst: frame.base(1),
+    };
+    let total = frame.w32(6);
+    frame.arg(function, 0);
+    wasm!(function; LocalSet(arg));
+    emit_is_string(function, arg);
+    wasm!(function; I32Eqz, If(BlockType::Empty));
+    throw_type_error(function, frame, ESCAPE_NOT_STRING, strings, helpers);
+    wasm!(function;
+        End,
+        LocalGet(arg), I32WrapI64, LocalTee(e.s),
+        I32Load(m32(abi::STR_LEN_OFFSET)), LocalSet(e.len),
+    );
+    emit_str_two_byte(function, e.s);
+    wasm!(function; LocalSet(e.w));
+    encode_pass(function, e, true);
+    wasm!(function; LocalGet(e.n), LocalSet(total));
+    emit_alloc_str(
+        function,
+        helpers.alloc,
+        |f| wasm!(f; LocalGet(total)),
+        |f| wasm!(f; LocalGet(e.w)),
+        e.dst,
+        &OOM_RETURN_UNDEFINED,
+    );
+    encode_pass(function, e, false);
+    emit_str_canonical(function, e.w, e.dst, e.i, e.n);
+    wasm!(function; LocalGet(e.dst));
+    box_heap(function);
+}
+
 /// Emit the body of the `RegExp` builtin `op`.
 pub(super) fn emit(
     op: RegExpOp,
@@ -966,6 +1217,7 @@ pub(super) fn emit(
         RegExpOp::ToString => emit_to_string(function, frame, strings, helpers),
         RegExpOp::Flags => emit_flags(function, frame, strings, helpers),
         RegExpOp::Source | RegExpOp::Flag(_) => emit_getter(op, function, frame, strings, helpers),
+        RegExpOp::Escape => emit_escape(function, frame, strings, helpers),
         RegExpOp::Match
         | RegExpOp::MatchAll
         | RegExpOp::Search

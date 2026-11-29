@@ -92,7 +92,7 @@ pub(super) enum Intrinsic {
     /// the thirteen `Reflect` functions and `@@toStringTag` `"Reflect"`.
     Reflect,
     /// `%RegExp%` (design/regexp.md §6.1): the constructor (`length` 2), its
-    /// `prototype` and `get [@@species]`.
+    /// `prototype`, `escape` and `get [@@species]`.
     RegExp,
     /// `%RegExp.prototype%` (design/regexp.md §6.1): an ordinary object, not
     /// a `RegExp` instance, holding `constructor`, `exec`, `test`,
@@ -1304,6 +1304,8 @@ pub(super) enum RegExpOp {
     Replace,
     /// `RegExp.prototype[@@split]` (§22.2.6.14).
     Split,
+    /// `RegExp.escape` (§22.2.5.1).
+    Escape,
 }
 
 impl RegExpOp {
@@ -1321,7 +1323,7 @@ impl RegExpOp {
     ];
 
     /// Every op, in [`Builtin::ALL`] order.
-    pub(super) const ALL: [RegExpOp; 21] = [
+    pub(super) const ALL: [RegExpOp; 22] = [
         Self::Ctor,
         Self::Species,
         Self::Exec,
@@ -1343,6 +1345,7 @@ impl RegExpOp {
         Self::IteratorNext,
         Self::Replace,
         Self::Split,
+        Self::Escape,
     ];
 
     /// The builtin's `name`.
@@ -1365,6 +1368,7 @@ impl RegExpOp {
             Self::MatchAll => "[Symbol.matchAll]",
             Self::Search => "[Symbol.search]",
             Self::IteratorNext => "next",
+            Self::Escape => "escape",
         }
     }
 
@@ -1372,7 +1376,12 @@ impl RegExpOp {
     pub(super) fn length(self) -> u32 {
         match self {
             Self::Ctor | Self::Replace | Self::Split => 2,
-            Self::Exec | Self::Test | Self::Match | Self::MatchAll | Self::Search => 1,
+            Self::Exec
+            | Self::Test
+            | Self::Match
+            | Self::MatchAll
+            | Self::Search
+            | Self::Escape => 1,
             Self::Species
             | Self::ToString
             | Self::Flags
@@ -2541,7 +2550,7 @@ impl StringOp {
 
 impl Builtin {
     /// Every builtin, in funcref-table (and `__fn_info`) order.
-    pub(super) const ALL: [Builtin; 505] = [
+    pub(super) const ALL: [Builtin; 506] = [
         Self::FunctionPrototype,
         Self::HasOwnProperty,
         Self::ObjectToString,
@@ -3143,6 +3152,7 @@ impl Builtin {
         Self::RegExp(RegExpOp::ALL[18]),
         Self::RegExp(RegExpOp::ALL[19]),
         Self::RegExp(RegExpOp::ALL[20]),
+        Self::RegExp(RegExpOp::ALL[21]),
     ];
 
     /// The function's `name`.
@@ -4099,7 +4109,7 @@ fn proxy_entries(entries: &mut Vec<Entry>) {
 }
 
 /// The own properties of `%RegExp%` (`length`, `name`, the non-writable
-/// `prototype`, `get [@@species]`), of `%RegExp.prototype%` (`constructor`,
+/// `prototype`, `escape`, `get [@@species]`), of `%RegExp.prototype%` (`constructor`,
 /// `exec`, the getters, `test`, `toString`, then the Symbol methods) and of
 /// `%RegExpStringIteratorPrototype%` (`next`, `@@toStringTag`), in the
 /// spec's property order (design/regexp.md §6.1, §6.4, §6.5).
@@ -4133,6 +4143,12 @@ fn regexp_entries(entries: &mut Vec<Entry>) {
         entry(ctor, "length", FN_FACT_ATTRS, Value::Num(2.0)),
         entry(ctor, "name", FN_FACT_ATTRS, Value::Str("RegExp")),
         entry(ctor, "prototype", CONST_ATTRS, Value::Intrinsic(proto)),
+        entry(
+            ctor,
+            RegExpOp::Escape.name(),
+            METHOD_ATTRS,
+            Value::Method(Builtin::RegExp(RegExpOp::Escape)),
+        ),
         Entry {
             intrinsic: ctor,
             key: Key::Symbol(WellKnown::Species),

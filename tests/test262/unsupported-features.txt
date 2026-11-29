@@ -12,7 +12,6 @@
 regexp-legacy-features
 regexp-unicode-property-escapes
 regexp-v-flag
-RegExp.escape
 legacy-regexp
 
 # Binary data: immutable buffers, shared memory, Atomics (no constructors)
