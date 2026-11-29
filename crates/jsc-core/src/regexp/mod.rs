@@ -11,9 +11,9 @@
 //! iterative [`Parser::parse_class_set_expression`]: both keep an explicit
 //! stack, so pattern nesting never recurses on the compiler's stack.
 //!
-//! Constructs of later stages (the `v` flag, property escapes) are parsed and
-//! checked in full, then refused with a "not supported yet" issue, unless the
-//! pattern also has a real syntax error, which wins.
+//! Property names and values resolve through the generated `NAMES` table
+//! (`emit/regexp_data.rs`, layout in `emit/regexp/data.rs`), the same table
+//! the guest engine reads, so both parsers accept exactly the same names.
 
 pub mod syntax;
 #[cfg(test)]
@@ -52,26 +52,39 @@ pub struct PatternInfo {
     pub captures: u32,
 }
 
-/// The seven binary properties of strings (`v` mode only).
-const STRING_PROPERTIES: [&str; 7] = [
-    "Basic_Emoji",
-    "Emoji_Keycap_Sequence",
-    "RGI_Emoji_Modifier_Sequence",
-    "RGI_Emoji_Flag_Sequence",
-    "RGI_Emoji_Tag_Sequence",
-    "RGI_Emoji_ZWJ_Sequence",
-    "RGI_Emoji",
-];
+/// `NAMES` namespace: `General_Category`, `Script`, `Script_Extensions` and
+/// their aliases (`0` gc, `1` sc, `2` scx).
+pub(crate) const NS_PROPERTY: usize = 0;
+/// `NAMES` namespace: `General_Category` values and aliases.
+pub(crate) const NS_GENERAL_CATEGORY: usize = 1;
+/// `NAMES` namespace: `Script` values and aliases.
+pub(crate) const NS_SCRIPT: usize = 2;
+/// `NAMES` namespace: the binary properties and aliases.
+pub(crate) const NS_BINARY: usize = 3;
+/// `NAMES` namespace: the properties of strings (`v` mode only).
+pub(crate) const NS_STRINGS: usize = 4;
 
-/// The property names of the `name=value` form.
-const NON_BINARY_PROPERTIES: [&str; 6] = [
-    "General_Category",
-    "gc",
-    "Script",
-    "sc",
-    "Script_Extensions",
-    "scx",
-];
+/// The id of `name` in namespace `space` of the generated `NAMES` table:
+/// five namespaces back to back, each `[count: u16 LE]` then `count`
+/// entries `(len: u8, name bytes, id: u8)` (exact, case-sensitive).
+pub(crate) fn property_name_id(space: usize, name: &str) -> Option<u8> {
+    let names = crate::emit::regexp_data::NAMES;
+    let mut at = 0;
+    for current in 0..=space {
+        let count = u16::from_le_bytes([*names.get(at)?, *names.get(at + 1)?]);
+        at += 2;
+        for _ in 0..count {
+            let len = usize::from(*names.get(at)?);
+            let bytes = names.get(at + 1..at + 1 + len)?;
+            let id = *names.get(at + 1 + len)?;
+            if current == space && bytes == name.as_bytes() {
+                return Some(id);
+            }
+            at += len + 2;
+        }
+    }
+    None
+}
 
 /// Parse `flags` into flag bits (§4.3).
 pub fn parse_flags(flags: &str) -> Result<u8, SyntaxIssue> {
@@ -108,17 +121,11 @@ pub fn parse(pattern: &[u32], flags: &str) -> Result<PatternInfo, SyntaxIssue> {
     let bits = parse_flags(flags)?;
     let unicode = bits & (FLAG_U | FLAG_V) != 0;
     let mut parser = Parser::new(normalize(pattern, unicode), unicode, bits & FLAG_V != 0);
-    if bits & FLAG_V != 0 {
-        parser.not_supported(SyntaxIssue::UnsupportedUnicodeSets);
-    }
     parser.parse_pattern()?;
-    match parser.unsupported {
-        Some(issue) => Err(issue),
-        None => Ok(PatternInfo {
-            flags: bits,
-            captures: parser.captures,
-        }),
-    }
+    Ok(PatternInfo {
+        flags: bits,
+        captures: parser.captures,
+    })
 }
 
 /// The characters of `pattern` for the mode (see [`parse`]).
@@ -365,8 +372,6 @@ struct Parser {
     names: HashMap<String, Vec<usize>>,
     alts: Vec<AltNode>,
     disjunctions: usize,
-    /// The first construct of a later stage.
-    unsupported: Option<SyntaxIssue>,
 }
 
 impl Parser {
@@ -382,12 +387,7 @@ impl Parser {
             names: HashMap::new(),
             alts: Vec::new(),
             disjunctions: 0,
-            unsupported: None,
         }
-    }
-
-    fn not_supported(&mut self, issue: SyntaxIssue) {
-        self.unsupported.get_or_insert(issue);
     }
 
     fn peek(&self) -> Option<u32> {
@@ -756,25 +756,32 @@ impl Parser {
     }
 
     /// `CharacterClassEscape` :: `p{…}` / `P{…}` (the `p` read): the
-    /// `UnicodePropertyValueExpression`, checked as far as this stage can
-    /// (the forms, the non-binary property names and the properties of
-    /// strings; value and lone-name resolution needs the stage-X4 tables, so
-    /// every property escape is "not supported yet" for now). Returns
-    /// `MayContainStrings`.
+    /// `UnicodePropertyValueExpression`, its name and value resolved through
+    /// the `NAMES` table (§22.2.2.9 tables 67-70, exact names and aliases).
+    /// Returns `MayContainStrings`.
     fn parse_character_class_escape_property(
         &mut self,
         negated: bool,
     ) -> Result<bool, SyntaxIssue> {
         let (name, value) = self.parse_unicode_property_value_expression()?;
-        self.not_supported(SyntaxIssue::UnsupportedPropertyEscape);
-        if value.is_some() {
-            if !NON_BINARY_PROPERTIES.contains(&name.as_str()) {
-                return Err(SyntaxIssue::InvalidPropertyName);
-            }
+        if let Some(value) = value {
+            let space = match property_name_id(NS_PROPERTY, &name) {
+                Some(0) => NS_GENERAL_CATEGORY,
+                Some(_) => NS_SCRIPT,
+                None => return Err(SyntaxIssue::InvalidPropertyName),
+            };
+            return match property_name_id(space, &value) {
+                Some(_) => Ok(false),
+                None => Err(SyntaxIssue::InvalidPropertyName),
+            };
+        }
+        if property_name_id(NS_GENERAL_CATEGORY, &name).is_some()
+            || property_name_id(NS_BINARY, &name).is_some()
+        {
             return Ok(false);
         }
-        if !STRING_PROPERTIES.contains(&name.as_str()) {
-            return Ok(false);
+        if property_name_id(NS_STRINGS, &name).is_none() {
+            return Err(SyntaxIssue::InvalidPropertyName);
         }
         if !self.sets {
             return Err(SyntaxIssue::PropertyOfStringsWithoutV);

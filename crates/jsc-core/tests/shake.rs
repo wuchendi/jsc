@@ -697,6 +697,43 @@ fn programs_without_regexp_drop_the_engine() {
     );
 }
 
+/// The regexp property tables (passive segments 1-3: `GC` / `SC` / `SCX` /
+/// `BINARY`, `EMOJI_STRINGS`, `NAMES`) ship only with the engine: a program
+/// that cannot create a `RegExp` carries none of them; every `RegExp`
+/// program does, since the kept `__rx_compile` can call their loaders
+/// (design/regexp.md §3.8, Q6 (a)), and property programs run on them.
+#[test]
+fn regexp_tables_ship_with_the_engine() {
+    // Bytes of `NAMES` (a property name, a property of strings).
+    let tables = ["Script_Extensions", "RGI_Emoji_ZWJ_Sequence"];
+    let plain = compile_with("console.log('hi')", options(false)).expect("compiles");
+    let strings =
+        compile_with("console.log('ab'.replace('a', 'b'))", options(false)).expect("compiles");
+    for text in tables {
+        assert!(!carries(&plain, text), "plain program carries `{text}`");
+        assert!(!carries(&strings, text), "string program carries `{text}`");
+    }
+    for src in [
+        "console.log(/a/.test('a'))",
+        r"console.log(/\p{Lu}/u.test('A'))",
+        r"console.log(/\p{RGI_Emoji}/v.test('a'))",
+        "console.log(new RegExp('a').test('a'))",
+    ] {
+        let wasm = compile_with(src, options(false)).expect("compiles");
+        for text in tables {
+            assert!(carries(&wasm, text), "`{src}` lacks `{text}`");
+        }
+        assert!(
+            plain.len() + 60_000 < wasm.len(),
+            "`{src}` carries the tables: {} vs {}",
+            plain.len(),
+            wasm.len()
+        );
+    }
+    same(r"/^\p{Lu}\p{scx=Grek}$/u.test('A\u03b1')", "true");
+    same(r"/^[\p{RGI_Emoji}--\q{x}]$/v.test('\u{1F600}')", "true");
+}
+
 /// A run-time member key leaves the module whole, and opens the `RegExp`
 /// gate with it: `"xa"[k]("a")` can reach `String.prototype.search`, which
 /// runs the real engine (design/regexp.md §3.8); so does reflection under a

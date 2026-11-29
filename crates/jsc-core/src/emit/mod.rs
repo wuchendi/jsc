@@ -1867,7 +1867,7 @@ mod promise_engine;
 mod props;
 mod realm;
 mod regexp;
-mod regexp_data;
+pub(crate) mod regexp_data;
 mod registry;
 mod render;
 mod roots;

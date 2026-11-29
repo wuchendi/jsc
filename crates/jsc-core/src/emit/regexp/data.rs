@@ -38,7 +38,9 @@
 //!
 //! `\p{name=value}` looks `name` up in namespace 0 and `value` in 1 (gc)
 //! or 2 (sc, scx); a lone `\p{name}` tries namespace 1, then 3, then (under
-//! `v`) 4.
+//! `v`) 4. `__rx_name` is that lookup, shared by `__rx_validate` and the
+//! guest parser; the compile-time parser (`crate::regexp`) reads the same
+//! table.
 //!
 //! # Decoding a property's ranges (segment 1)
 //!
@@ -64,16 +66,34 @@
 //! `[strings: varint]` then `(n: u8, cp: varint × n)` strings (`n ≥ 2`),
 //! sorted by code points.
 
-use wasm_encoder::{Function, Instruction};
+use wasm_encoder::{BlockType, Function, Instruction};
 
 use super::super::regexp_data::{
     BINARY, EMOJI_STRINGS, FOLD, GC, ID_CONTINUE, ID_START, NAMES, SC, SCX,
 };
 use super::super::{
-    Helpers, LeafSet, RAW_I32, RX_FOLD_GLOBAL, RX_NAMES_GLOBAL, RX_PROPS_GLOBAL, RX_STRINGS_GLOBAL,
-    helper_builder,
+    Helpers, LeafSet, RAW_I32, ROOT_BASE, RX_FOLD_GLOBAL, RX_NAMES_GLOBAL, RX_PROPS_GLOBAL,
+    RX_STRINGS_GLOBAL, emit_str_two_byte, helper_builder,
 };
-use super::{Asm, alloc_raw};
+use super::{Asm, alloc_raw, m8, m16, unit};
+
+pub(super) use crate::regexp::{
+    NS_BINARY, NS_GENERAL_CATEGORY, NS_PROPERTY, NS_SCRIPT, NS_STRINGS,
+};
+
+/// The derived binary property `Any` (ids below it are `BINARY` parts).
+pub(super) const BINARY_ANY: i32 = 50;
+/// The derived binary property `ASCII`.
+pub(super) const BINARY_ASCII: i32 = 51;
+/// The derived binary property `Assigned`.
+pub(super) const BINARY_ASSIGNED: i32 = 52;
+/// The `EMOJI_STRINGS` parts; id `6` (`RGI_Emoji`) is their union.
+pub(super) const STRING_PARTS: i32 = 6;
+
+/// The gc value id of `Cn` (`Assigned` is its complement).
+pub(super) fn gc_unassigned() -> i32 {
+    crate::regexp::property_name_id(NS_GENERAL_CATEGORY, "Cn").map_or(0, i32::from)
+}
 
 /// Bytes of a fold run `(start: u24, len: u8, delta: i32, stride: u8)`.
 pub(super) const FOLD_RECORD: i32 = 9;
@@ -197,6 +217,66 @@ pub(super) fn emit_load(helpers: Helpers<'_>, leaves: &LeafSet, segment: Segment
         I32Const(0),
         End,
     );
+    a.finish()
+}
+
+/// `__rx_name(src, start, end, space) -> id | -1`: see
+/// [`Helpers::rx_name`]. A linear scan: the namespaces before `space` are
+/// skipped entry by entry.
+pub(super) fn emit_name(leaves: &LeafSet) -> Function {
+    let params = [ROOT_BASE, RAW_I32, RAW_I32, RAW_I32];
+    let mut a = Asm::new(helper_builder(leaves, &params, &[RAW_I32; 7]));
+    let (src, start, end, space) = (0, 1, 2, 3);
+    let (width, at, count, len, k, ns, unit_at) = (4, 5, 6, 7, 8, 9, 10);
+    emit_str_two_byte(&mut a, src);
+    wasm!(a;
+        LocalSet(width),
+        GlobalGet(RX_NAMES_GLOBAL), I32Const(super::RAW_DATA), I32Add, LocalSet(at),
+        Loop(BlockType::Empty),
+    );
+    let spaces = a.label();
+    wasm!(a;
+        LocalGet(at), I32Load16U(m16(0)), LocalSet(count),
+        LocalGet(at), I32Const(2), I32Add, LocalSet(at),
+        Block(BlockType::Empty), Loop(BlockType::Empty),
+    );
+    let (entries_done, entries) = (a.label() - 1, a.label());
+    wasm!(a; LocalGet(count), I32Eqz);
+    a.br_if(entries_done);
+    wasm!(a;
+        LocalGet(at), I32Load8U(m8(0)), LocalSet(len),
+        LocalGet(ns), LocalGet(space), I32Eq,
+        LocalGet(len), LocalGet(end), LocalGet(start), I32Sub, I32Eq, I32And,
+        If(BlockType::Empty),
+        I32Const(0), LocalSet(k),
+        Block(BlockType::Empty), Loop(BlockType::Empty),
+    );
+    let (differ, chars) = (a.label() - 1, a.label());
+    wasm!(a;
+        LocalGet(k), LocalGet(len), I32GeU, If(BlockType::Empty),
+        LocalGet(at), LocalGet(len), I32Add, I32Load8U(m8(1)), Return,
+        End,
+        LocalGet(start), LocalGet(k), I32Add, LocalSet(unit_at),
+    );
+    unit(&mut a, src, unit_at, width);
+    wasm!(a; LocalGet(at), LocalGet(k), I32Add, I32Load8U(m8(1)), I32Ne);
+    a.br_if(differ);
+    wasm!(a; LocalGet(k), I32Const(1), I32Add, LocalSet(k));
+    a.br(chars);
+    wasm!(a;
+        End, End,
+        End,
+        LocalGet(at), LocalGet(len), I32Add, I32Const(2), I32Add, LocalSet(at),
+        LocalGet(count), I32Const(1), I32Sub, LocalSet(count),
+    );
+    a.br(entries);
+    wasm!(a;
+        End, End,
+        LocalGet(ns), LocalGet(space), I32GeU, If(BlockType::Empty), I32Const(-1), Return, End,
+        LocalGet(ns), I32Const(1), I32Add, LocalSet(ns),
+    );
+    a.br(spaces);
+    wasm!(a; End, Unreachable, End);
     a.finish()
 }
 

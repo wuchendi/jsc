@@ -14,7 +14,23 @@
 //! followed by a state node holding, while it is open, the enclosing
 //! alternative and term and the enclosing open group (and, for good, the
 //! number of its first capturing group). Class items live after the nodes
-//! as `(lo, hi)` u32 pairs; a class escape is `(ESCAPE | letter, 0)`.
+//! as `(lo, hi)` u32 pairs: a character range, or with [`ESCAPE`] set in
+//! `lo` a tagged item: a class escape `(ESCAPE | letter, 0)`, a property
+//! escape ([`ITEM_PROP`]), a `\q{…}` string ([`ITEM_STR`]), or a set
+//! operation of a `v`-mode class ([`ITEM_MARK`] ..).
+//!
+//! A `v`-mode class (design §4.1, §5.9) is a postfix program over sets of
+//! (code-point ranges, strings): operands push their sets, a union level
+//! just concatenates them; an intersection or subtraction level opens with
+//! [`ITEM_MARK`] (the start of its first operand), puts an [`ITEM_MARK`]
+//! before each further operand and its operator ([`ITEM_INTER`] /
+//! [`ITEM_SUB`]) after it, and ends with [`ITEM_DROP`]; a nested `[^…]`
+//! opens with [`ITEM_MARK`] and ends with [`ITEM_COMPL`]. Each nesting
+//! level keeps one item slot open while it is parsed (its operator, a
+//! pending operator, its negation, and its parent level's slot), which
+//! becomes that opening [`ITEM_MARK`] or an [`ITEM_NOP`] when it closes.
+//! Every item takes at least one pattern unit, so the items fit the one
+//! item per unit the buffer reserves.
 //!
 //! It runs after [`super::validate`] accepted the pattern (the grammar of
 //! design §4.1, exactly as the compile-time parser reads it), so its own
@@ -25,7 +41,8 @@
 use wasm_encoder::{BlockType, Instruction, ValType};
 
 use super::super::static_key;
-use super::compile::{Ctx, E_SYNTAX, E_TYPE};
+use super::compile::{Ctx, E_SYNTAX};
+use super::data::{NS_BINARY, NS_GENERAL_CATEGORY, NS_PROPERTY, NS_SCRIPT, NS_STRINGS};
 use super::{Asm, BACKREF_LIST, Input, PROG_DATA, alloc_raw, m8, m16, m32, read_char, unit};
 use crate::regexp::SyntaxIssue;
 
@@ -91,15 +108,67 @@ pub(super) const N_BACKREF: i32 = 12;
 /// `max` in `b`, the first capture group inside in `c` and the one after
 /// the last in `next`), `c` `min`, `flags` `1` when lazy.
 pub(super) const N_QUANT: i32 = 13;
+/// A class that may contain strings (`v` mode, design §5.9): items
+/// `b .. b + c`, never negated; compiled to `CLASS_STR` when its set has
+/// strings.
+pub(super) const N_CLASS_STR: i32 = 14;
 
-/// The marker bit of a class-escape item.
+/// The marker bit of a tagged class item.
 pub(super) const ESCAPE: i32 = i32::MIN;
+/// The tag bits of a tagged item's `lo` (`0`: a class escape letter).
+pub(super) const ITEM_TAG: i32 = 0xF00;
+/// A property escape: `lo` bit 0 set for `\P`, `hi` = [`PROP_SHIFT`]ed
+/// kind ([`PROP_GC`] ..) | id.
+pub(super) const ITEM_PROP: i32 = 0x100;
+/// A string of `hi` code points (`0` or at least two), each in the `lo` of
+/// the `hi` items after it.
+pub(super) const ITEM_STR: i32 = 0x200;
+/// Push the current set boundary.
+pub(super) const ITEM_MARK: i32 = 0x300;
+/// Pop the boundary of the right operand; the left one starts at the
+/// boundary below it: replace both by their intersection.
+pub(super) const ITEM_INTER: i32 = 0x400;
+/// As [`ITEM_INTER`], the difference.
+pub(super) const ITEM_SUB: i32 = 0x500;
+/// Pop a boundary and complement the set above it (no strings).
+pub(super) const ITEM_COMPL: i32 = 0x600;
+/// Pop a boundary.
+pub(super) const ITEM_DROP: i32 = 0x700;
+/// Nothing (a union level's slot).
+pub(super) const ITEM_NOP: i32 = 0x800;
+/// An open level's slot (while parsing only): operator bits [`LV_OP`],
+/// [`LV_PENDING`], [`LV_NEG`]; `hi` the parent level's slot (`-1` none).
+const ITEM_LEVEL: i32 = 0x900;
+/// [`ITEM_LEVEL`]: `0` union, `1` intersection, `2` subtraction.
+const LV_OP: i32 = 3;
+/// [`ITEM_LEVEL`]: an operator waits for its right operand.
+const LV_PENDING: i32 = 4;
+/// [`ITEM_LEVEL`]: a nested `[^…]`.
+const LV_NEG: i32 = 8;
+/// The kind shift of a property item's `hi`.
+pub(super) const PROP_SHIFT: i32 = 8;
+/// Property kind: a `General_Category` value.
+pub(super) const PROP_GC: i32 = 0;
+/// Property kind: a `Script` value.
+pub(super) const PROP_SC: i32 = 1;
+/// Property kind: a `Script_Extensions` value.
+pub(super) const PROP_SCX: i32 = 2;
+/// Property kind: a binary property.
+pub(super) const PROP_BINARY: i32 = 3;
+/// Property kind: a property of strings.
+pub(super) const PROP_STRINGS: i32 = 4;
+const _: () = assert!(
+    PROP_GC == 0 && PROP_SC == 1 && PROP_SCX == 2,
+    "the name=value kinds are the NAMES namespace-0 ids"
+);
 
 /// A saturated quantifier bound: ∞.
 pub(super) const INFINITE: i32 = -1;
 
 /// The `SyntaxCharacter`s (§22.2.1).
 const SYNTAX_CHARACTERS: &[u8] = b"^$\\.*+?()[]{}|";
+/// The `ClassSetReservedPunctuator`s (§22.2.1), escapable in a `v` class.
+const CLASS_SET_RESERVED_PUNCTUATORS: &[u8] = b"&-!#%,:;<=>@`~";
 
 /// Push `1` when the ASCII unit in i32 local `ch` is one of `set`.
 fn in_set(a: &mut Asm<'_>, ch: u32, set: &[u8]) {
@@ -129,20 +198,15 @@ fn is_ascii_word(a: &mut Asm<'_>, ch: u32) {
     );
 }
 
-/// Raise `issue` (a `SyntaxError`, or the `TypeError` of a later-stage
-/// construct). [`super::validate`] has accepted every pattern this parser
-/// sees, so these exits are a parity guard only: they throw the issue the
-/// shared table names rather than build a wrong program.
+/// Raise the `SyntaxError` `issue`. [`super::validate`] has accepted every
+/// pattern this parser sees, so these exits are a parity guard only: they
+/// throw the issue the shared table names rather than build a wrong
+/// program.
 pub(super) fn fail(a: &mut Asm<'_>, cx: &Ctx<'_>, issue: SyntaxIssue) {
     let l = &cx.l;
-    let kind = if issue.is_not_supported() {
-        E_TYPE
-    } else {
-        E_SYNTAX
-    };
     wasm!(a;
         I32Const(static_key(cx.strings, issue.message())), LocalSet(l.reason),
-        I32Const(kind), LocalSet(l.ekind),
+        I32Const(E_SYNTAX), LocalSet(l.ekind),
     );
     a.br(cx.err);
 }
@@ -313,7 +377,11 @@ pub(super) fn emit_parse(a: &mut Asm<'_>, cx: &Ctx<'_>) {
         wasm!(a; End);
     }
     is(a, b'[');
+    wasm!(a; LocalGet(l.vmode), If(BlockType::Empty));
+    class_set(a, cx);
+    wasm!(a; Else);
     class(a, cx);
+    wasm!(a; End);
     next(a, parse);
     wasm!(a; End);
     is(a, b'\\');
@@ -1001,24 +1069,115 @@ fn escape(a: &mut Asm<'_>, cx: &Ctx<'_>) {
     term(a, cx, N_BACKREF, |a| wasm!(a; LocalGet(l.out)), true);
     a.br(done);
     wasm!(a; End);
-    property_escape(a, cx);
+    is_property_letter(a, cx);
+    wasm!(a; If(BlockType::Empty));
+    property_item(a, cx);
+    new_node(a, cx, N_CLASS);
+    wasm!(a; LocalGet(l.sel), I32Const(PROP_SHIFT), I32ShrU, I32Const(PROP_STRINGS), I32Eq, If(BlockType::Empty));
+    node_set8(a, cx, l.x, KIND, |a| wasm!(a; I32Const(N_CLASS_STR)));
+    wasm!(a; End);
+    node_set(a, cx, l.x, B, |a| wasm!(a; LocalGet(l.nr)));
+    node_set(a, cx, l.x, C, |a| wasm!(a; I32Const(1)));
+    item(
+        a,
+        cx,
+        |a| wasm!(a; LocalGet(l.lo)),
+        |a| wasm!(a; LocalGet(l.sel)),
+    );
+    append(a, cx);
+    wasm!(a; I32Const(1), LocalSet(l.qok));
+    a.br(done);
+    wasm!(a; End);
     char_escape(a, cx);
     term(a, cx, N_CHAR, |a| wasm!(a; LocalGet(l.c)), true);
     wasm!(a; End);
 }
 
-/// `\p` / `\P` (in `c`): a later-stage construct under `u`, an invalid
-/// escape otherwise.
-fn property_escape(a: &mut Asm<'_>, cx: &Ctx<'_>) {
+/// Push whether the escape letter in `c` is `p` / `P`; outside `u` / `v`
+/// that is an invalid escape (a parity guard).
+fn is_property_letter(a: &mut Asm<'_>, cx: &Ctx<'_>) {
     let l = &cx.l;
     wasm!(a;
-        LocalGet(l.c), I32Const(0x20), I32Or, I32Const(i32::from(b'p')), I32Eq, If(BlockType::Empty),
-        LocalGet(l.umode), If(BlockType::Empty),
+        LocalGet(l.c), I32Const(0x20), I32Or, I32Const(i32::from(b'p')), I32Eq,
+        LocalGet(l.umode), I32Eqz, I32And,
     );
-    fail(a, cx, SyntaxIssue::UnsupportedPropertyEscape);
-    wasm!(a; End);
-    fail(a, cx, SyntaxIssue::InvalidEscape);
-    wasm!(a; End);
+    fail_if(a, cx, SyntaxIssue::InvalidEscape);
+    wasm!(a; LocalGet(l.c), I32Const(0x20), I32Or, I32Const(i32::from(b'p')), I32Eq);
+}
+
+/// Scan `UnicodePropertyValueCharacters` from `i` (`i` past them).
+fn property_characters(a: &mut Asm<'_>, cx: &Ctx<'_>) {
+    let l = &cx.l;
+    wasm!(a; Block(BlockType::Empty), Loop(BlockType::Empty));
+    let (done, again) = (a.label() - 1, a.label());
+    peek_at(a, cx, 0);
+    wasm!(a; LocalSet(l.z));
+    is_ascii_word(a, l.z);
+    wasm!(a; I32Eqz);
+    a.br_if(done);
+    wasm!(a; LocalGet(l.i), I32Const(1), I32Add, LocalSet(l.i));
+    a.br(again);
+    wasm!(a; End, End);
+}
+
+/// `\p{…}` / `\P{…}` (the letter in `c`, `i` past it): `lo` = the item's
+/// `lo` ([`ITEM_PROP`], bit 0 for `\P`), `sel` = its kind and id, resolved
+/// through `__rx_name` exactly as [`super::validate`] resolved them; a
+/// property of strings sets `hs`.
+fn property_item(a: &mut Asm<'_>, cx: &Ctx<'_>) {
+    let l = &cx.l;
+    let (name, rx_name) = (cx.helpers.rx_load_names(), cx.helpers.rx_name());
+    peek_at(a, cx, 0);
+    wasm!(a; I32Const(i32::from(b'{')), I32Ne);
+    fail_if(a, cx, SyntaxIssue::InvalidPropertyName);
+    wasm!(a; LocalGet(l.i), I32Const(1), I32Add, LocalTee(l.i), LocalSet(l.pstart));
+    property_characters(a, cx);
+    wasm!(a; LocalGet(l.i), LocalSet(l.pend), LocalGet(l.i), LocalSet(l.vstart), LocalGet(l.i), LocalSet(l.vend));
+    peek_at(a, cx, 0);
+    wasm!(a; I32Const(i32::from(b'=')), I32Eq, LocalTee(l.y), If(BlockType::Empty));
+    wasm!(a; LocalGet(l.i), I32Const(1), I32Add, LocalTee(l.i), LocalSet(l.vstart));
+    property_characters(a, cx);
+    wasm!(a; LocalGet(l.i), LocalSet(l.vend), End);
+    peek_at(a, cx, 0);
+    wasm!(a; I32Const(i32::from(b'}')), I32Ne);
+    fail_if(a, cx, SyntaxIssue::InvalidPropertyName);
+    wasm!(a; LocalGet(l.i), I32Const(1), I32Add, LocalSet(l.i), Call(name), I32Eqz);
+    a.br_if(cx.oom);
+    let lookup = |a: &mut Asm<'_>, start: u32, end: u32, space: &dyn Fn(&mut Asm<'_>)| {
+        wasm!(a; LocalGet(l.src), LocalGet(start), LocalGet(end));
+        space(a);
+        wasm!(a; Call(rx_name));
+    };
+    let space = |n: usize| move |a: &mut Asm<'_>| wasm!(a; I32Const(i32::try_from(n).unwrap_or(0)));
+    // `z` = the kind, `sel` = the id.
+    wasm!(a; LocalGet(l.y), If(BlockType::Empty));
+    lookup(a, l.pstart, l.pend, &space(NS_PROPERTY));
+    wasm!(a; LocalTee(l.z), I32Const(0), I32LtS);
+    fail_if(a, cx, SyntaxIssue::InvalidPropertyName);
+    lookup(a, l.vstart, l.vend, &|a| {
+        wasm!(a;
+            I32Const(i32::try_from(NS_GENERAL_CATEGORY).unwrap_or(0)),
+            I32Const(i32::try_from(NS_SCRIPT).unwrap_or(0)),
+            LocalGet(l.z), I32Eqz, Select,
+        );
+    });
+    wasm!(a; LocalSet(l.sel), Else, I32Const(PROP_GC), LocalSet(l.z));
+    lookup(a, l.pstart, l.pend, &space(NS_GENERAL_CATEGORY));
+    wasm!(a; LocalTee(l.sel), I32Const(0), I32LtS, If(BlockType::Empty), I32Const(PROP_BINARY), LocalSet(l.z));
+    lookup(a, l.pstart, l.pend, &space(NS_BINARY));
+    wasm!(a; LocalTee(l.sel), I32Const(0), I32LtS, If(BlockType::Empty), I32Const(PROP_STRINGS), LocalSet(l.z));
+    lookup(a, l.pstart, l.pend, &space(NS_STRINGS));
+    wasm!(a;
+        LocalSet(l.sel), I32Const(1), LocalSet(l.hs),
+        End, End, End,
+        LocalGet(l.sel), I32Const(0), I32LtS,
+    );
+    fail_if(a, cx, SyntaxIssue::InvalidPropertyName);
+    wasm!(a;
+        LocalGet(l.z), I32Const(PROP_SHIFT), I32Shl, LocalGet(l.sel), I32Or, LocalSet(l.sel),
+        LocalGet(l.c), I32Const(i32::from(b'P')), I32Eq, I32Const(ESCAPE | ITEM_PROP), I32Or,
+        LocalSet(l.lo),
+    );
 }
 
 /// Push the value of the hex digit in i32 local `ch`, `-1` when it is none.
@@ -1221,7 +1380,7 @@ fn class(a: &mut Asm<'_>, cx: &Ctx<'_>) {
         a,
         cx,
         |a| wasm!(a; LocalGet(l.hi)),
-        |a| wasm!(a; LocalGet(l.hi), I32Const(0), LocalGet(l.cesc), I32Eqz, Select),
+        |a| wasm!(a; LocalGet(l.hi), LocalGet(l.sel), LocalGet(l.cesc), I32Eqz, Select),
     );
     item(
         a,
@@ -1233,7 +1392,7 @@ fn class(a: &mut Asm<'_>, cx: &Ctx<'_>) {
         a,
         cx,
         |a| wasm!(a; LocalGet(l.lo)),
-        |a| wasm!(a; LocalGet(l.lo), I32Const(0), LocalGet(l.esc), I32Eqz, Select),
+        |a| wasm!(a; LocalGet(l.lo), LocalGet(l.sel), LocalGet(l.esc), I32Eqz, Select),
     );
     wasm!(a; Else, LocalGet(l.hi), LocalGet(l.lo), I32GtU);
     fail_if(a, cx, SyntaxIssue::ClassRangeOutOfOrder);
@@ -1248,12 +1407,292 @@ fn class(a: &mut Asm<'_>, cx: &Ctx<'_>) {
         a,
         cx,
         |a| wasm!(a; LocalGet(l.lo)),
-        |a| wasm!(a; LocalGet(l.lo), I32Const(0), LocalGet(l.esc), I32Eqz, Select),
+        |a| wasm!(a; LocalGet(l.lo), LocalGet(l.sel), LocalGet(l.esc), I32Eqz, Select),
     );
     wasm!(a; End);
     a.br(again);
     wasm!(a; End, End);
     new_node(a, cx, N_CLASS);
+    node_set8(a, cx, l.x, FLAGS, |a| wasm!(a; LocalGet(l.cneg)));
+    node_set(a, cx, l.x, B, |a| wasm!(a; LocalGet(l.cfirst)));
+    node_set(
+        a,
+        cx,
+        l.x,
+        C,
+        |a| wasm!(a; LocalGet(l.nr), LocalGet(l.cfirst), I32Sub),
+    );
+    append(a, cx);
+    wasm!(a; I32Const(1), LocalSet(l.qok));
+}
+
+/// Push the address of item `index` (i32 local).
+fn item_addr(a: &mut Asm<'_>, cx: &Ctx<'_>, index: u32) {
+    wasm!(a; LocalGet(cx.l.raddr), LocalGet(index), I32Const(3), I32Shl, I32Add);
+}
+
+/// Store a tagged item `(ESCAPE | tag, 0)`.
+fn tagged(a: &mut Asm<'_>, cx: &Ctx<'_>, tag: impl Fn(&mut Asm<'_>)) {
+    item(
+        a,
+        cx,
+        |a| {
+            tag(a);
+            wasm!(a; I32Const(ESCAPE), I32Or);
+        },
+        |a| wasm!(a; I32Const(0)),
+    );
+}
+
+/// Open a class level (`y` = `1` for a nested `[^`): its slot, whose parent
+/// is the current level `lv`, becomes `lv`.
+fn open_level(a: &mut Asm<'_>, cx: &Ctx<'_>) {
+    let l = &cx.l;
+    item(
+        a,
+        cx,
+        |a| wasm!(a; I32Const(ESCAPE | ITEM_LEVEL | LV_NEG), I32Const(ESCAPE | ITEM_LEVEL), LocalGet(l.y), Select),
+        |a| wasm!(a; LocalGet(l.lv)),
+    );
+    wasm!(a; LocalGet(l.nr), I32Const(1), I32Sub, LocalSet(l.lv));
+}
+
+/// After an operand of level `lv`: emit its pending operator.
+fn after_operand(a: &mut Asm<'_>, cx: &Ctx<'_>) {
+    let l = &cx.l;
+    item_addr(a, cx, l.lv);
+    wasm!(a; I32Load(m32(0)), LocalTee(l.z), I32Const(LV_PENDING), I32And, If(BlockType::Empty));
+    tagged(a, cx, |a| {
+        wasm!(a;
+            I32Const(ITEM_INTER), I32Const(ITEM_SUB),
+            LocalGet(l.z), I32Const(LV_OP), I32And, I32Const(1), I32Eq, Select,
+        );
+    });
+    item_addr(a, cx, l.lv);
+    wasm!(a;
+        LocalGet(l.z), I32Const(!LV_PENDING), I32And, I32Store(m32(0)),
+        End,
+    );
+}
+
+/// `&&` / `--` (`y` = the operator, `1` / `2`) in level `lv`: record it as
+/// pending and mark the start of its right operand.
+fn level_operator(a: &mut Asm<'_>, cx: &Ctx<'_>) {
+    let l = &cx.l;
+    item_addr(a, cx, l.lv);
+    item_addr(a, cx, l.lv);
+    wasm!(a;
+        I32Load(m32(0)), I32Const(!LV_OP), I32And, LocalGet(l.y), I32Or, I32Const(LV_PENDING), I32Or,
+        I32Store(m32(0)),
+    );
+    tagged(a, cx, |a| wasm!(a; I32Const(ITEM_MARK)));
+}
+
+/// `]`: close level `lv`: its slot becomes the opening [`ITEM_MARK`] of an
+/// intersection, subtraction or negation (closed by [`ITEM_DROP`] /
+/// [`ITEM_COMPL`]) or an [`ITEM_NOP`]; `lv` = its parent, `-1` after the
+/// outermost.
+fn close_level(a: &mut Asm<'_>, cx: &Ctx<'_>) {
+    let l = &cx.l;
+    item_addr(a, cx, l.lv);
+    wasm!(a; I32Load(m32(0)), LocalSet(l.z));
+    item_addr(a, cx, l.lv);
+    wasm!(a;
+        I32Const(ESCAPE | ITEM_MARK), I32Const(ESCAPE | ITEM_NOP),
+        LocalGet(l.z), I32Const(LV_OP | LV_NEG), I32And, Select,
+        I32Store(m32(0)),
+        LocalGet(l.z), I32Const(LV_NEG), I32And, If(BlockType::Empty),
+    );
+    tagged(a, cx, |a| wasm!(a; I32Const(ITEM_COMPL)));
+    wasm!(a; Else, LocalGet(l.z), I32Const(LV_OP), I32And, If(BlockType::Empty));
+    tagged(a, cx, |a| wasm!(a; I32Const(ITEM_DROP)));
+    wasm!(a; End, End);
+    item_addr(a, cx, l.lv);
+    wasm!(a; I32Load(m32(4)), LocalSet(l.lv));
+}
+
+/// A `ClassSetCharacter` at `i` (`i` past it): the character in `c`.
+fn class_set_character(a: &mut Asm<'_>, cx: &Ctx<'_>) {
+    let l = &cx.l;
+    read_char(a, cx.input(), l.i, l.len, l.c, l.t);
+    wasm!(a;
+        LocalGet(l.t), LocalSet(l.i),
+        LocalGet(l.c), I32Const(i32::from(b'\\')), I32Eq, If(BlockType::Empty),
+    );
+    unit(a, l.src, l.i, l.w);
+    wasm!(a;
+        LocalSet(l.c), LocalGet(l.i), I32Const(1), I32Add, LocalSet(l.i),
+        LocalGet(l.c), I32Const(i32::from(b'b')), I32Eq, If(BlockType::Empty),
+        I32Const(8), LocalSet(l.c),
+        Else,
+    );
+    in_set(a, l.c, CLASS_SET_RESERVED_PUNCTUATORS);
+    wasm!(a; I32Eqz, If(BlockType::Empty));
+    char_escape(a, cx);
+    wasm!(a; End, End, End);
+}
+
+/// `\q{` (`i` past the `{`): each alternative is an [`ITEM_STR`] with its
+/// code points, or a plain character item when it has exactly one.
+fn string_disjunction(a: &mut Asm<'_>, cx: &Ctx<'_>) {
+    let l = &cx.l;
+    wasm!(a; Block(BlockType::Empty), Loop(BlockType::Empty));
+    let (done, alternative) = (a.label() - 1, a.label());
+    wasm!(a; LocalGet(l.nr), LocalSet(l.qh), I32Const(0), LocalSet(l.qn));
+    tagged(a, cx, |a| wasm!(a; I32Const(ITEM_STR)));
+    wasm!(a; Block(BlockType::Empty), Loop(BlockType::Empty));
+    let (ended, chars) = (a.label() - 1, a.label());
+    peek_at(a, cx, 0);
+    wasm!(a;
+        LocalTee(l.z), I32Const(i32::from(b'|')), I32Eq,
+        LocalGet(l.z), I32Const(i32::from(b'}')), I32Eq, I32Or,
+        LocalGet(l.z), I32Const(-1), I32Eq, I32Or,
+    );
+    a.br_if(ended);
+    class_set_character(a, cx);
+    item(
+        a,
+        cx,
+        |a| wasm!(a; LocalGet(l.c)),
+        |a| wasm!(a; LocalGet(l.c)),
+    );
+    wasm!(a; LocalGet(l.qn), I32Const(1), I32Add, LocalSet(l.qn));
+    a.br(chars);
+    wasm!(a; End, End, LocalGet(l.qn), I32Const(1), I32Eq, If(BlockType::Empty));
+    item_addr(a, cx, l.qh);
+    wasm!(a;
+        LocalGet(l.c), I64ExtendI32U, LocalGet(l.c), I64ExtendI32U, I64Const(32), I64Shl, I64Or,
+        I64Store(super::m64(0)),
+        LocalGet(l.qh), I32Const(1), I32Add, LocalSet(l.nr),
+        Else,
+    );
+    item_addr(a, cx, l.qh);
+    wasm!(a; LocalGet(l.qn), I32Store(m32(4)), I32Const(1), LocalSet(l.hs), End);
+    peek_at(a, cx, 0);
+    wasm!(a; LocalSet(l.z), LocalGet(l.i), I32Const(1), I32Add, LocalSet(l.i), LocalGet(l.z), I32Const(i32::from(b'|')), I32Ne);
+    a.br_if(done);
+    a.br(alternative);
+    wasm!(a; End, End);
+}
+
+/// A `ClassSetOperand` or `ClassSetRange` at `i` of level `lv`.
+fn class_set_operand(a: &mut Asm<'_>, cx: &Ctx<'_>) {
+    let l = &cx.l;
+    wasm!(a; Block(BlockType::Empty));
+    let done = a.label();
+    peek_at(a, cx, 0);
+    wasm!(a; I32Const(i32::from(b'\\')), I32Eq, If(BlockType::Empty));
+    peek_at(a, cx, 1);
+    wasm!(a; LocalSet(l.c));
+    is_class_escape(a, l.c);
+    wasm!(a; If(BlockType::Empty), LocalGet(l.i), I32Const(2), I32Add, LocalSet(l.i));
+    item(
+        a,
+        cx,
+        |a| wasm!(a; LocalGet(l.c), I32Const(ESCAPE), I32Or),
+        |a| wasm!(a; I32Const(0)),
+    );
+    a.br(done);
+    wasm!(a;
+        End,
+        LocalGet(l.c), I32Const(0x20), I32Or, I32Const(i32::from(b'p')), I32Eq, If(BlockType::Empty),
+        LocalGet(l.i), I32Const(2), I32Add, LocalSet(l.i),
+    );
+    property_item(a, cx);
+    item(
+        a,
+        cx,
+        |a| wasm!(a; LocalGet(l.lo)),
+        |a| wasm!(a; LocalGet(l.sel)),
+    );
+    a.br(done);
+    wasm!(a;
+        End,
+        LocalGet(l.c), I32Const(i32::from(b'q')), I32Eq, If(BlockType::Empty),
+        LocalGet(l.i), I32Const(3), I32Add, LocalSet(l.i),
+    );
+    string_disjunction(a, cx);
+    a.br(done);
+    wasm!(a; End, End);
+    class_set_character(a, cx);
+    // `a-b` (not `--`).
+    wasm!(a; LocalGet(l.c), LocalSet(l.lo));
+    peek_at(a, cx, 0);
+    wasm!(a; I32Const(i32::from(b'-')), I32Eq);
+    peek_at(a, cx, 1);
+    wasm!(a;
+        I32Const(i32::from(b'-')), I32Ne, I32And, If(BlockType::Empty),
+        LocalGet(l.i), I32Const(1), I32Add, LocalSet(l.i),
+    );
+    class_set_character(a, cx);
+    wasm!(a; LocalGet(l.lo), LocalGet(l.c), I32GtU);
+    fail_if(a, cx, SyntaxIssue::ClassRangeOutOfOrder);
+    wasm!(a; End);
+    item(
+        a,
+        cx,
+        |a| wasm!(a; LocalGet(l.lo)),
+        |a| wasm!(a; LocalGet(l.c)),
+    );
+    wasm!(a; End);
+}
+
+/// `[` in `v` mode: a `ClassSetExpression` (design §4.1) as the postfix
+/// items of the module docs; an [`N_CLASS_STR`] node when an operand may
+/// hold strings and the class is not negated, else an [`N_CLASS`].
+fn class_set(a: &mut Asm<'_>, cx: &Ctx<'_>) {
+    let l = &cx.l;
+    peek_at(a, cx, 0);
+    wasm!(a;
+        I32Const(i32::from(b'^')), I32Eq, LocalTee(l.cneg), LocalGet(l.i), I32Add, LocalSet(l.i),
+        LocalGet(l.nr), LocalSet(l.cfirst),
+        I32Const(0), LocalSet(l.hs), I32Const(-1), LocalSet(l.lv), I32Const(0), LocalSet(l.y),
+    );
+    open_level(a, cx);
+    wasm!(a; Block(BlockType::Empty), Loop(BlockType::Empty));
+    let (done, again) = (a.label() - 1, a.label());
+    wasm!(a; LocalGet(l.i), LocalGet(l.len), I32GeU);
+    fail_if(a, cx, SyntaxIssue::UnterminatedClass);
+    peek_at(a, cx, 0);
+    wasm!(a; LocalSet(l.z));
+    let is = |a: &mut Asm<'_>, ch: u8| {
+        wasm!(a; LocalGet(l.z), I32Const(i32::from(ch)), I32Eq);
+    };
+    is(a, b']');
+    wasm!(a; If(BlockType::Empty), LocalGet(l.i), I32Const(1), I32Add, LocalSet(l.i));
+    close_level(a, cx);
+    wasm!(a; LocalGet(l.lv), I32Const(-1), I32Eq);
+    a.br_if(done);
+    after_operand(a, cx);
+    a.br(again);
+    wasm!(a; End);
+    is(a, b'[');
+    wasm!(a; If(BlockType::Empty));
+    peek_at(a, cx, 1);
+    wasm!(a;
+        I32Const(i32::from(b'^')), I32Eq, LocalTee(l.y), I32Const(1), I32Add, LocalGet(l.i), I32Add,
+        LocalSet(l.i),
+    );
+    open_level(a, cx);
+    a.br(again);
+    wasm!(a; End);
+    for (ch, op) in [(b'&', 1), (b'-', 2)] {
+        is(a, ch);
+        peek_at(a, cx, 1);
+        wasm!(a; I32Const(i32::from(ch)), I32Eq, I32And, If(BlockType::Empty));
+        wasm!(a; LocalGet(l.i), I32Const(2), I32Add, LocalSet(l.i), I32Const(op), LocalSet(l.y));
+        level_operator(a, cx);
+        a.br(again);
+        wasm!(a; End);
+    }
+    class_set_operand(a, cx);
+    after_operand(a, cx);
+    a.br(again);
+    wasm!(a; End, End);
+    new_node(a, cx, N_CLASS);
+    wasm!(a; LocalGet(l.hs), LocalGet(l.cneg), I32Eqz, I32And, If(BlockType::Empty));
+    node_set8(a, cx, l.x, KIND, |a| wasm!(a; I32Const(N_CLASS_STR)));
+    wasm!(a; End);
     node_set8(a, cx, l.x, FLAGS, |a| wasm!(a; LocalGet(l.cneg)));
     node_set(a, cx, l.x, B, |a| wasm!(a; LocalGet(l.cfirst)));
     node_set(
@@ -1290,7 +1729,14 @@ fn class_atom(a: &mut Asm<'_>, cx: &Ctx<'_>) {
     wasm!(a;
         If(BlockType::Empty),
         LocalGet(l.c), I32Const(ESCAPE), I32Or, LocalSet(l.lo), I32Const(1), LocalSet(l.esc),
+        I32Const(0), LocalSet(l.sel),
     );
+    a.br(done);
+    wasm!(a; End);
+    is_property_letter(a, cx);
+    wasm!(a; If(BlockType::Empty));
+    property_item(a, cx);
+    wasm!(a; I32Const(1), LocalSet(l.esc));
     a.br(done);
     wasm!(a;
         End,
@@ -1306,7 +1752,6 @@ fn class_atom(a: &mut Asm<'_>, cx: &Ctx<'_>) {
     );
     a.br(done);
     wasm!(a; End);
-    property_escape(a, cx);
     char_escape(a, cx);
     wasm!(a; LocalGet(l.c), LocalSet(l.lo), End, End);
 }

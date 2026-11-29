@@ -92,12 +92,11 @@ fn js_string(s: &str) -> String {
     out
 }
 
-/// What `new RegExp(p, f)` must print for `case`: `ok`, the `SyntaxError`
-/// text, or (for a construct of a later stage) the `TypeError` prefix.
+/// What `new RegExp(p, f)` must print for `case`: `ok` or the
+/// `SyntaxError` text.
 fn expected_constructor_line(case: &Case) -> String {
     match case.verdict {
         None => "ok".to_owned(),
-        Some(issue) if issue.is_not_supported() => "TypeError: ".to_owned(),
         Some(issue) => format!("SyntaxError: {}", issue.render(&case.pattern, &case.flags)),
     }
 }
@@ -174,13 +173,7 @@ fn corpus_literal_and_constructor_agree() {
             js_string(&case.pattern),
             js_string(&case.flags)
         );
-        let agrees = match case.verdict {
-            Some(issue) if issue.is_not_supported() => {
-                line.starts_with(&expected) && line.contains(issue.message())
-            }
-            _ => line == expected,
-        };
-        if !agrees {
+        if line != expected {
             mismatches.push(format!("{what}: got `{line}`, expected `{expected}`"));
         }
     }
@@ -198,7 +191,11 @@ fn literal_error_is_spanned() {
     for (literal, issue) in [
         ("/a{2,1}/g", SyntaxIssue::QuantifierOutOfOrder),
         ("/[z-a]/u", SyntaxIssue::ClassRangeOutOfOrder),
-        ("/(?i:a)b/v", SyntaxIssue::UnsupportedUnicodeSets),
+        ("/\\p{UnknownName}/u", SyntaxIssue::InvalidPropertyName),
+        (
+            "/[^\\p{RGI_Emoji}]/v",
+            SyntaxIssue::NegatedMayContainStrings,
+        ),
     ] {
         let src = format!("let x = 1;\nlet r = {literal};\n");
         let err = common::compile(&src, false).expect_err("the literal is rejected");
