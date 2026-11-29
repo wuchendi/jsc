@@ -3,7 +3,8 @@
 //! `lastIndex`, backtracking, captures, backreferences, lookahead,
 //! `Canonicalize` in both modes, flags `g i m s u y`, the backtrack-stack
 //! limit, literal sites, the constructor and the prototype getters; stage
-//! X2: `@@replace` (with the shared `GetSubstitution`) and `@@split`.
+//! X2: the Symbol methods over `RegExpExec` (`@@replace` with the shared
+//! `GetSubstitution`) and the `RegExp` String Iterator.
 #![allow(clippy::expect_used)]
 
 mod common;
@@ -610,5 +611,164 @@ fn split_species_and_limit() {
            r.push(typeof f, f.name, f.length);
            JSON.stringify(r)"#,
         r#"[true,true,"a|b","function","[Symbol.split]",2]"#,
+    );
+}
+
+/// `@@match` with `g` resets `lastIndex`, collects every match's string,
+/// and advances `lastIndex` past an empty match by `AdvanceStringIndex` (a
+/// code point when `flags` holds `u`); `null` when nothing matches; without
+/// `g` it is one `RegExpExec` (§22.2.6.8).
+#[test]
+fn match_global_advances_on_empty() {
+    assert_string(
+        r#"const re = /a*/g; re.lastIndex = 3;
+           const r = [JSON.stringify(re[Symbol.match]("baab")), re.lastIndex];
+           r.push(JSON.stringify(/x*/gu[Symbol.match]("\u{1F600}")));
+           r.push(JSON.stringify(/x*/g[Symbol.match]("\u{1F600}")));
+           r.push(/z/g[Symbol.match]("abc"));
+           const one = /(b)/[Symbol.match]("abc");
+           r.push(one[0], one[1], one.index);
+           r.push(JSON.stringify("a1b22".match(/\d+/g)));
+           JSON.stringify(r)"#,
+        r#"["[\"\",\"aa\",\"\",\"\"]",0,"[\"\",\"\"]","[\"\",\"\",\"\"]",null,"b","b",1,"[\"1\",\"22\"]"]"#,
+    );
+    // The `flags` getter is read once, `lastIndex` set through a strict `Set`.
+    assert_string(
+        r#"const log = [];
+           const re = /a/g;
+           Object.defineProperty(re, "flags", { get() { log.push("flags"); return "g"; } });
+           re[Symbol.match]("aa");
+           log.join()"#,
+        "flags",
+    );
+    assert_bool(
+        r#"try { RegExp.prototype[Symbol.match].call(1, "a"); false }
+           catch (e) { e instanceof TypeError }"#,
+        true,
+    );
+}
+
+/// `@@matchAll` builds a matcher through `SpeciesConstructor` with the
+/// receiver's `flags` and copied `lastIndex`, and returns a `RegExp` String
+/// Iterator: `next` yields each match (once without `g`), skips past empty
+/// matches, then stays done; a foreign receiver throws (§22.2.6.9,
+/// §22.2.9).
+#[test]
+fn match_all_iterator_protocol() {
+    assert_string(
+        r#"const re = /a(\d)?/g; re.lastIndex = 1;
+           const it = re[Symbol.matchAll]("aa1a");
+           const out = [];
+           for (const m of it) out.push(m[0] + ":" + m.index + ":" + m[1]);
+           out.push(JSON.stringify(it.next()), re.lastIndex);
+           const once = /a/[Symbol.matchAll]("aaa");
+           out.push(once.next().value.index, once.next().done);
+           out.push([.../x*/g[Symbol.matchAll]("ab")].length);
+           out.push(Object.prototype.toString.call(it));
+           out.push(Object.getPrototypeOf(Object.getPrototypeOf(it)) ===
+             Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]())));
+           JSON.stringify(out)"#,
+        r#"["a1:1:1","a:3:undefined","{\"done\":true}",1,0,true,3,"[object RegExp String Iterator]",true]"#,
+    );
+    // The species constructor sees `(R, flags)`; `next` uses the matcher.
+    assert_string(
+        r#"const log = [];
+           const re = /b/g;
+           re.constructor = { [Symbol.species]: function (r, f) {
+             log.push(r === re, f); return new RegExp("c", "g"); } };
+           const it = re[Symbol.matchAll]("bcbc");
+           log.push(it.next().value.index);
+           JSON.stringify(log)"#,
+        r#"[true,"g",1]"#,
+    );
+    assert_bool(
+        r#"const it = /a/[Symbol.matchAll]("a");
+           const next = it.next;
+           try { next.call(Object.create(it)); false } catch (e) { e instanceof TypeError }"#,
+        true,
+    );
+    // A throwing `exec` completes the iterator.
+    assert_string(
+        r#"const it = /a/g[Symbol.matchAll]("aaa");
+           RegExp.prototype.exec = function () { throw new Error("boom"); };
+           let msg; try { it.next(); } catch (e) { msg = e.message; }
+           msg + ":" + it.next().done"#,
+        "boom:true",
+    );
+    assert_output(
+        r#"console.log(/a/g[Symbol.matchAll]("a"))"#,
+        "Object [RegExp String Iterator] {}\n",
+    );
+}
+
+/// `@@search` saves `lastIndex`, sets it to `0` only when it is not
+/// already `SameValue` `+0`, runs `RegExpExec`, restores it only when it
+/// changed, and returns the match's `index` or `-1` (§22.2.6.12).
+#[test]
+fn search_restores_last_index() {
+    assert_string(
+        r#"const re = /b/g; re.lastIndex = 2;
+           const r = [re[Symbol.search]("abcb"), re.lastIndex];
+           r.push(/z/[Symbol.search]("abc"));
+           const y = /b/y; r.push(y[Symbol.search]("ab"), y.lastIndex);
+           r.push("xyb".search(/b/));
+           JSON.stringify(r)"#,
+        "[1,2,-1,-1,0,2]",
+    );
+    assert_string(
+        r#"const log = [];
+           const re = { get lastIndex() { log.push("get"); return -0; },
+                        set lastIndex(v) { log.push("set:" + (Object.is(v, -0) ? "-0" : v)); },
+                        exec() { log.push("exec"); return { index: 7 }; } };
+           const r = RegExp.prototype[Symbol.search].call(re, "s");
+           log.push(r);
+           log.join()"#,
+        "get,set:0,exec,get,7",
+    );
+}
+
+/// `@@match`, `@@search` and `test` go through `RegExpExec`: a user `exec`
+/// (own or inherited) is called with the string, its result used as is.
+#[test]
+fn user_exec_is_called() {
+    assert_string(
+        r#"const log = [];
+           const re = /x/;
+           re.exec = function (s) { log.push("exec:" + s); return { index: 4, 0: "hit" }; };
+           log.push(re.test("t"), re[Symbol.search]("s"), re[Symbol.match]("m").index);
+           const g = /x/g; let n = 0;
+           g.exec = function () { return n++ < 2 ? ["ab"] : null; };
+           log.push(JSON.stringify(g[Symbol.match]("q")));
+           const it = /x/g[Symbol.matchAll]("q");
+           log.push(it.next().done);
+           log.join()"#,
+        r#"exec:t,exec:s,exec:m,true,4,4,["ab","ab"],true"#,
+    );
+}
+
+/// A user `exec` returning something other than an object or `null` is a
+/// `TypeError` from `RegExpExec`, for `test`, `@@match`, `@@search` and the
+/// iterator's `next` alike.
+#[test]
+fn exec_returning_primitive_throws() {
+    assert_string(
+        r#"const out = [];
+           const re = /a/g;
+           re.exec = () => 1;
+           for (const f of [() => re.test("a"), () => re[Symbol.match]("a"),
+                            () => re[Symbol.search]("a")]) {
+             try { f(); out.push("no"); } catch (e) { out.push(e instanceof TypeError); }
+           }
+           re.exec = () => null;
+           out.push(re.test("a"), re[Symbol.match]("a"), re[Symbol.search]("a"));
+           JSON.stringify(out)"#,
+        "[true,true,true,false,null,-1]",
+    );
+    // The iterator's matcher is a fresh `RegExp`: patch the inherited `exec`.
+    assert_bool(
+        r#"const it = /a/g[Symbol.matchAll]("a");
+           RegExp.prototype.exec = () => 1;
+           try { it.next(); false } catch (e) { e instanceof TypeError }"#,
+        true,
     );
 }

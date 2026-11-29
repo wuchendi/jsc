@@ -64,7 +64,7 @@ pub(in crate::emit) fn strings() -> impl Iterator<Item = &'static str> {
     .chain(FLAG_LETTERS)
     .chain(RegExpOp::FLAGS.map(|flag| flag.1))
     .chain(keyed)
-    .chain(super::regexp_symbols_replace::strings())
+    .chain(super::regexp_symbols::strings())
 }
 
 fn m8(offset: u32) -> MemArg {
@@ -737,8 +737,13 @@ pub(super) fn emit(
         RegExpOp::ToString => emit_to_string(function, frame, strings, helpers),
         RegExpOp::Flags => emit_flags(function, frame, strings, helpers),
         RegExpOp::Source | RegExpOp::Flag(_) => emit_getter(op, function, frame, strings, helpers),
-        RegExpOp::Replace | RegExpOp::Split => {
-            super::regexp_symbols_replace::emit(op, function, frame, strings, helpers);
+        RegExpOp::Match
+        | RegExpOp::MatchAll
+        | RegExpOp::Search
+        | RegExpOp::IteratorNext
+        | RegExpOp::Replace
+        | RegExpOp::Split => {
+            super::regexp_symbols::emit(op, function, frame, strings, helpers);
         }
     }
 }
