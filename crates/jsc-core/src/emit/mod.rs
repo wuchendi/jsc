@@ -25,10 +25,10 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use wasm_encoder::{
-    BlockType, CodeSection, ConstExpr, DataSection, ElementSection, Elements, EntityType,
-    ExportKind, ExportSection, Function, FunctionSection, GlobalSection, GlobalType, Ieee64,
-    ImportSection, Instruction, MemArg, MemorySection, MemoryType, Module, RefType, TableSection,
-    TableType, TypeSection, ValType,
+    BlockType, CodeSection, ConstExpr, DataCountSection, DataSection, ElementSection, Elements,
+    EntityType, ExportKind, ExportSection, Function, FunctionSection, GlobalSection, GlobalType,
+    Ieee64, ImportSection, Instruction, MemArg, MemorySection, MemoryType, Module, RefType,
+    TableSection, TableType, TypeSection, ValType,
 };
 
 use builder::{FnBuilder, LocalClass, Sink, TempClass};
@@ -250,11 +250,21 @@ const FIN_JOBS_GLOBAL: u32 = 45;
 /// entry and every return counts it down.
 const CALL_DEPTH_GLOBAL: u32 = 46;
 
+/// The `RegExp` fold table (`$__rx_fold`, raw `i32` ref to a `TYPE_RAW` block,
+/// init 0 = not loaded): `__rx_load_fold` copies the passive `FOLD` segment
+/// into a block on first use (design/regexp.md §3.8). A collector root.
+const RX_FOLD_GLOBAL: u32 = 47;
+/// The `RegExp` backtrack stack (`$__rx_stack`, raw `i32` ref to a `TYPE_RAW`
+/// block, init 0 = none): `__rx_match` grows it on demand and drops it
+/// after a match that grew it past its first size (design/regexp.md §3.4).
+/// A collector root.
+const RX_STACK_GLOBAL: u32 = 48;
+
 /// The wasm global index of module cell `0` (`IrNode::ModuleCell`); module cell
 /// `n` is global `MODULE_CELL_GLOBAL_BASE + n` (i64 cell pointers, appended after
-/// the renderer, RNG, promise-engine and collector globals and set in `main`'s
-/// prologue).
-const MODULE_CELL_GLOBAL_BASE: u32 = 47;
+/// the renderer, RNG, promise-engine, collector and `RegExp` globals and set in
+/// `main`'s prologue).
+const MODULE_CELL_GLOBAL_BASE: u32 = 49;
 
 /// An array hole (see [`abi::HOLE`]): the element-slot bit pattern of a
 /// missing element. Every element read maps it to `undefined`.
@@ -1784,6 +1794,8 @@ mod object;
 mod promise_engine;
 mod props;
 mod realm;
+mod regexp;
+mod regexp_data;
 mod registry;
 mod render;
 mod roots;
@@ -2043,15 +2055,18 @@ pub fn emit(program: &IrProgram, options: CompileOptions) -> Vec<u8> {
     for body in &bodies {
         code.function(body);
     }
-    module.section(&code);
 
-    // Data section (after code): the string-literal blobs and the intern table.
+    // Data section (after code; built first for the data count section that
+    // `memory.init` needs before the code): the passive RegExp segments,
+    // empty when their loader was shaken (design/regexp.md §3.8), the
+    // string-literal blobs and the intern table.
     let mut data = emit_data_section(
         &offsets,
         &intern,
         &program.functions,
         layout,
         helpers.bigints(),
+        regexp::passive_segments(regexp::fold_kept(&bodies, helpers)),
     );
     data.active(
         0,
@@ -2059,6 +2074,8 @@ pub fn emit(program: &IrProgram, options: CompileOptions) -> Vec<u8> {
         gc::root_list(&static_roots),
     );
     libm::emit_data(&mut data);
+    module.section(&DataCountSection { count: data.len() });
+    module.section(&code);
     module.section(&data);
 
     module.finish()

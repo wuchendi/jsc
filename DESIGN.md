@@ -305,7 +305,8 @@ jsval, or the **construct marker** `-(n + 1)` when the callee runs under `new`
 | then | `__to_primitive`, `__to_string`, `__add`, `__compare`, `__array_join`, `__to_object`, `__json_rep`, `__json_indent`, `__json_revive`, and the rest of §6.2 up to the private-name helpers |
 | then | the renderer helpers (§6.2), then `_start` |
 | then | the Unicode helpers (`emit/unicode.rs`), the `Math` helpers (`emit/libm.rs`), the promise engine (`emit/promise_engine.rs`, §6.7), then the allocator helpers (`emit/gc.rs`, §5.6) |
-| last | `__stack_overflow` (§6.6), `__map_hash`, `__map_reindex` (§5.2) |
+| then | `__stack_overflow` (§6.6), `__map_hash`, `__map_reindex` (§5.2), the rest of the extra helpers, the binary-data helpers, the `BigInt` kernels |
+| last | the RegExp engine (`emit/regexp/`, §6.2): `__rx_compile`, `__rx_flags`, `__rx_match`, `__rx_canon`, `__rx_class_has`, `__rx_load_fold` |
 
 The helper roster is `emit/registry.rs`: groups in this order, each helper one
 `(member, signature, body)` row or a family module's `TYPES` and
@@ -435,7 +436,9 @@ None is exported.
 | 44 | `$__kept_objects` | `i32` | the `KeepDuringJob` set: raw ref to an internal array handle, `0` until the first push (§6.7) |
 | 45 | `$__fin_jobs` | `i32` | pending finalization cleanup jobs: raw ref to a registry, linked through `job_next`, `0` = none (§6.7) |
 | 46 | `$__call_depth` | `i32` | active user-function calls, counted by the call-stack guard (§6.6) |
-| 47+ | module cells | `i64` | one cell pointer per module binding (`47 + slot`, §7.1), then one per tagged-template site (§7.4) |
+| 47 | `$__rx_fold` | `i32` | the RegExp `FOLD` table: raw ref to the `TYPE_RAW` block `__rx_load_fold` copies the passive segment into, `0` until loaded; a collector root (§5.7) |
+| 48 | `$__rx_stack` | `i32` | the RegExp backtrack stack: raw ref to a `TYPE_RAW` block, `0` = none; kept between matches up to 256 entries, dropped after a match that grew it; a collector root (§5.7) |
+| 49+ | module cells | `i64` | one cell pointer per module binding (`49 + slot`, §7.1), then one per tagged-template site (§7.4) |
 | after the cells | `$__gc_stress_count` | `i32` | test-only `gc_stress` interval above `1`: collections run so far, saturating at `GC_STRESS_PREFIX` (§5.6); absent otherwise |
 
 **Exports.** Exactly `_start: () -> ()` and `memory` (§6.8).
@@ -489,6 +492,21 @@ The heap starts at the first 64 KiB page boundary after the static root list
 (the initial `$__heap_ptr`). Identical literals share one
 blob, so a literal costs no run-time allocation and its address is its
 interned property key.
+
+**Passive segments and the data count section.** The data section starts
+with the passive RegExp segments (design/regexp.md §3.8), before every active
+segment, so `memory.init` names them by a fixed index: segment `0` is
+`FOLD` (simple case folding runs, from the vendored `data/CaseFolding.txt`,
+Unicode 17.0.0) followed by `ID_START` / `ID_CONTINUE` (the non-ASCII
+identifier ranges of `unicode-id-start` 1.5.0, the crate behind swc's
+identifier rules, for the guest parser's group names and identity escapes),
+all generated into `emit/regexp_data.rs` by `tools/unicode-tables`. Each has a loader (`__rx_load_fold`) that on first use allocates a
+`TYPE_RAW` block, `memory.init`s the segment into it, stores the block in
+its global (`$__rx_fold`) and `data.drop`s the segment. The data section is
+built after the shake: a segment whose loader body was shaken is written with
+zero bytes, so the segment count never depends on it, and the data count
+section (required by `memory.init`) precedes the code section. No layout
+address depends on the RegExp tables.
 
 ### 4.3 Calling convention
 
@@ -1276,6 +1294,7 @@ function-index order:
 | promise engine (§6.7), after the Unicode and libm helpers | `__promise_new(proto)`, `__promise_enqueue(rec)`, `__promise_react(p, on_f, on_r, result, kind)`, `__promise_settle(p, state, v)`, `__promise_then(p, on_f, on_r)`, `__promise_resolve(v)`, `__promise_reject(v)`, `__promise_finally(p, on_finally)`, `__run_job(rec)`, `__drain()`, `__first_unhandled()`, `__promise_await(v)`, `__promise_resolving(p)`, `__async_spawn(gen)`, `__async_drive(gen, result, sent)` |
 | allocator and collector (§5.6, §5.7), after the promise engine | `__alloc_small(class)`, `__gc_take_pages(k)`, `__gc_release_pages(base, k)`, `__gc_sweep()`, `__gc_collect()`, `__gc_visit(ref)`, `__gc_trace(block)`, `__gc_drain()`, `__alloc_fixed(size)` |
 | binary data (`emit/binary.rs`, `Group::Binary`, below), after the extra helpers | `__ab_alloc(size)`, `__render_binary(p, depth)` (§6.9), `__dv_length(view)`, `__ta_length(o)`, `__ta_oob(o)`, `__ta_validate(o, name)`, `__ta_canonical(key)` (§6.3), `__ta_get(o, i)`, `__ta_set(o, i, n)`, `__ta_set_value(o, i, v)`, `__ta_index_get(o, k)`, `__ta_index_set(o, k, v)` (§6.3), `__raw_load(addr, kind, swap)`, `__raw_store(addr, kind, n, swap)`, `__f16_encode(x)`, `__f16_decode(h)` |
+| RegExp engine (`emit/regexp/`, `Group::Regexp`, design/regexp.md §3), the last group | `__rx_compile(src, flags)` — validate and compile a pattern string under a flags string into a program block (`0` with the `SyntaxError`, a later-stage construct's `TypeError`, or out of memory pending); `__rx_flags(flags)` — the flag bits (`d g i m s u v y` = `1 … 128`), `-1` when invalid; `__rx_match(prog, s, at, caps)` — run a program on a string from unit index `at`, `1` with the capture slots in `caps` (a `TYPE_RAW` block of `2 · ncap + nregs` i32 slots: the captures' `(start, end)`, `-1` unset, then the loop registers), `0` on failure or with the backtrack-stack `RangeError` / out of memory pending; `__rx_canon(cp, mode)` — `Canonicalize` (`mode` `1`: simple case folding over `FOLD`, `0`: the non-unicode `toUppercase` rule), a leaf; `__rx_class_has(prog, class, cp)` — binary search of a class's ranges, a leaf; `__rx_load_fold()` — the block of segment `0` (§4.2); `__rx_validate(src, bits)` — the guest port of the compile-time parser: `0`, a `SyntaxIssue` message key, the key with bit 31 for a later-stage construct, or `1` when out of memory |
 
 The string helpers work on code units at either width: `__concat` makes a
 two-byte result iff either operand is two-byte (widening the one-byte side)
@@ -1287,6 +1306,44 @@ width); `__str_index` is the fresh one-unit string at an index;
 `__json_escape` writes a lone surrogate as `\udxxx` (lowercase hex). Every
 helper that builds a string narrows a two-byte result whose units are all
 `<= 0xFF` (§5.2).
+
+**RegExp engine** (`emit/regexp/`). `__rx_compile` first asks
+`__rx_validate`, a routine-by-routine port of the compile-time parser
+(`crates/jsc-core/src/regexp`, the full grammar including named groups,
+`\p` syntax and the `v`-mode set grammar), so a constructor and a literal
+reject exactly the same patterns with the same `SyntaxIssue`: a real syntax
+error anywhere wins over a later-stage construct, and of those the first
+(the `d`, then the `v` flag, then pattern order) is reported. It then reads
+the accepted pattern as code points under `u` and as code units otherwise
+and builds a 16-byte node
+buffer in a `TYPE_RAW` block (open groups are kept in the buffer; a first
+pass counts the capturing groups), then compiles it with an explicit frame
+stack into a program block: header (`bits`, `ncap`, `nregs`, `names`, `code`,
+`code_len`, `classes`, `strings` at offsets `8 … 39`), the class pool (per
+class a count and sorted, merged `(lo, hi)` pairs, canonicalized under `i`),
+then the code (one opcode word, operands after it; the instruction set is
+listed in `emit/regexp/mod.rs`). The block holds no heap reference. Class
+escapes, `.`, `^` / `$` (with `m`), `\b` / `\B`, backreferences, lookahead,
+greedy and lazy quantifiers are X1 (outside `u` a class range with a class
+escape end is the union of its three atoms, as the compile-time parser
+accepts it); `d`, `v`, named groups and references, lookbehind, `\p` and
+modifiers raise `TypeError: regular expression /<source>/<flags>: <construct>
+… not supported yet`; invalid patterns raise `SyntaxError: Invalid regular
+expression: /<source>/<flags>: <message>`, invalid flags `SyntaxError:
+Invalid flags supplied to RegExp constructor '<flags>'` — the texts of
+`SyntaxIssue::render`, the messages from its table (`regexp/syntax.rs`).
+The `{n,m}` order check compares the exact decimal values; the program
+stores the bounds saturated. `__rx_match` is a loop over `pc`
+whose backtrack stack (`$__rx_stack`) holds 12-byte entries `(kind << 28 |
+pc, pos, aux)`: choices, undo records for capture and register writes (the
+trail), the greedy / lazy single-character loop entries, and lookahead
+marks; a successful positive lookahead compacts the entries above its mark
+to their undo records (atomic but undoable). Before each instruction the
+stack has room for the most entries one instruction pushes; growing it (from
+256 entries, doubling through `__alloc`) is its only allocation and the only
+place its frame is pushed. Past 4 Mi entries (`REGEXP_STACK_LIMIT`) it throws
+`RangeError: Maximum call stack size exceeded`; there is no step budget.
+Nothing in the engine recurses on the wasm stack.
 
 A helper is a non-allocating leaf, and so not a safepoint for its callers,
 only when `emit/roots.rs::helper_graph` declares it and all its callees are

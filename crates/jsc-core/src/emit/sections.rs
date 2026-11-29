@@ -258,19 +258,17 @@ pub(super) fn build_globals(
     // collection), `$__gc_reserve` (taken by the first collection), the
     // weak list heads `$__gc_weak`, `$__gc_weak_refs`, `$__gc_weak_regs` (1,
     // the empty list's sentinel), then `$__kept_objects` and `$__fin_jobs`
-    // (0, none).
+    // (0, none); then `$__call_depth` and the RegExp `$__rx_fold` and
+    // `$__rx_stack` (0).
     let budget = if gc.stress == 0 {
         abi::GC_MIN_BUDGET.cast_signed()
     } else {
         0
     };
-    for init in [budget, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0] {
+    for init in [budget, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0] {
         let (ty, init) = mut_i32(init);
         globals.global(ty, &init);
     }
-    // `$__call_depth` (i32, 0).
-    let (ty, init) = mut_i32(0);
-    globals.global(ty, &init);
     // The module-cell pointers (i64, index `MODULE_CELL_GLOBAL_BASE + n`), set in
     // `main`'s prologue before any user code runs.
     for _ in 0..gc.module_cells {
@@ -286,8 +284,9 @@ pub(super) fn build_globals(
     globals
 }
 
-/// Build the data section from the string-literal offset map: one active segment
-/// per literal, each a string block `[type][gc][flags][class][len:u32 LE][data]`
+/// Build the data section: first the `passive` `RegExp` segments (indices
+/// `0..`, design/regexp.md §3.8), then from the string-literal offset map one
+/// active segment per literal, each a string block `[type][gc][flags][class][len:u32 LE][data]`
 /// written at its compile-time offset in canonical form ([`str_data`]; `len`
 /// counts code units), its `flags` already `INTERNED`, plus `TWO_BYTE` for
 /// UTF-16 data and `ARRAY_INDEX` for a canonical index spelling, in ascending
@@ -301,10 +300,16 @@ pub(super) fn emit_data_section(
     functions: &[IrFunction],
     layout: FnLayout,
     bigints: bool,
+    passive: [Vec<u8>; 1],
 ) -> DataSection {
     let mut segments: Vec<(&JsStr, i32)> = offsets.iter().collect();
     segments.sort_by_key(|(_, offset)| *offset);
     let mut data = DataSection::new();
+    // The passive RegExp segments first: `memory.init` names them by index
+    // (design/regexp.md §3.8).
+    for bytes in passive {
+        data.passive(bytes);
+    }
     // The static out-of-memory line and its iovec.
     let line = abi::OOM_LINE.as_bytes();
     let mut oom = Vec::with_capacity(8 + line.len());
@@ -508,7 +513,13 @@ pub(super) fn collect_strings(program: &IrProgram) -> (StrOffsets, i32) {
         .chain(builtins::gated_strings(
             program_has_proxies(program),
             program_has_reflect(program),
-        ));
+        ))
+        .chain(
+            program_has_regexp(program)
+                .then(regexp::strings)
+                .into_iter()
+                .flatten(),
+        );
     for text in realm_strs {
         strs.add(text);
     }
@@ -1446,6 +1457,21 @@ fn program_has_proxies(program: &IrProgram) -> bool {
         IrNode::Str(s) => s == "Proxy",
         IrNode::GlobalGet { global, .. } | IrNode::GlobalSet { global, .. }
             if global.name == "Proxy" =>
+        {
+            true
+        }
+        n => holds_global(n),
+    })
+}
+
+/// Whether the program can create a `RegExp`, so the engine's static strings
+/// are interned (design/regexp.md §3.8): it names `RegExp` as a global or a
+/// string literal, or it [`holds_global`].
+fn program_has_regexp(program: &IrProgram) -> bool {
+    program_any(program, |n| match n {
+        IrNode::Str(s) => s == "RegExp",
+        IrNode::GlobalGet { global, .. } | IrNode::GlobalSet { global, .. }
+            if global.name == "RegExp" =>
         {
             true
         }

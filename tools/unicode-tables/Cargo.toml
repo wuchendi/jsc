@@ -13,3 +13,6 @@ workspace = true
 [dependencies]
 # Exact: the generated header records this version (src/norm.rs).
 icu_normalizer = "=2.4.0"
+# Exact: the version swc's identifier rules use, so the guest RegExp parser's
+# `ID_Start` / `ID_Continue` agree with the compile-time one (src/regexp.rs).
+unicode-id-start = "=1.5.0"
