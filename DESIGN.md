@@ -4773,8 +4773,8 @@ Errors are printed to stderr.
   | `968dd97` | 19243 | 30014 | 47665 |
   | `eee36ef` | 19378 | 30014 | 47665 |
 
-  The current metric is its last row: **33555 / 36963 eligible tests pass
-  (≈ 90.8 %)**; `baseline.txt` holds the same 33555 paths. The drop in
+  The current metric is its last row: **35988 / 38229 eligible tests pass
+  (≈ 94.1 %)**; `baseline.txt` holds the same 35988 paths. The drop in
   rate at `d0f5e6a` is the 3180 newly eligible `async` tests (84 pass); at
   `15be3e0` the 3620 tests including `propertyHelper.js` became eligible
   (1413 pass).
