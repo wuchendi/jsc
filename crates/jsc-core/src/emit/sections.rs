@@ -501,12 +501,16 @@ pub(super) fn collect_strings(program: &IrProgram) -> (StrOffsets, i32) {
     // and kernels are stubs and every BigInt arm of the always-present
     // helpers is left out, so no BigInt-only string is looked up.
     let bigints = program_has_bigint(program);
+    // Nor, without the disposal gate (DESIGN.md §7.10.5), the disposal
+    // builtins (`%SuppressedError%`'s IR body).
+    let disposal = program_has_disposal(program);
     // A closed name gate's builtins are stubs that look up no strings
     // (DESIGN.md §6.4).
     let gates = name_gates(program);
     let fragments: Vec<IrNode> = Builtin::ALL
         .into_iter()
         .filter(|b| binary || !b.is_binary())
+        .filter(|b| disposal || !b.is_disposal())
         .filter_map(|b| builtins::fragment(b, program.arity))
         .chain(builtins::fragments(program.arity, binary, gates))
         .collect();
@@ -541,7 +545,7 @@ pub(super) fn collect_strings(program: &IrProgram) -> (StrOffsets, i32) {
                 .flatten(),
         )
         .chain(
-            program_has_disposal(program)
+            disposal
                 .then(builtins::disposal_strings)
                 .into_iter()
                 .flatten(),
@@ -1544,13 +1548,14 @@ fn reaches_regexp(node: &IrNode, reflect: bool, proxies: bool) -> bool {
 
 /// Whether the program can reach explicit resource management (DESIGN.md
 /// §7.10.5): it has a `using` scope ([`IrNode::DisposeMethod`]), names
-/// `SuppressedError`, `DisposableStack`, `AsyncDisposableStack`, `dispose`,
-/// `asyncDispose` or `disposeAsync` as a global, a member or property key or
-/// a string literal (`dispose` / `asyncDispose` cover `Symbol.dispose`, whose
+/// `SuppressedError` (the intrinsic a sealed global identifier lowers to),
+/// names `SuppressedError`, `DisposableStack`, `AsyncDisposableStack`,
+/// `dispose`, `asyncDispose` or `disposeAsync` as a global, a member or
+/// property key or a string literal (`dispose` / `asyncDispose` cover `Symbol.dispose`, whose
 /// key reaches the iterator dispose methods), [`holds_global`], or meets a
 /// condition that leaves the module whole ([`shake::dynamic_key`] /
 /// [`shake::runtime_key`]), as [`reaches_regexp`] does.
-fn program_has_disposal(program: &IrProgram) -> bool {
+pub(super) fn program_has_disposal(program: &IrProgram) -> bool {
     const NAMES: [&str; 6] = [
         "SuppressedError",
         "DisposableStack",
@@ -1564,7 +1569,10 @@ fn program_has_disposal(program: &IrProgram) -> bool {
         shake::dynamic_key(n)
             || shake::runtime_key(n, reflect, proxies)
             || match n {
-                IrNode::DisposeMethod { .. } => true,
+                IrNode::DisposeMethod { .. }
+                | IrNode::Intrinsic(GlobalIntrinsic::Ctor(BuiltinCtor::Error(
+                    ErrorKind::SuppressedError,
+                ))) => true,
                 IrNode::Str(s) => NAMES.iter().any(|&k| s == k),
                 IrNode::ProtoGuard { key, .. } | IrNode::ProtoMethod { key, .. }
                     if NAMES.contains(&key.as_str()) =>
