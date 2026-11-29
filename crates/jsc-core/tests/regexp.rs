@@ -364,3 +364,20 @@ fn prototype_getters_on_prototype_object() {
         r#"["(?:)","",null,null,null,null,null,null,null,null,"/(?:)/","function","undefined",true,true,true,"","gy",true,true,true,"gimsuy","/a\\/b/g","/x/y"]"#,
     );
 }
+
+/// `Object.prototype.toString`: an object with `[[RegExpMatcher]]` (a
+/// `RegExp` instance, a subclass instance included) has builtin tag
+/// `"RegExp"`; `%RegExp.prototype%` is ordinary; a string `@@toStringTag`
+/// still wins (ES2025 §20.1.3.6).
+#[test]
+fn object_to_string_tag() {
+    assert_string(
+        r#"const ts = Object.prototype.toString;
+           class R extends RegExp {}
+           const o = /a/;
+           Object.defineProperty(o, Symbol.toStringTag, { value: "Custom" });
+           JSON.stringify([ts.call(/a/), ts.call(new RegExp("b", "g")),
+             ts.call(RegExp.prototype), ts.call(new R("a")), ts.call(o)])"#,
+        r#"["[object RegExp]","[object RegExp]","[object Object]","[object RegExp]","[object Custom]"]"#,
+    );
+}

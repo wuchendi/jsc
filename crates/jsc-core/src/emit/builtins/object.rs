@@ -21,6 +21,9 @@ const TAG_DATE: &str = "[object Date]";
 const TAG_ERROR: &str = "[object Error]";
 const TAG_ARGUMENTS: &str = "[object Arguments]";
 const TAG_OBJECT: &str = "[object Object]";
+/// Interned behind the `RegExp` gate (design/regexp.md §3.8): only a program
+/// that can create a `RegExp` looks it up.
+pub(in crate::emit) const TAG_REGEXP: &str = "[object RegExp]";
 /// The fragments around a `@@toStringTag` string.
 const TAG_OPEN: &str = "[object ";
 const TAG_CLOSE: &str = "]";
@@ -106,7 +109,8 @@ pub(super) fn emit_has_own_property(
 /// `"[object Null]"`; else `O = ToObject(this)` and `"[object <tag>]"` with
 /// `Get(O, @@toStringTag)` (`__symbol_get`) when it is a string, else the
 /// builtin tag of `O` (Array, Function, Date, Error, Arguments, Boolean,
-/// Number, String, else Object). A proxy's builtin tag (Array by `IsArray`,
+/// Number, String, `RegExp` when the `RegExp` gate is open, else Object).
+/// A proxy's builtin tag (Array by `IsArray`,
 /// Function when callable, else Object) is computed before the
 /// `@@toStringTag` read (DESIGN.md §6.11).
 pub(super) fn emit_to_string(
@@ -200,6 +204,10 @@ pub(super) fn emit_to_string(
     ] {
         wasm!(function; LocalGet(kind), I32Const(i32::from(class)), I32Eq);
         tag_if(function, tag);
+    }
+    if helpers.regexp() {
+        wasm!(function; LocalGet(kind), I32Const(i32::from(abi::CLASS_REGEXP)), I32Eq);
+        tag_if(function, TAG_REGEXP);
     }
     wasm!(function; End);
     push_str(function, strings, TAG_OBJECT);
