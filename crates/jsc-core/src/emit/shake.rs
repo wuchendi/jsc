@@ -441,9 +441,11 @@ pub(super) fn shake(
         return;
     }
     let registry = realm::registry();
-    // Without binary data no binary realm entry or builtin is a root.
+    // Without binary data no binary realm entry or builtin is a root, nor
+    // a disposal one without the disposal gate (DESIGN.md §7.10.5).
     let binary = helpers.has_binary();
-    let live = |entry: &Entry| binary || !entry.is_binary();
+    let disposal = helpers.disposal();
+    let live = |entry: &Entry| (binary || !entry.is_binary()) && (disposal || !entry.is_disposal());
     // The holder rule's entries (design/regexp.md §3.8).
     let held = |entry: &Entry| {
         matches!(
