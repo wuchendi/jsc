@@ -82,8 +82,9 @@ JS source ──▶ swc AST ──▶ IR ──────────▶ wasm 
    `Syntax::Typescript(TsSyntax::default())` (`Dialect::Ts`) and returns a
    `swc_ecma_ast::Program`. A fatal parse error, or else the first recoverable
    error swc collected (e.g. a strict-mode early error), becomes a spanned
-   `CompileError` (§8). `Dialect::Ts` programs then run through swc's
-   `resolver` and TypeScript `strip` pass, so codegen only sees plain
+   `CompileError` (§8), as does an early error only visible in the source
+   text that swc lets through (§8). `Dialect::Ts` programs then run through
+   swc's `resolver` and TypeScript `strip` pass, so codegen only sees plain
    ECMAScript.
 2. **codegen** (`codegen/`) — runs a whole-program scan for the global facts
    (§6.4), then walks the AST and builds an `IrProgram`: the `main` entry
@@ -3767,7 +3768,9 @@ listed is rejected at compile time with a spanned diagnostic (§8) or noted in
   carries a `TYPE_ENV` of cell pointers, so capture is **by reference** — every
   closure and the defining scope share one cell. Loop bindings captured from a
   `for-of`/`for-in` or a C-style `for (let …)` loop get a fresh cell per
-  iteration.
+  iteration. A name a loop head binds by `let` / `const` / `using` that the
+  loop body also declares by `var` (`for (let x;;) { var x; }`) is an early
+  `SyntaxError` (`codegen/early.rs`).
 - **Module cells.** A top-level binding that is referenced from inside a
   function is stored in a **module cell**: a cell whose pointer lives in a
   dedicated `i64` global (index `30 + slot`), allocated in `main`'s prologue
@@ -4649,6 +4652,23 @@ flags is a spanned `Invalid regular expression: missing /`
 (`RegularExpressionNonTerminator`); it is a literal-only rule, so `new
 RegExp("\u2028")` is valid.
 
+**Source-text early errors** (`frontend.rs`, after parsing; all code is
+strict) cover what swc's lexer lets through, each a spanned `SyntaxError`:
+an `Identifier` (reference, binding or label) spelled with an escape whose
+name is a reserved word (`var \u{62}reak`, `var \u0073tatic`; `await` in a
+module): `Unexpected escape sequence in reserved word: <name>`; an escaped
+identifier or `IdentifierName` whose first character is not an
+IdentifierStart (`var \u200D`) or whose `\u{…}` escape holds a `_`
+(`\u{00_76}`, also rejected in strings and templates): `Invalid unicode
+escape`; an
+escape in a member modifier (`g\u0065t m(){}`, `st\u0061tic`, `async`,
+`accessor`): `Unexpected escape sequence in keyword`; a `\8` / `\9`, a
+`\0` followed by a decimal digit or a legacy octal escape in a string
+literal, and the same escapes in an untagged template (a tagged template's
+cooked string is `undefined` instead); and a `for` head whose condition is
+not followed by `;` (`for (a; b<LF>)`: swc's ASI accepts it, the grammar never
+inserts a `;` in a `for` head).
+
 **Run-time errors** carry no source span:
 
 - An uncaught JS exception fails the run with `Uncaught <rendered value>`
@@ -5194,6 +5214,7 @@ steps.
 - All remaining early errors.
 - ES modules: `import`/`export` across files, bundled at compile time into one
   module.
+- ES modules: see design/modules.md (design, pending approval).
 - `RegExp` (phase 5b, done: design/regexp.md, §6.2, §7.9); `BigInt`
   (phase 5b, done: §6.10).
 - Binary data: `ArrayBuffer`, typed arrays (incl. `Float16Array` and the
