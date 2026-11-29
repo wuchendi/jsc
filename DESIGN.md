@@ -5015,7 +5015,9 @@ is `IrNode::ErrorProto(ErrorKind::SuppressedError)` (the intrinsic, never a
 #### 7.10.5 Gate and `__prop_throw` modes
 
 `Helpers::disposal` (`DisposalGate`, `sections.rs::program_has_disposal`)
-is open iff the IR has an `IrNode::DisposeMethod` (any using scope), names
+is open iff the IR has an `IrNode::DisposeMethod` (any using scope), has
+the `%SuppressedError%` intrinsic (`IrNode::Intrinsic`, what the
+`SuppressedError` identifier lowers to while `globalThis` is sealed), names
 (a `GlobalGet` / `GlobalSet`, an `IrNode::Str`, a guarded method key)
 `DisposableStack`, `AsyncDisposableStack`,
 `SuppressedError`, `dispose`, `asyncDispose` or `disposeAsync` (`dispose` /
@@ -5033,7 +5035,16 @@ does (§6.4). With it closed:
   root;
 - the collector's `CLASS_DISPOSABLE_STACK` arm (jsval `@16`) is not
   emitted;
-- the mode `68..=75` fragments and the disposal bodies' strings
+- the realm image leaves out every `Intrinsic::is_disposal` object
+  (`%SuppressedError%`, its prototype and the four stack intrinsics), the
+  entries on or valued by one of them (their global bindings), and so
+  their method and accessor blocks and static roots
+  (`realm::DisposalScope`, entered by `emit` before any layout query, makes
+  `registry()` / `intrinsics()` see the gate); the iterator dispose methods
+  stay, since their symbol keys are listable on `%IteratorPrototype%` /
+  `%AsyncIteratorPrototype%` without opening the gate;
+- the disposal builtins' names, the `%SuppressedError%` IR body and the
+  mode `68..=75` fragments and the disposal bodies' strings
   (`builtins::disposal_strings`) are not interned, and their entries are
   left out of `__prop_throw`'s `select` chain (unlike `52..=59`, which stay
   in it): a new chain arm runs on every keyed throw and would move the
@@ -5046,11 +5057,15 @@ properties or methods. Naming `DisposableStack`, `AsyncDisposableStack` or
 `disposed` therefore also opens the accessor gate (§6.4
 `program_has_accessors`).
 
-Every `tests/opcount` row is unchanged. The realm image still grows (two
-symbols, six intrinsics with their tables, the method blocks), as data
-segments are not shaken, and later intrinsic addresses shift, as with every
-image change (T3 appends four intrinsics, two globals and their method
-blocks).
+A program behind the closed gate still carries the two well-known
+symbols, the `Symbol.dispose` / `Symbol.asyncDispose` statics and the two
+iterator dispose entries with their method blocks (one more entry for
+every lookup that misses through `%IteratorPrototype%`), and a stub body
+per disposal builtin (function indices are never shaken); none of the
+stack or `SuppressedError` texts (`tests/shake.rs`
+`hello_world_carries_no_disposal_strings`). With the gate open the full
+image is laid out and later intrinsic addresses shift, as with every image
+change.
 
 | mode | name | message (`key` = `String(key)`) | stage |
 |---|---|---|---|

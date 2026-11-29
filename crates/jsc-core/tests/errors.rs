@@ -1507,6 +1507,31 @@ fn suppressed_error_reads_its_arguments_in_order() {
     );
 }
 
+/// `%SuppressedError%` runs its constructor body by every way a program
+/// without `using` or a disposal name can reach it (DESIGN.md §7.10.5): its
+/// name alone (the identifier lowers to the intrinsic), the global object
+/// under a computed key, and a subclass.
+#[test]
+fn suppressed_error_constructs_by_every_entry_point() {
+    assert_output(
+        "const e = new SuppressedError(1, 2, 'm'); console.log(e.error, e.suppressed, e.message, String(e))",
+        "1 2 m SuppressedError: m\n",
+    );
+    assert_output(
+        "const k = 'Suppressed' + 'Error'; const e = new globalThis[k](3, 4); console.log(e.error, e.suppressed, e.stack)",
+        "3 4 SuppressedError\n",
+    );
+    assert_output(
+        "class E extends SuppressedError {} const e = new E(5, 6, 'q');
+         console.log(e instanceof E, e instanceof SuppressedError, e.error, e.suppressed, e.message, e.name)",
+        "true true 5 6 q SuppressedError\n",
+    );
+    assert_uncaught(
+        "throw SuppressedError(1, 2, 'boom')",
+        "SuppressedError: boom",
+    );
+}
+
 // --- Error.isError ----------------------------------------------------------
 
 /// `Error.isError` is true for every object with `[[ErrorData]]`: native
