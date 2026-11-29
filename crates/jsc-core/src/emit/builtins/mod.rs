@@ -567,7 +567,11 @@ fn emit_builtin_body(
         | Builtin::RegExp(_)
         | Builtin::Uri(_)
         | Builtin::SetMethod(_)
-        | Builtin::Disposal(_) => emit_handle_family(builtin, f, frame, strings, helpers),
+        | Builtin::Disposal(_)
+        | Builtin::JsonRawJson
+        | Builtin::JsonIsRawJson
+        | Builtin::MapUpsert { .. }
+        | Builtin::GroupBy { .. } => emit_handle_family(builtin, f, frame, strings, helpers),
     }
 }
 
@@ -587,8 +591,11 @@ fn misrouted(f: &mut FnBuilder<'_>) {
 /// their own), a `Reflect` function ([`reflect::emit`]), a base64 / hex
 /// method ([`base64::emit`]), a `RegExp` builtin ([`regexp::emit`]), a URI
 /// function ([`uri::emit`]), a `Set` set method ([`set_methods::emit`]), an
-/// `Error` method ([`error::emit`]) or a disposal builtin
-/// ([`disposal::emit`]) (the variants [`emit_builtin_body`] routes here).
+/// `Error` method ([`error::emit`]), a disposal builtin
+/// ([`disposal::emit`]), `JSON.rawJSON` / `isRawJSON` ([`json`]), a
+/// `getOrInsert(Computed)` ([`map_set::emit_upsert`], [`weak::emit_upsert`])
+/// or a `groupBy` ([`object_static::emit_group_by`]) (the variants
+/// [`emit_builtin_body`] routes here).
 fn emit_handle_family(
     builtin: Builtin,
     f: &mut FnBuilder<'_>,
@@ -613,6 +620,17 @@ fn emit_handle_family(
         Builtin::Uri(op) => uri::emit(op, f, frame, strings, helpers),
         Builtin::SetMethod(op) => set_methods::emit(op, f, frame, strings, helpers),
         Builtin::Disposal(op) => disposal::emit(op, f, frame, strings, helpers),
+        Builtin::JsonRawJson => json::emit_raw_json(f, frame, strings, helpers),
+        Builtin::JsonIsRawJson => json::emit_is_raw_json(f, frame),
+        Builtin::MapUpsert {
+            weak: false,
+            computed,
+        } => map_set::emit_upsert(computed, f, frame, strings, helpers),
+        Builtin::MapUpsert {
+            weak: true,
+            computed,
+        } => weak::emit_upsert(computed, f, frame, strings, helpers),
+        Builtin::GroupBy { map } => object_static::emit_group_by(map, f, frame, strings, helpers),
         _ => misrouted(f),
     }
 }

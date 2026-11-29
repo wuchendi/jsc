@@ -564,6 +564,10 @@ pub(super) enum Builtin {
     JsonStringify,
     /// `JSON.parse`.
     JsonParse,
+    /// `JSON.rawJSON`.
+    JsonRawJson,
+    /// `JSON.isRawJSON`.
+    JsonIsRawJson,
     /// `console.log`.
     ConsoleLog,
     /// A constructor's body (called or constructed).
@@ -701,6 +705,21 @@ pub(super) enum Builtin {
     /// A `%WeakRef.prototype%` / `%FinalizationRegistry.prototype%` method
     /// (`emit/builtins/weak.rs`).
     WeakCell(WeakCellOp),
+    /// `getOrInsert` (`computed == false`) / `getOrInsertComputed` of
+    /// `%Map.prototype%` (`emit/builtins/map_set.rs`) or, with `weak`,
+    /// `%WeakMap.prototype%` (`emit/builtins/weak.rs`).
+    MapUpsert {
+        /// `%WeakMap.prototype%` rather than `%Map.prototype%`.
+        weak: bool,
+        /// `getOrInsertComputed`: the value comes from a callback.
+        computed: bool,
+    },
+    /// `Object.groupBy` (`map == false`) / `Map.groupBy`
+    /// (`emit/builtins/object_static.rs`).
+    GroupBy {
+        /// `Map.groupBy`: zero-canonicalized keys into a `%Map%`.
+        map: bool,
+    },
     /// `Promise.prototype.then`.
     PromiseThen,
     /// `Promise.prototype.catch`.
@@ -2747,7 +2766,7 @@ impl StringOp {
 
 impl Builtin {
     /// Every builtin, in funcref-table (and `__fn_info`) order.
-    pub(super) const ALL: [Builtin; 537] = [
+    pub(super) const ALL: [Builtin; 545] = [
         Self::FunctionPrototype,
         Self::HasOwnProperty,
         Self::ObjectToString,
@@ -3381,6 +3400,26 @@ impl Builtin {
         Self::Disposal(DisposalOp::Method(DisposeLookup::ALL[2])),
         Self::Disposal(DisposalOp::IteratorDispose),
         Self::Disposal(DisposalOp::AsyncIteratorDispose),
+        Self::JsonRawJson,
+        Self::JsonIsRawJson,
+        Self::MapUpsert {
+            weak: false,
+            computed: false,
+        },
+        Self::MapUpsert {
+            weak: false,
+            computed: true,
+        },
+        Self::MapUpsert {
+            weak: true,
+            computed: false,
+        },
+        Self::MapUpsert {
+            weak: true,
+            computed: true,
+        },
+        Self::GroupBy { map: false },
+        Self::GroupBy { map: true },
     ];
 
     /// The function's `name`.
@@ -3408,6 +3447,13 @@ impl Builtin {
             Self::TypedArray(op) => op.name(),
             Self::Reflect(op) => op.name(),
             Self::RegExp(op) => op.name(),
+            Self::JsonRawJson => "rawJSON",
+            Self::JsonIsRawJson => "isRawJSON",
+            Self::MapUpsert {
+                computed: false, ..
+            } => "getOrInsert",
+            Self::MapUpsert { computed: true, .. } => "getOrInsertComputed",
+            Self::GroupBy { .. } => "groupBy",
             method => method.method_name(),
         }
     }
@@ -3588,6 +3634,8 @@ impl Builtin {
             | Self::ArrayCopy(ArrayCopyOp::With | ArrayCopyOp::ToSpliced)
             | Self::CollectionOp { op: MapOp::Set, .. }
             | Self::WeakOp { op: MapOp::Set, .. }
+            | Self::MapUpsert { .. }
+            | Self::GroupBy { .. }
             | Self::WeakCell(WeakCellOp::Register)
             | Self::PromiseThen
             | Self::DefineAccessor { .. }
@@ -3657,7 +3705,10 @@ impl Builtin {
             Self::CollectionOp { set, .. } | Self::CollectionForEach { set } => {
                 Some(collection(set))
             }
-            Self::WeakOp { set: false, .. } => Some(BuiltinCtor::WeakMap),
+            Self::WeakOp { set: false, .. } | Self::MapUpsert { weak: true, .. } => {
+                Some(BuiltinCtor::WeakMap)
+            }
+            Self::MapUpsert { weak: false, .. } => Some(BuiltinCtor::Map),
             Self::WeakOp { set: true, .. } => Some(BuiltinCtor::WeakSet),
             Self::WeakCell(WeakCellOp::Deref) => Some(BuiltinCtor::WeakRef),
             Self::WeakCell(_) => Some(BuiltinCtor::FinalizationRegistry),
@@ -4252,7 +4303,10 @@ pub(super) fn registry() -> Vec<Entry> {
     for builtin in Builtin::ALL {
         let namespace = match builtin {
             Builtin::Math(_) | Builtin::MathSumPrecise => Intrinsic::Math,
-            Builtin::JsonStringify | Builtin::JsonParse => Intrinsic::Json,
+            Builtin::JsonStringify
+            | Builtin::JsonParse
+            | Builtin::JsonRawJson
+            | Builtin::JsonIsRawJson => Intrinsic::Json,
             Builtin::ConsoleLog => Intrinsic::Console,
             _ => continue,
         };
@@ -4289,6 +4343,7 @@ fn ctor_statics(ctor: BuiltinCtor) -> &'static [Builtin] {
         ],
         BuiltinCtor::Promise => &PROMISE_STATICS,
         BuiltinCtor::Error(ErrorKind::Error) => &[Builtin::ErrorIsError],
+        BuiltinCtor::Map => &[Builtin::GroupBy { map: true }],
         BuiltinCtor::Date => &[
             Builtin::DateNow,
             Builtin::DateBody(DateBodyOp::Utc),
@@ -4907,7 +4962,7 @@ fn bigint_entries(entries: &mut Vec<Entry>) {
 }
 
 /// The statics of `Object`, in slot order.
-const OBJECT_STATICS: [Builtin; 22] = [
+const OBJECT_STATICS: [Builtin; 23] = [
     Builtin::ObjectStatic(ObjectBuiltinOp::Keys),
     Builtin::ObjectStatic(ObjectBuiltinOp::Values),
     Builtin::ObjectStatic(ObjectBuiltinOp::Entries),
@@ -4930,6 +4985,7 @@ const OBJECT_STATICS: [Builtin; 22] = [
     Builtin::ObjectReflect(ReflectOp::ALL[16]),
     Builtin::ObjectReflect(ReflectOp::ALL[17]),
     Builtin::ObjectReflect(ReflectOp::ALL[18]),
+    Builtin::GroupBy { map: false },
 ];
 
 /// The builtin method `intrinsic.key` of the registry, if any.
