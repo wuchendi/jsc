@@ -9,8 +9,9 @@
 //! - [`compile`]: `__rx_compile`, `__rx_flags`: the node buffer → a program
 //!   block (the §3.3 layout below).
 //! - [`vm`]: `__rx_match`, `__rx_canon`, `__rx_class_has` (design §3.4).
-//! - [`data`]: the passive data segment (`FOLD`, `ID_START`, `ID_CONTINUE`)
-//!   and `__rx_load_fold` (§3.8).
+//! - [`data`]: the passive data segments (fold and identifiers, properties,
+//!   properties of strings, names) and their loaders `__rx_load_fold`,
+//!   `__rx_load_props`, `__rx_load_strings`, `__rx_load_names` (§3.8).
 //! - the object helpers `__rx_alloc`, `__rx_init`, `__rx_exec`,
 //!   `__rx_exec_generic`, `__rx_literal` and `__rx_escape` (§3.2) close the
 //!   group; their bodies live with the `RegExp` builtins in
@@ -218,7 +219,7 @@ pub(super) fn strings() -> impl Iterator<Item = &'static str> {
 }
 
 /// The wasm signatures of the engine's helpers, in [`emit_helpers`] order.
-pub(super) const TYPES: [(&[ValType], &[ValType]); 13] = {
+pub(super) const TYPES: [(&[ValType], &[ValType]); 16] = {
     use ValType::{I32, I64};
     [
         (&[I32, I32], &[I32]),           // __rx_compile(src, flags) -> prog | 0
@@ -234,6 +235,9 @@ pub(super) const TYPES: [(&[ValType], &[ValType]); 13] = {
         (&[I64, I64], &[I64]),           // __rx_exec_generic(r, s) -> object | null
         (&[I32, I32, I32], &[I64]),      // __rx_literal(cell, src, flags) -> RegExp
         (&[I32], &[I32]),                // __rx_escape(src) -> string
+        (&[], &[I32]),                   // __rx_load_props() -> base | 0
+        (&[], &[I32]),                   // __rx_load_strings() -> base | 0
+        (&[], &[I32]),                   // __rx_load_names() -> base | 0
     ]
 };
 
@@ -317,6 +321,23 @@ impl Helpers<'_> {
     pub(super) fn rx_escape(self) -> u32 {
         self.rx_compile() + 12
     }
+    /// `__rx_load_props() -> base | 0` (design §3.8, §5.8): the property
+    /// tables block (`GC`, `SC`, `SCX`, `BINARY`; layout in [`data`]),
+    /// loaded from its passive segment on first use; `0` leaves the
+    /// out-of-memory `RangeError` pending.
+    pub(super) fn rx_load_props(self) -> u32 {
+        self.rx_compile() + 13
+    }
+    /// `__rx_load_strings() -> base | 0`: the `EMOJI_STRINGS` block, as
+    /// [`Self::rx_load_props`].
+    pub(super) fn rx_load_strings(self) -> u32 {
+        self.rx_compile() + 14
+    }
+    /// `__rx_load_names() -> base | 0`: the `NAMES` block, as
+    /// [`Self::rx_load_props`].
+    pub(super) fn rx_load_names(self) -> u32 {
+        self.rx_compile() + 15
+    }
 }
 
 /// Every helper body, in [`TYPES`] order.
@@ -331,7 +352,7 @@ pub(super) fn emit_helpers(
         vm::emit_match(helpers, leaves),
         vm::emit_canon(helpers, leaves),
         vm::emit_class_has(leaves),
-        data::emit_load_fold(helpers, leaves),
+        data::emit_load(helpers, leaves, data::Segment::Fold),
         validate::emit_validate(strings, helpers, leaves),
         super::builtins::emit_rx_alloc(strings, helpers, leaves),
         super::builtins::emit_rx_init(strings, helpers, leaves),
@@ -339,12 +360,15 @@ pub(super) fn emit_helpers(
         super::builtins::emit_rx_exec_generic(strings, helpers, leaves),
         super::builtins::emit_rx_literal(helpers, leaves),
         super::builtins::emit_rx_escape(strings, helpers, leaves),
+        data::emit_load(helpers, leaves, data::Segment::Props),
+        data::emit_load(helpers, leaves, data::Segment::Strings),
+        data::emit_load(helpers, leaves, data::Segment::Names),
     ]
 }
 
 /// The engine's helpers with their declared callees: the leaves, and
-/// `__rx_match` and `__rx_load_fold`, whose only allocation is `__alloc`
-/// (so neither recurses).
+/// `__rx_match` and the table loaders, whose only allocation is `__alloc`
+/// (so none recurses).
 pub(super) fn helper_graph(helpers: Helpers<'_>) -> Vec<(u32, Vec<u32>)> {
     vec![
         (
@@ -357,6 +381,9 @@ pub(super) fn helper_graph(helpers: Helpers<'_>) -> Vec<(u32, Vec<u32>)> {
             ],
         ),
         (helpers.rx_load_fold(), vec![helpers.alloc]),
+        (helpers.rx_load_props(), vec![helpers.alloc]),
+        (helpers.rx_load_strings(), vec![helpers.alloc]),
+        (helpers.rx_load_names(), vec![helpers.alloc]),
         (helpers.rx_flags(), vec![]),
         (
             helpers.rx_canon(),
@@ -384,14 +411,18 @@ fn case_simple(helpers: Helpers<'_>) -> u32 {
 }
 
 /// The passive data segments, in data-section order (indices `0..`): their
-/// bytes, or none when their loader was shaken (design §3.8).
-pub(super) fn passive_segments(fold_kept: bool) -> [Vec<u8>; 1] {
-    [data::fold_segment(fold_kept)]
+/// bytes, or none when the shake dropped their loader from `bodies`
+/// (design §3.8).
+pub(super) fn passive_segments(bodies: &[Function], helpers: Helpers<'_>) -> [Vec<u8>; 4] {
+    data::Segment::ALL.map(|segment| {
+        let kept = kept(bodies, segment.loader(helpers));
+        if kept { segment.bytes() } else { Vec::new() }
+    })
 }
 
-/// Whether the shake kept `__rx_load_fold` among `bodies` (`main`, the user
+/// Whether the shake kept helper `index` among `bodies` (`main`, the user
 /// functions, then the helpers in function-index order).
-pub(super) fn fold_kept(bodies: &[Function], helpers: Helpers<'_>) -> bool {
+fn kept(bodies: &[Function], index: u32) -> bool {
     let mut stub = Function::new([]);
     stub.instruction(&Instruction::Unreachable);
     stub.instruction(&Instruction::End);
@@ -400,8 +431,7 @@ pub(super) fn fold_kept(bodies: &[Function], helpers: Helpers<'_>) -> bool {
         body.encode(&mut bytes);
         bytes
     };
-    helpers
-        .rx_load_fold()
+    index
         .checked_sub(IMPORT_FUNC_COUNT)
         .and_then(|slot| bodies.get(slot as usize))
         .is_some_and(|body| encoded(body) != encoded(&stub))

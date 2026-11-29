@@ -259,12 +259,23 @@ const RX_FOLD_GLOBAL: u32 = 47;
 /// after a match that grew it past its first size (design/regexp.md §3.4).
 /// A collector root.
 const RX_STACK_GLOBAL: u32 = 48;
+/// The `RegExp` property tables (`$__rx_props`, raw `i32` ref to a `TYPE_RAW`
+/// block, init 0 = not loaded): `__rx_load_props` copies the passive
+/// properties segment into a block on first use (design/regexp.md §3.8). A
+/// collector root.
+const RX_PROPS_GLOBAL: u32 = 49;
+/// The `RegExp` properties of strings (`$__rx_strings`, as
+/// [`RX_PROPS_GLOBAL`]), loaded by `__rx_load_strings`. A collector root.
+const RX_STRINGS_GLOBAL: u32 = 50;
+/// The `RegExp` property names (`$__rx_names`, as [`RX_PROPS_GLOBAL`]),
+/// loaded by `__rx_load_names`. A collector root.
+const RX_NAMES_GLOBAL: u32 = 51;
 
 /// The wasm global index of module cell `0` (`IrNode::ModuleCell`); module cell
 /// `n` is global `MODULE_CELL_GLOBAL_BASE + n` (i64 cell pointers, appended after
 /// the renderer, RNG, promise-engine, collector and `RegExp` globals and set in
 /// `main`'s prologue).
-const MODULE_CELL_GLOBAL_BASE: u32 = 49;
+const MODULE_CELL_GLOBAL_BASE: u32 = 52;
 
 /// An array hole (see [`abi::HOLE`]): the element-slot bit pattern of a
 /// missing element. Every element read maps it to `undefined`.
@@ -2127,7 +2138,7 @@ pub fn emit(program: &IrProgram, options: CompileOptions) -> Vec<u8> {
         &program.functions,
         layout,
         helpers.bigints(),
-        regexp::passive_segments(regexp::fold_kept(&bodies, helpers)),
+        regexp::passive_segments(&bodies, helpers),
     );
     data.active(
         0,
