@@ -266,14 +266,16 @@ pub(super) fn build_globals(
     // collection), `$__gc_reserve` (taken by the first collection), the
     // weak list heads `$__gc_weak`, `$__gc_weak_refs`, `$__gc_weak_regs` (1,
     // the empty list's sentinel), then `$__kept_objects` and `$__fin_jobs`
-    // (0, none); then `$__call_depth` and the RegExp `$__rx_fold` and
-    // `$__rx_stack` (0).
+    // (0, none); then `$__call_depth` and the RegExp `$__rx_fold`,
+    // `$__rx_stack`, `$__rx_props`, `$__rx_strings` and `$__rx_names` (0).
     let budget = if gc.stress == 0 {
         abi::GC_MIN_BUDGET.cast_signed()
     } else {
         0
     };
-    for init in [budget, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0] {
+    for init in [
+        budget, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0,
+    ] {
         let (ty, init) = mut_i32(init);
         globals.global(ty, &init);
     }
@@ -308,7 +310,7 @@ pub(super) fn emit_data_section(
     functions: &[IrFunction],
     layout: FnLayout,
     bigints: bool,
-    passive: [Vec<u8>; 1],
+    passive: [Vec<u8>; 4],
 ) -> DataSection {
     let mut segments: Vec<(&JsStr, i32)> = offsets.iter().collect();
     segments.sort_by_key(|(_, offset)| *offset);

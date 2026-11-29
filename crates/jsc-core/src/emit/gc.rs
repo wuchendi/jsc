@@ -42,8 +42,9 @@ use super::{
     HEAP_PTR_GLOBAL, HOLE_BITS, Helpers, INTERN_BASE_GLOBAL, INTERN_CAP_GLOBAL, JOB_HEAD_GLOBAL,
     JOB_TAIL_GLOBAL, KEPT_OBJECTS_GLOBAL, LeafSet, MODULE_CELL_GLOBAL_BASE, NEW_TARGET_GLOBAL,
     OUT_BUF_GLOBAL, PATH_BUF_GLOBAL, PROC_EXIT_IMPORT, RAW_I32, RAW_I64, REFS_BUF_GLOBAL,
-    REJECTED_HEAD_GLOBAL, RX_FOLD_GLOBAL, RX_STACK_GLOBAL, SP_GLOBAL, SPREAD_ARGS_GLOBAL, Sink,
-    THIS_GLOBAL, UNDEFINED_BITS, abi, finish_builder, helper_builder, realm,
+    REJECTED_HEAD_GLOBAL, RX_FOLD_GLOBAL, RX_NAMES_GLOBAL, RX_PROPS_GLOBAL, RX_STACK_GLOBAL,
+    RX_STRINGS_GLOBAL, SP_GLOBAL, SPREAD_ARGS_GLOBAL, Sink, THIS_GLOBAL, UNDEFINED_BITS, abi,
+    finish_builder, helper_builder, realm,
 };
 
 /// Emit each listed instruction in order: `wasm!(function; LocalGet(0), ..)`.
@@ -640,7 +641,7 @@ fn emit_visit_value(f: &mut impl Sink, helpers: Helpers<'_>, v: u32) {
 const MARK_STACK_END: i32 = (abi::GC_MARK_STACK + abi::GC_MARK_STACK_SIZE).cast_signed();
 
 /// The globals holding a raw ref the collector visits as a root (`0` = none).
-const RAW_ROOT_GLOBALS: [u32; 9] = [
+const RAW_ROOT_GLOBALS: [u32; 12] = [
     JOB_HEAD_GLOBAL,
     JOB_TAIL_GLOBAL,
     REJECTED_HEAD_GLOBAL,
@@ -650,6 +651,9 @@ const RAW_ROOT_GLOBALS: [u32; 9] = [
     KEPT_OBJECTS_GLOBAL,
     RX_FOLD_GLOBAL,
     RX_STACK_GLOBAL,
+    RX_PROPS_GLOBAL,
+    RX_STRINGS_GLOBAL,
+    RX_NAMES_GLOBAL,
 ];
 
 /// Emit `__gc_collect()` (§5.6 "Collection order"): set `$__gc_busy`,

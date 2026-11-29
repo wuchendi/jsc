@@ -8,15 +8,29 @@
 //! swc's identifier rules, so the guest parser's group names and identity
 //! escapes agree with the compile-time parser (`crates/jsc-core/src/regexp`).
 //!
+//! The property tables `GC`, `SC`, `SCX`, `BINARY` and `NAMES` of `\p{…}`
+//! ([`props`]) and `EMOJI_STRINGS`, the properties of strings of the `v`
+//! flag ([`strings`]), come from the vendored property and emoji files;
+//! each table is decoded back and compared with its files before it is
+//! written.
+//!
 //! `data/` holds only the Unicode Character Database files this generator
 //! reads, verbatim, each with its version header asserted to be exactly
-//! [`UNICODE_VERSION`]. They are © Unicode, Inc., under the Unicode License
-//! v3 (SPDX `Unicode-3.0`), whose text is `data/LICENSE`.
+//! [`UNICODE_VERSION`] (the emoji files: Unicode Emoji `17.0`). They are
+//! © Unicode, Inc., under the Unicode License v3 (SPDX `Unicode-3.0`), whose
+//! text is `data/LICENSE`.
 
 use std::collections::HashMap;
 
 use crate::Table;
 use crate::case::{scalars, u24};
+
+mod props;
+mod strings;
+mod ucd;
+
+pub(crate) use ucd::EMOJI_VERSION;
+use ucd::MAX_CP;
 
 /// The vendored Unicode Character Database file the fold table comes from.
 const CASE_FOLDING: &str = include_str!("../data/CaseFolding.txt");
@@ -26,9 +40,6 @@ pub(crate) const UNICODE_VERSION: &str = "17.0.0";
 
 /// `(start: u24, len: u8, delta: i32, stride: u8)`.
 const RUN_SIZE: usize = 9;
-
-/// The highest code point.
-const MAX_CP: u32 = 0x10_FFFF;
 
 /// A maximal run of `len` folded code points `stride` apart sharing `delta`.
 struct Run {
@@ -172,7 +183,7 @@ pub(crate) fn tables() -> Result<Vec<Table>, String> {
     let folding = simple_folding()?;
     let runs = runs(&folding);
     verify(&folding, &runs)?;
-    Ok(vec![
+    let mut tables = vec![
         Table {
             name: "FOLD",
             doc: "Simple case folding runs `(start: u24, len: u8, delta: i32, stride: u8)`.",
@@ -188,5 +199,8 @@ pub(crate) fn tables() -> Result<Vec<Table>, String> {
             doc: "Non-ASCII `ID_Continue` scalars, as `(start: u24, end: u24)`.",
             bytes: identifier_ranges(unicode_id_start::is_id_continue_unicode)?,
         },
-    ])
+    ];
+    tables.extend(props::tables()?);
+    tables.extend(strings::tables()?);
+    Ok(tables)
 }

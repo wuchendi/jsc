@@ -146,7 +146,7 @@ jsc/
 │   │   │   │   ├── realm.rs           # realm image: intrinsics registry, Builtin roster
 │   │   │   │   ├── builtins/          # builtin bodies by family (array, string, json, regexp, ...)
 │   │   │   │   ├── regexp/            # guest RegExp engine: validate, parse, compile, vm, data (FOLD)
-│   │   │   │   ├── regexp_data.rs     # generated regexp Unicode tables (passive segment)
+│   │   │   │   ├── regexp_data.rs     # generated regexp Unicode tables (passive segments)
 │   │   │   │   ├── convert.rs         # ToPrimitive, ToString, `+`, relational, join
 │   │   │   │   ├── expr.rs  stmt.rs   # node / statement emission
 │   │   │   │   ├── libm.rs            # Math transcendentals (musl/msun port)
@@ -164,6 +164,9 @@ jsc/
 │   ├── jsc/                   # binary: clap CLI (src/main.rs) + CLI integration tests
 │   ├── jsc-test262/           # test262 conformance runner (§10)
 │   └── jsc-wasm/              # wasm-bindgen boundary: `compile(src, options?) -> Uint8Array`
+├── tools/unicode-tables/      # generates emit/unicode_data.rs + emit/regexp_data.rs (`--check` in CI)
+│   ├── src/  main.rs  case.rs  norm.rs  regexp.rs  regexp/{props,strings,ucd}.rs
+│   └── data/                  # vendored UCD 17.0.0 / Emoji 17.0 files it reads (version-asserted; LICENSE: Unicode-3.0)
 ├── packages/jsc/              # @cdlab/jsc: compile() + run() in JS, WASI preview-1 polyfill
 │   └── src/  index.ts  wasi.ts
 ├── apps/jsc-web/              # browser playground (Vite + React + CodeMirror)
@@ -308,7 +311,7 @@ jsval, or the **construct marker** `-(n + 1)` when the callee runs under `new`
 | then | the renderer helpers (§6.2), then `_start` |
 | then | the Unicode helpers (`emit/unicode.rs`), the `Math` helpers (`emit/libm.rs`), the promise engine (`emit/promise_engine.rs`, §6.7), then the allocator helpers (`emit/gc.rs`, §5.6) |
 | then | `__stack_overflow` (§6.6), `__map_hash`, `__map_reindex` (§5.2), the rest of the extra helpers, the binary-data helpers, the `BigInt` kernels |
-| last | the RegExp engine (`emit/regexp/`, §6.2): `__rx_compile`, `__rx_flags`, `__rx_match`, `__rx_canon`, `__rx_class_has`, `__rx_load_fold`, `__rx_validate`, then the object helpers (`emit/builtins/regexp.rs`): `__rx_alloc`, `__rx_init`, `__rx_exec`, `__rx_exec_generic`, `__rx_literal`, `__rx_escape` |
+| last | the RegExp engine (`emit/regexp/`, §6.2): `__rx_compile`, `__rx_flags`, `__rx_match`, `__rx_canon`, `__rx_class_has`, `__rx_load_fold`, `__rx_validate`, then the object helpers (`emit/builtins/regexp.rs`): `__rx_alloc`, `__rx_init`, `__rx_exec`, `__rx_exec_generic`, `__rx_literal`, `__rx_escape`, then the table loaders `__rx_load_props`, `__rx_load_strings`, `__rx_load_names` |
 
 The helper roster is `emit/registry.rs`: groups in this order, each helper one
 `(member, signature, body)` row or a family module's `TYPES` and
@@ -440,7 +443,10 @@ None is exported.
 | 46 | `$__call_depth` | `i32` | active user-function calls, counted by the call-stack guard (§6.6) |
 | 47 | `$__rx_fold` | `i32` | the RegExp `FOLD` table: raw ref to the `TYPE_RAW` block `__rx_load_fold` copies the passive segment into, `0` until loaded; a collector root (§5.7) |
 | 48 | `$__rx_stack` | `i32` | the RegExp backtrack stack: raw ref to a `TYPE_RAW` block, `0` = none; kept between matches up to 256 entries, dropped after a match that grew it; a collector root (§5.7) |
-| 49+ | module cells | `i64` | one cell pointer per module binding (`49 + slot`, §7.1), then one per tagged-template site (§7.4) |
+| 49 | `$__rx_props` | `i32` | the RegExp property tables (`GC`, `SC`, `SCX`, `BINARY`): raw ref to the `TYPE_RAW` block `__rx_load_props` copies passive segment `1` into, `0` until loaded; a collector root (§5.7) |
+| 50 | `$__rx_strings` | `i32` | the RegExp properties of strings (`EMOJI_STRINGS`, segment `2`, `__rx_load_strings`), as `$__rx_props` |
+| 51 | `$__rx_names` | `i32` | the RegExp property names (`NAMES`, segment `3`, `__rx_load_names`), as `$__rx_props` |
+| 52+ | module cells | `i64` | one cell pointer per module binding (`52 + slot`, §7.1), then one per tagged-template site (§7.4) |
 | after the cells | `$__gc_stress_count` | `i32` | test-only `gc_stress` interval above `1`: collections run so far, saturating at `GC_STRESS_PREFIX` (§5.6); absent otherwise |
 
 **Exports.** Exactly `_start: () -> ()` and `memory` (§6.8).
@@ -502,9 +508,18 @@ segment, so `memory.init` names them by a fixed index: segment `0` is
 Unicode 17.0.0) followed by `ID_START` / `ID_CONTINUE` (the non-ASCII
 identifier ranges of `unicode-id-start` 1.5.0, the crate behind swc's
 identifier rules, for the guest parser's group names and identity escapes),
-all generated into `emit/regexp_data.rs` by `tools/unicode-tables`. Each has a loader (`__rx_load_fold`) that on first use allocates a
+loaded by `__rx_load_fold` into `$__rx_fold`; segment `1` the property
+tables `GC`, `SC`, `SCX`, `BINARY` behind their offsets (`__rx_load_props`,
+`$__rx_props`); segment `2` `EMOJI_STRINGS`, the properties of strings
+(`__rx_load_strings`, `$__rx_strings`); segment `3` `NAMES`, the property
+names, values and aliases (`__rx_load_names`, `$__rx_names`). The property
+and string tables come from the vendored UCD 17.0.0 / Emoji 17.0 files of
+`tools/unicode-tables/data/` (design/regexp.md §5.8; encodings in the
+module doc of `emit/regexp/data.rs`, ≈ 85 KB in all, ≤ 112 KiB by
+`regexp_tables_within_budget`); all are generated into `emit/regexp_data.rs`
+by `tools/unicode-tables`. Each loader on first use allocates a
 `TYPE_RAW` block, `memory.init`s the segment into it, stores the block in
-its global (`$__rx_fold`) and `data.drop`s the segment. The data section is
+its global and `data.drop`s the segment. The data section is
 built after the shake: a segment whose loader body was shaken is written with
 zero bytes, so the segment count never depends on it, and the data count
 section (required by `memory.init`) precedes the code section. No layout
@@ -1166,7 +1181,7 @@ and never nests (`$__gc_busy`).
   |---|---|
   | shadow stack `[$__sp + 8, SS_SIZE)` | jsvals |
   | `$exc_value`, `$cf_value` (loop-target codes are numbers), `$__this`, `$__new_target`, `$__spread_args`, the module cells (tagged-template sites included, and the regular expression literal sites, each caching its compiled program block boxed as a heap jsval) | jsvals |
-  | `$__job_head`, `$__job_tail`, `$__rejected_head`, `$__kept_objects` (§6.7); `$__out_buf`, `$__path_buf`, `$__refs_buf` (§6.9); `$__rx_fold` (the `FOLD` table block `__rx_load_fold` copies from its passive segment) and `$__rx_stack` (the regexp backtrack stack, kept after a match only at its first size; design/regexp.md §3.4, §3.8) | raw refs |
+  | `$__job_head`, `$__job_tail`, `$__rejected_head`, `$__kept_objects` (§6.7); `$__out_buf`, `$__path_buf`, `$__refs_buf` (§6.9); `$__rx_fold`, `$__rx_props`, `$__rx_strings`, `$__rx_names` (the table blocks their loaders copy from the passive segments) and `$__rx_stack` (the regexp backtrack stack, kept after a match only at its first size; design/regexp.md §3.4, §3.8) | raw refs |
   | every registry on `$__fin_jobs` (linked through `job_next`) | raw refs: a queued cleanup job keeps its registry, its `cleanup` and its held values alive |
   | the intern table | weak; only its own `TYPE_RAW` block (at `$__intern_base - 8`, once grown onto the heap) is marked |
   | the static root list (§4.2) | each block's fields are traced every pass; the block itself is never marked. Static strings, symbols and accessors are immutable and not listed. The `Symbol.for` registry is an intrinsic, so registered symbols stay alive, as the spec requires |
@@ -1306,7 +1321,7 @@ function-index order:
 | promise engine (§6.7), after the Unicode and libm helpers | `__promise_new(proto)`, `__promise_enqueue(rec)`, `__promise_react(p, on_f, on_r, result, kind)`, `__promise_settle(p, state, v)`, `__promise_then(p, on_f, on_r)`, `__promise_resolve(v)`, `__promise_reject(v)`, `__promise_finally(p, on_finally)`, `__run_job(rec)`, `__drain()`, `__first_unhandled()`, `__promise_await(v)`, `__promise_resolving(p)`, `__async_spawn(gen)`, `__async_drive(gen, result, sent)` |
 | allocator and collector (§5.6, §5.7), after the promise engine | `__alloc_small(class)`, `__gc_take_pages(k)`, `__gc_release_pages(base, k)`, `__gc_sweep()`, `__gc_collect()`, `__gc_visit(ref)`, `__gc_trace(block)`, `__gc_drain()`, `__alloc_fixed(size)` |
 | binary data (`emit/binary.rs`, `Group::Binary`, below), after the extra helpers | `__ab_alloc(size)`, `__render_binary(p, depth)` (§6.9), `__dv_length(view)`, `__ta_length(o)`, `__ta_oob(o)`, `__ta_validate(o, name)`, `__ta_canonical(key)` (§6.3), `__ta_get(o, i)`, `__ta_set(o, i, n)`, `__ta_set_value(o, i, v)`, `__ta_index_get(o, k)`, `__ta_index_set(o, k, v)` (§6.3), `__raw_load(addr, kind, swap)`, `__raw_store(addr, kind, n, swap)`, `__f16_encode(x)`, `__f16_decode(h)` |
-| RegExp engine (`emit/regexp/`, `Group::Regexp`, design/regexp.md §3), the last group | `__rx_compile(src, flags)` — validate and compile a pattern string under a flags string into a program block (`0` with the `SyntaxError`, a later-stage construct's `TypeError`, or out of memory pending); `__rx_flags(flags)` — the flag bits (`d g i m s u v y` = `1 … 128`), `-1` when invalid; `__rx_match(prog, s, at, caps)` — run a program on a string from unit index `at`, `1` with the capture slots in `caps` (a `TYPE_RAW` block of `2 · ncap + nregs` i32 slots: the captures' `(start, end)`, `-1` unset, then the loop registers), `0` on failure or with the backtrack-stack `RangeError` / out of memory pending; `__rx_canon(cp, mode)` — `Canonicalize` (`mode` `1`: simple case folding over `FOLD`, `0`: the non-unicode `toUppercase` rule), a leaf; `__rx_class_has(prog, class, cp)` — binary search of a class's ranges, a leaf; `__rx_load_fold()` — the block of segment `0` (§4.2); `__rx_validate(src, bits)` — the guest port of the compile-time parser: `0`, a `SyntaxIssue` message key, the key with bit 31 for a later-stage construct, or `1` when out of memory; then the object helpers of `emit/builtins/regexp.rs` (design/regexp.md §3.2): `__rx_alloc(proto)` — `RegExpAlloc`, a `CLASS_REGEXP` object (§5.2) whose own `lastIndex` is already `0` (the `Set` of `RegExpInitialize` on a fresh object is unobservable), program `0`; `__rx_init(r, pattern, flags)` — `RegExpInitialize`: `ToString` of both (`undefined` is `""`), `__rx_compile`, the slots; `__rx_exec(r, s)` — `RegExpBuiltinExec` (§7.9 `RegExp` row): the array of captures with `index`, `input`, `groups` or `null`; `__rx_exec_generic(r, s)` — `RegExpExec`: `Get(R, "exec")` always, the intact `%RegExp.prototype.exec%` on a `RegExp` runs `__rx_exec` directly, another callable is called and must return an object or `null`; `__rx_literal(cell, src, flags)` — a literal's evaluation: the program its module cell caches (compiled on first use), a fresh `RegExp` over `%RegExp.prototype%`; `__rx_escape(src)` — `EscapeRegExpPattern` (`/` outside a class and line terminators escaped, the empty pattern `(?:)`), shared by `source` and the renderer. The Symbol methods (`emit/builtins/regexp_symbols.rs`) share inline emitters rather than helpers: `read_flags` (`ToString(Get(rx, "flags"))` and its `g` / `u`-or-`v` bits), `last_index_to_length`, `set_last_index` (a strict `Set`), `advance_string_index` (`AdvanceStringIndex`), `species_constructor` (`SpeciesConstructor(rx, %RegExp%)`) `[@@replace]` / `[@@split]` (the same file, part 2) also use them; their replacement templates go through the `GetSubstitution` emitter the String `replace` / `replaceAll` share (`string.rs` `emit_substitution`) |
+| RegExp engine (`emit/regexp/`, `Group::Regexp`, design/regexp.md §3), the last group | `__rx_compile(src, flags)` — validate and compile a pattern string under a flags string into a program block (`0` with the `SyntaxError`, a later-stage construct's `TypeError`, or out of memory pending); `__rx_flags(flags)` — the flag bits (`d g i m s u v y` = `1 … 128`), `-1` when invalid; `__rx_match(prog, s, at, caps)` — run a program on a string from unit index `at`, `1` with the capture slots in `caps` (a `TYPE_RAW` block of `2 · ncap + nregs` i32 slots: the captures' `(start, end)`, `-1` unset, then the loop registers), `0` on failure or with the backtrack-stack `RangeError` / out of memory pending; `__rx_canon(cp, mode)` — `Canonicalize` (`mode` `1`: simple case folding over `FOLD`, `0`: the non-unicode `toUppercase` rule), a leaf; `__rx_class_has(prog, class, cp)` — binary search of a class's ranges, a leaf; `__rx_load_fold()` — the block of segment `0` (§4.2), and likewise `__rx_load_props()`, `__rx_load_strings()`, `__rx_load_names()` for segments `1`–`3` (no caller before the `\p` / `v`-flag compiler); `__rx_validate(src, bits)` — the guest port of the compile-time parser: `0`, a `SyntaxIssue` message key, the key with bit 31 for a later-stage construct, or `1` when out of memory; then the object helpers of `emit/builtins/regexp.rs` (design/regexp.md §3.2): `__rx_alloc(proto)` — `RegExpAlloc`, a `CLASS_REGEXP` object (§5.2) whose own `lastIndex` is already `0` (the `Set` of `RegExpInitialize` on a fresh object is unobservable), program `0`; `__rx_init(r, pattern, flags)` — `RegExpInitialize`: `ToString` of both (`undefined` is `""`), `__rx_compile`, the slots; `__rx_exec(r, s)` — `RegExpBuiltinExec` (§7.9 `RegExp` row): the array of captures with `index`, `input`, `groups` or `null`; `__rx_exec_generic(r, s)` — `RegExpExec`: `Get(R, "exec")` always, the intact `%RegExp.prototype.exec%` on a `RegExp` runs `__rx_exec` directly, another callable is called and must return an object or `null`; `__rx_literal(cell, src, flags)` — a literal's evaluation: the program its module cell caches (compiled on first use), a fresh `RegExp` over `%RegExp.prototype%`; `__rx_escape(src)` — `EscapeRegExpPattern` (`/` outside a class and line terminators escaped, the empty pattern `(?:)`), shared by `source` and the renderer. The Symbol methods (`emit/builtins/regexp_symbols.rs`) share inline emitters rather than helpers: `read_flags` (`ToString(Get(rx, "flags"))` and its `g` / `u`-or-`v` bits), `last_index_to_length`, `set_last_index` (a strict `Set`), `advance_string_index` (`AdvanceStringIndex`), `species_constructor` (`SpeciesConstructor(rx, %RegExp%)`) `[@@replace]` / `[@@split]` (the same file, part 2) also use them; their replacement templates go through the `GetSubstitution` emitter the String `replace` / `replaceAll` share (`string.rs` `emit_substitution`) |
 
 The string helpers work on code units at either width: `__concat` makes a
 two-byte result iff either operand is two-byte (widening the one-byte side)
@@ -4748,7 +4763,7 @@ not run it.
 - `cargo clippy --all-targets --workspace` (deny-warnings from the workspace lints)
 - `cargo test --doc --workspace`
 - `cargo shear`
-- `cargo run -p unicode-tables -- --check` (`emit/unicode_data.rs` matches the generator)
+- `cargo run -p unicode-tables -- --check` (`emit/unicode_data.rs` and `emit/regexp_data.rs` match the generator)
 - `cargo deny check`
 
 **Job `test`** (matrix of 4): `cargo nextest run --workspace --no-fail-fast
