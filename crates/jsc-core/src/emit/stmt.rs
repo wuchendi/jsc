@@ -416,9 +416,19 @@ pub(super) fn emit_try(
     // only a throw of its own.
     // The stashed value is rooted: the body may allocate and overwrite
     // `$exc_value`.
+    // A pending `return`/`break`/`continue` is set aside the same way, below
+    // the exception stash, and `$cf_kind` cleared: every call in the body
+    // clears `$cf_kind` on its own direct return (and a callee's `finally`
+    // reuses `$cf_value`), which would otherwise drop the completion routed
+    // here. The stashed `$cf_value` (a pending return value) is rooted.
+    function.instruction(&Instruction::GlobalGet(CF_KIND_GLOBAL));
+    function.instruction(&Instruction::GlobalGet(CF_VALUE_GLOBAL));
+    let mark = function.temp_mark();
+    function.root_temp(TempClass::Jsval);
+    function.instruction(&Instruction::I32Const(0));
+    function.instruction(&Instruction::GlobalSet(CF_KIND_GLOBAL));
     function.instruction(&Instruction::GlobalGet(EXC_PENDING_GLOBAL));
     function.instruction(&Instruction::GlobalGet(EXC_VALUE_GLOBAL));
-    let mark = function.temp_mark();
     function.root_temp(TempClass::Jsval);
     function.instruction(&Instruction::I32Const(0));
     function.instruction(&Instruction::GlobalSet(EXC_PENDING_GLOBAL));
@@ -442,6 +452,10 @@ pub(super) fn emit_try(
     function.instruction(&Instruction::GlobalGet(EXC_PENDING_GLOBAL));
     function.instruction(&Instruction::I32Or);
     function.instruction(&Instruction::GlobalSet(EXC_PENDING_GLOBAL));
+    // Restore the pending completion: the body completed normally, so it
+    // routed none of its own.
+    function.instruction(&Instruction::GlobalSet(CF_VALUE_GLOBAL));
+    function.instruction(&Instruction::GlobalSet(CF_KIND_GLOBAL));
 
     // Re-propagate: if an exception is still pending after `finally`, unwind to
     // the next outer handler (or the function boundary).
