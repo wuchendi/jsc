@@ -1488,8 +1488,10 @@ fn program_has_proxies(program: &IrProgram) -> bool {
 /// a regular expression literal, names `RegExp` as a global, a member or
 /// property key or a string literal, names `match` / `matchAll` / `search`
 /// as a member or property key or a string literal (`String.prototype`'s
-/// methods `RegExpCreate` a primitive argument), or it [`holds_global`]
-/// (which can find `RegExp` by a run-time key). When not, the `RegExp`
+/// methods `RegExpCreate` a primitive argument), it [`holds_global`]
+/// (which can find `RegExp` by a run-time key), or it converts a run-time
+/// member key ([`shake::dynamic_key`], which also leaves the module whole:
+/// `"xa"[k]("a")` can reach `search`). When not, the `RegExp`
 /// builtins are stubs,
 /// the collector and renderer carry no `CLASS_REGEXP` arm and none of the
 /// engine's static strings is interned.
@@ -1504,7 +1506,7 @@ fn program_has_regexp(program: &IrProgram) -> bool {
         {
             true
         }
-        n => holds_global(n),
+        n => holds_global(n) || shake::dynamic_key(n),
     })
 }
 

@@ -820,3 +820,17 @@ fn string_methods_dispatch_to_symbol_methods() {
         "r:a,r:b,s:b,Rabz,Rabz,ab|3,zb,a|b",
     );
 }
+
+/// `match` / `matchAll` / `search` reached through run-time keys, in a
+/// program that never names `RegExp` or the methods, run the real engine:
+/// the dynamic key opens the `RegExp` gate (design/regexp.md §3.8).
+#[test]
+fn computed_key_string_methods_run_the_engine() {
+    assert_string(
+        r#"let m = "m" + "atch", a = m + "All", s = "sea" + "rch";
+           const r = "xaya"[m]("a");
+           JSON.stringify([r.index, r[0], [..."xaya"[a]("a")].map((x) => x.index),
+                           "xaya"[s]("y"), "xa"[s]("a+"), "a.b"[s]("."), "ab"[m]("z")])"#,
+        r#"[1,"a",[1,3],2,1,0,null]"#,
+    );
+}

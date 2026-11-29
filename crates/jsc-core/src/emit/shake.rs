@@ -49,7 +49,7 @@ use wasmparser::{BinaryReader, FunctionBody, Operator};
 
 use super::realm::{self, Builtin, Entry, Intrinsic, Key, Value};
 use super::roots::{classify_is_numeric, never_string};
-use super::{Helpers, IMPORT_FUNC_COUNT, IrNode, StrOffsets};
+use super::{Helpers, IMPORT_FUNC_COUNT, IrNode, PropKey, StrOffsets};
 use crate::ir::KEY_SECOND;
 
 /// What the emission of one body (or one family of bodies) used.
@@ -133,6 +133,36 @@ pub(super) fn note_listed_values(helpers: Helpers<'_>) {
 /// record.
 pub(super) fn constant_key(node: &IrNode) -> bool {
     matches!(node, IrNode::Str(_)) || classify_is_numeric(node) || never_string(node)
+}
+
+/// Whether the emission of the user node `node` converts a key that is not a
+/// [`constant_key`] ([`note_key`]), which leaves the program whole: a
+/// computed member read, write, compound assignment, method call, `super`
+/// member, `in`, `delete`, object-literal or class entry, or an explicit
+/// `ToPropertyKey`. Compile-time gates that must open whenever the realm can
+/// be reached by a name no body mentions share it (design/regexp.md §3.8).
+/// Outside emission it assumes `BigInt`s reachable, so it is never narrower
+/// than the record made at emission.
+pub(super) fn dynamic_key(node: &IrNode) -> bool {
+    let entries = |entries: &[(PropKey, IrNode)]| {
+        entries.iter().any(|(key, _)| match key {
+            PropKey::Computed(key) | PropKey::HiddenComputed(key) => !constant_key(key),
+            _ => false,
+        })
+    };
+    match node {
+        IrNode::Index { index: key, .. }
+        | IrNode::IndexSet { index: key, .. }
+        | IrNode::IndexOpSet { index: key, .. }
+        | IrNode::MethodCallUser { key, .. }
+        | IrNode::SuperGet { key, .. }
+        | IrNode::SuperSet { key, .. }
+        | IrNode::ObjectHas { key, .. }
+        | IrNode::ObjectDelete { key, .. }
+        | IrNode::ToPropertyKey(key) => !constant_key(key),
+        IrNode::Object { entries: e, .. } | IrNode::DefineProps { entries: e, .. } => entries(e),
+        _ => false,
+    }
 }
 
 /// Whether `o.method(args)` is a constant-key call: `method` is one of

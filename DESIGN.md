@@ -1827,11 +1827,14 @@ is open iff the IR has a regular expression literal (`IrNode::RegExp`),
 names `RegExp` (a `GlobalGet` / `GlobalSet` or an `IrNode::Str`), names
 `match`, `matchAll` or `search` (an `IrNode::Str`: a member or property key
 or a string — those `String.prototype` methods `RegExpCreate` a primitive
-argument, §7.9), or holds the global object; `replace` / `replaceAll` /
-`split` never create a `RegExp` and leave it closed. With it closed the
-`RegExp` builtin bodies are stubs (`Builtin::is_regexp`), a `match` /
-`matchAll` / `search` reached by a run-time key throws a `TypeError` for a
-primitive argument instead of creating a `RegExp`, the collector and renderer carry no `CLASS_REGEXP`
+argument, §7.9), holds the global object, or converts a member key that
+may be a string at run time (`shake.rs::dynamic_key`, the same test that
+leaves the module whole, §4.2: `"xa"[k]("a")` can reach `search`; a key
+that is never a string, such as `arr[0]` or `arr[i | 0]`, does not count);
+`replace` / `replaceAll` / `split` never create a `RegExp` and leave it
+closed. With it closed the `RegExp` builtin bodies and `String.prototype`'s
+`match` / `matchAll` / `search` are `unreachable` stubs
+(`builtins::gated_off`), the collector and renderer carry no `CLASS_REGEXP`
 arm, and neither the engine's static strings nor the `RegExp`
 `__prop_throw` fragments (modes `52..=59`) are interned. An open gate also
 forces `has_accessors`: a `RegExp`'s `source`, `flags` and flag getters
@@ -4832,8 +4835,15 @@ Each item below is current behaviour of this tree.
   variable or another non-literal, non-arithmetic expression, `a[i]` in a
   loop included, and on any use of `JSON.stringify`, `Object.create`,
   `Object.defineProperty` / `defineProperties` or descriptor reflection:
-  such a module carries the whole runtime. The Unicode tables
-  and the realm image are in every module.
+  such a module carries the whole runtime. The member-key case also opens
+  the `RegExp` gate (§6.4), so it carries the regexp engine too. The
+  Unicode tables and the realm image are in every module.
+- The `RegExp` gate (§6.4) does not open on the run-time-key reflection
+  that leaves a module whole (`Object.getOwnPropertyDescriptor(s)`,
+  `Reflect.get` and the like with a computed key): a `String.prototype`
+  `match` / `matchAll` / `search` reached only that way, in a program that
+  never names them, `RegExp`, the global object or a computed member key,
+  is an `unreachable` stub and traps.
 - The call-stack guard (§6.6) counts user-function calls only. Recursion
   inside the runtime that depends on data depth (`JSON.parse` /
   `JSON.stringify` nesting, the console renderer, a chain of proxies whose
