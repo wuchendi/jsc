@@ -676,6 +676,9 @@ pub(super) enum Builtin {
         /// `%Set.prototype%` rather than `%Map.prototype%`.
         set: bool,
     },
+    /// A `%Set.prototype%` set method taking a set-like argument
+    /// (`emit/builtins/set_methods.rs`).
+    SetMethod(SetMethodOp),
     /// A `%WeakMap.prototype%` (`set == false`: `delete`, `get`, `has`,
     /// `set`) / `%WeakSet.prototype%` (`add`, `delete`, `has`) method
     /// (`emit/builtins/weak.rs`).
@@ -735,6 +738,8 @@ pub(super) enum Builtin {
     ParseFloat,
     /// The global `parseInt` (also `Number.parseInt`).
     ParseInt,
+    /// A global URI function (DESIGN.md §7.9, `emit/builtins/uri.rs`).
+    Uri(UriOp),
     /// A `Symbol` static or `%Symbol.prototype%` builtin.
     Symbol(SymbolOp),
     /// An iteration builtin (DESIGN.md §6.4, §7.8).
@@ -1200,6 +1205,39 @@ impl ArrayBufferOp {
     }
 }
 
+/// The global URI functions of DESIGN.md §7.9 (ES2025 §19.2.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum UriOp {
+    /// `encodeURI(uri)`.
+    EncodeUri,
+    /// `encodeURIComponent(uriComponent)`.
+    EncodeUriComponent,
+    /// `decodeURI(encodedURI)`.
+    DecodeUri,
+    /// `decodeURIComponent(encodedURIComponent)`.
+    DecodeUriComponent,
+}
+
+impl UriOp {
+    /// Every URI function, in installation order.
+    pub(super) const ALL: [UriOp; 4] = [
+        Self::DecodeUri,
+        Self::DecodeUriComponent,
+        Self::EncodeUri,
+        Self::EncodeUriComponent,
+    ];
+
+    /// The builtin's `name` (also its global key).
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::EncodeUri => "encodeURI",
+            Self::EncodeUriComponent => "encodeURIComponent",
+            Self::DecodeUri => "decodeURI",
+            Self::DecodeUriComponent => "decodeURIComponent",
+        }
+    }
+}
+
 /// The `Uint8Array` base64 / hex builtins of DESIGN.md §7.9.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Base64Op {
@@ -1474,6 +1512,52 @@ impl ReflectFn {
             Self::GetPrototypeOf | Self::IsExtensible | Self::OwnKeys | Self::PreventExtensions => {
                 1
             }
+        }
+    }
+}
+
+/// The `%Set.prototype%` set methods (`union` ..), each taking one set-like
+/// argument read through `GetSetRecord` (DESIGN.md §7.9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SetMethodOp {
+    /// `Set.prototype.union`.
+    Union,
+    /// `Set.prototype.intersection`.
+    Intersection,
+    /// `Set.prototype.difference`.
+    Difference,
+    /// `Set.prototype.symmetricDifference`.
+    SymmetricDifference,
+    /// `Set.prototype.isSubsetOf`.
+    IsSubsetOf,
+    /// `Set.prototype.isSupersetOf`.
+    IsSupersetOf,
+    /// `Set.prototype.isDisjointFrom`.
+    IsDisjointFrom,
+}
+
+impl SetMethodOp {
+    /// Every set method, in `%Set.prototype%` installation order.
+    pub(super) const ALL: [SetMethodOp; 7] = [
+        Self::Union,
+        Self::Intersection,
+        Self::Difference,
+        Self::SymmetricDifference,
+        Self::IsSubsetOf,
+        Self::IsSupersetOf,
+        Self::IsDisjointFrom,
+    ];
+
+    /// The method's name.
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Union => "union",
+            Self::Intersection => "intersection",
+            Self::Difference => "difference",
+            Self::SymmetricDifference => "symmetricDifference",
+            Self::IsSubsetOf => "isSubsetOf",
+            Self::IsSupersetOf => "isSupersetOf",
+            Self::IsDisjointFrom => "isDisjointFrom",
         }
     }
 }
@@ -2550,7 +2634,7 @@ impl StringOp {
 
 impl Builtin {
     /// Every builtin, in funcref-table (and `__fn_info`) order.
-    pub(super) const ALL: [Builtin; 506] = [
+    pub(super) const ALL: [Builtin; 517] = [
         Self::FunctionPrototype,
         Self::HasOwnProperty,
         Self::ObjectToString,
@@ -2882,6 +2966,13 @@ impl Builtin {
         },
         Self::CollectionForEach { set: true },
         Self::CollectionSize { set: true },
+        Self::SetMethod(SetMethodOp::ALL[0]),
+        Self::SetMethod(SetMethodOp::ALL[1]),
+        Self::SetMethod(SetMethodOp::ALL[2]),
+        Self::SetMethod(SetMethodOp::ALL[3]),
+        Self::SetMethod(SetMethodOp::ALL[4]),
+        Self::SetMethod(SetMethodOp::ALL[5]),
+        Self::SetMethod(SetMethodOp::ALL[6]),
         Self::WeakOp {
             set: false,
             op: MapOp::Delete,
@@ -2938,6 +3029,10 @@ impl Builtin {
         Self::IsFinite,
         Self::ParseFloat,
         Self::ParseInt,
+        Self::Uri(UriOp::ALL[0]),
+        Self::Uri(UriOp::ALL[1]),
+        Self::Uri(UriOp::ALL[2]),
+        Self::Uri(UriOp::ALL[3]),
         Self::Symbol(SymbolOp::For),
         Self::Symbol(SymbolOp::KeyFor),
         Self::Symbol(SymbolOp::ToString),
@@ -3205,9 +3300,11 @@ impl Builtin {
             Self::Symbol(op) => op.name(),
             Self::BigInt(op) => op.name(),
             Self::Base64(op) => op.name(),
+            Self::Uri(op) => op.name(),
             Self::DateMethod(op) => op.name(),
             Self::DateBody(op) => op.name(),
             Self::CollectionOp { op, .. } | Self::WeakOp { op, .. } => op.name(),
+            Self::SetMethod(op) => op.name(),
             Self::WeakCell(WeakCellOp::Deref) => "deref",
             Self::WeakCell(WeakCellOp::Register) => "register",
             Self::WeakCell(WeakCellOp::Unregister) => "unregister",
@@ -3631,7 +3728,7 @@ const NUMBER_CONSTANTS: [(&str, f64); 8] = [
 
 /// The global object's own properties, one line per global binding (design
 /// 4.2).
-const GLOBALS: [(&str, u32, Value); 53] = [
+const GLOBALS: [(&str, u32, Value); 57] = [
     (
         "globalThis",
         METHOD_ATTRS,
@@ -3779,6 +3876,26 @@ const GLOBALS: [(&str, u32, Value); 53] = [
         Value::Method(Builtin::ParseFloat),
     ),
     ("parseInt", METHOD_ATTRS, Value::Method(Builtin::ParseInt)),
+    (
+        "decodeURI",
+        METHOD_ATTRS,
+        Value::Method(Builtin::Uri(UriOp::DecodeUri)),
+    ),
+    (
+        "decodeURIComponent",
+        METHOD_ATTRS,
+        Value::Method(Builtin::Uri(UriOp::DecodeUriComponent)),
+    ),
+    (
+        "encodeURI",
+        METHOD_ATTRS,
+        Value::Method(Builtin::Uri(UriOp::EncodeUri)),
+    ),
+    (
+        "encodeURIComponent",
+        METHOD_ATTRS,
+        Value::Method(Builtin::Uri(UriOp::EncodeUriComponent)),
+    ),
     (
         "ArrayBuffer",
         METHOD_ATTRS,
@@ -3970,6 +4087,7 @@ pub(super) fn registry() -> Vec<Entry> {
         entries.push(entry(namespace, builtin.name(), METHOD_ATTRS, method));
     }
     constructor_entries(&mut entries);
+    set_method_entries(&mut entries);
     array_buffer_entries(&mut entries);
     data_view_entries(&mut entries);
     proxy_entries(&mut entries);
@@ -4087,6 +4205,19 @@ fn constructor_entries(entries: &mut Vec<Entry>) {
     iterator_prototype_entries(entries);
     well_known_entries(entries);
     species_entries(entries);
+}
+
+/// The set methods of `%Set.prototype%` (DESIGN.md §7.9), last in its table
+/// so the lookups of its other keys scan as far as before.
+fn set_method_entries(entries: &mut Vec<Entry>) {
+    for op in SetMethodOp::ALL {
+        entries.push(Entry {
+            intrinsic: Intrinsic::Prototype(BuiltinCtor::Set),
+            key: Key::Str(op.name()),
+            attrs: METHOD_ATTRS,
+            value: Value::Method(Builtin::SetMethod(op)),
+        });
+    }
 }
 
 /// The own properties of `%Proxy%` (DESIGN.md §6.11).
