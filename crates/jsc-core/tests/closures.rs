@@ -392,3 +392,148 @@ fn self_reference_during_initializer_throws_tdz() {
         );
     }
 }
+
+/// Each iteration of a C-style `for (let …)` loop in a generator or async
+/// function body gets its own binding (`CreatePerIterationEnvironment`), as in
+/// an ordinary function: the body's frame slot is re-pointed at a fresh cell.
+#[test]
+fn for_let_in_generator_and_async_bodies_binds_per_iteration() {
+    assert_output(
+        "async function f() { const fs = []; for (let i = 0; i < 3; i++) fs.push(() => i); \
+           console.log(fs.map(g => g()).join()) } f()",
+        "0,1,2\n",
+    );
+    assert_output(
+        "function* g() { const fs = []; for (let i = 0; i < 3; i++) fs.push(() => i); \
+           yield fs.map(h => h()).join() } console.log(g().next().value)",
+        "0,1,2\n",
+    );
+    // `const` head, no update.
+    assert_output(
+        "function* g() { const fs = []; for (const k = 7; fs.length < 2;) fs.push(() => k); \
+           yield fs.map(h => h()).join() } console.log(g().next().value)",
+        "7,7\n",
+    );
+}
+
+/// A closure created before and after a suspend in the same iteration shares
+/// that iteration's binding; the current value is copied into the next
+/// iteration's cell before the update, so a closure's write in one iteration
+/// carries into the next.
+#[test]
+fn for_let_closures_around_a_suspend_bind_per_iteration() {
+    assert_output(
+        "function* g() { const fs = []; \
+           for (let i = 0; i < 3; i++) { fs.push(() => i); yield i; fs.push(() => i * 10); } \
+           return fs.map(h => h()).join() } \
+         const it = g(); let r; while (!(r = it.next()).done) {} console.log(r.value)",
+        "0,0,1,10,2,20\n",
+    );
+    assert_output(
+        "async function f() { const fs = []; \
+           for (let i = 0; i < 5; i++) { await null; fs.push(() => i); \
+             if (i === 1) { const inc = () => { i += 2 }; inc(); } } \
+           console.log(fs.map(g => g()).join()) } f()",
+        "0,3,4\n",
+    );
+}
+
+/// `for-of` / `for-in` heads (identifier and pattern) bind per iteration in
+/// generator and async bodies.
+#[test]
+fn for_of_and_for_in_heads_in_async_bodies_bind_per_iteration() {
+    assert_output(
+        "async function f() { const fs = []; \
+           for (const x of ['a', 'b', 'c']) { await null; fs.push(() => x); } \
+           for (let k in { p: 1, q: 2 }) fs.push(() => k); \
+           for (const [a, b] of [[1, 2], [3, 4]]) fs.push(() => a + b); \
+           console.log(fs.map(g => g()).join()) } f()",
+        "a,b,c,p,q,3,7\n",
+    );
+    assert_output(
+        "function* g() { const fs = []; \
+           for (const x of [1, 2, 3]) { fs.push(() => x); yield; } \
+           return fs.map(h => h()).join() } \
+         const it = g(); let r; while (!(r = it.next()).done) {} console.log(r.value)",
+        "1,2,3\n",
+    );
+}
+
+/// `let` / `const` / `class` / `catch` bindings and a named function
+/// expression in a loop body of a generator or async function take a fresh
+/// binding per iteration — also when a closure captures the binding while
+/// it is still in its TDZ.
+#[test]
+fn loop_body_block_bindings_in_generator_bodies_are_per_iteration() {
+    assert_output(
+        "function* g() { const fs = []; let i = 0; \
+           while (i < 3) { const k = i; let m = k * 2; fs.push(() => k + ':' + m); i++; yield; } \
+           return fs.map(h => h()).join() } \
+         const it = g(); let r; while (!(r = it.next()).done) {} console.log(r.value)",
+        "0:0,1:2,2:4\n",
+    );
+    assert_output(
+        "async function f() { const fs = []; let i = 0; \
+           do { const get = () => k; await null; const k = i; fs.push(get); i++; } while (i < 3); \
+           console.log(fs.map(g => g()).join()) } f()",
+        "0,1,2\n",
+    );
+    assert_output(
+        "async function f() { const fs = []; \
+           for (const v of [1, 2]) { try { throw v } catch (e) { await null; fs.push(() => e); } } \
+           for (let i = 0; i < 2; i++) { class C { static n = i; who() { return C.n } } fs.push(() => new C().who()); } \
+           for (let i = 0; i < 2; i++) { const fn = function h() { return h.tag }; fn.tag = 'h' + i; fs.push(fn); } \
+           console.log(fs.map(g => g()).join()) } f()",
+        "1,2,0,1,h0,h1\n",
+    );
+}
+
+/// Nested loops and a labelled `continue` (which runs the outer update, and
+/// so the outer copy) in an async body.
+#[test]
+fn nested_loops_and_labelled_continue_in_async_bodies_bind_per_iteration() {
+    assert_output(
+        "async function f() { const fs = []; \
+           for (let i = 0; i < 2; i++) for (let j = 0; j < 2; j++) { await null; fs.push(() => i + '' + j); } \
+           outer: for (let i = 0; i < 3; i++) { \
+             for (let j = 0; j < 3; j++) { if (j === 1) { fs.push(() => i + '-' + j); continue outer; } await null; } } \
+           console.log(fs.map(g => g()).join()) } f()",
+        "00,01,10,11,0-1,1-1,2-1\n",
+    );
+}
+
+/// `using` / `await using` in a `for-of` body and a `for (using …)` head of
+/// an async function: each iteration's closure keeps its own resource, and
+/// each is disposed at the end of its iteration.
+#[test]
+fn using_bindings_in_async_loop_bodies_bind_per_iteration() {
+    assert_output(
+        "async function f() { const fs = [], log = []; \
+           for (const n of [1, 2]) { \
+             await using r = { n, async [Symbol.asyncDispose]() { log.push('a' + this.n) } }; \
+             using s = { n, [Symbol.dispose]() { log.push('s' + this.n) } }; \
+             fs.push(() => r.n + s.n); } \
+           const res = [3, 4].map(n => ({ n, [Symbol.dispose]() { log.push('h' + n) } })); \
+           for (using x of res) { await null; fs.push(() => x.n); } \
+           console.log(fs.map(g => g()).join(), log.join()) } f()",
+        "2,4,3,4 s1,a1,s2,a2,h3,h4\n",
+    );
+}
+
+/// The per-iteration cells under `gc_stress = 1`, allocating every iteration
+/// across a suspend.
+#[test]
+fn per_iteration_bindings_in_async_and_generator_bodies_survive_gc_stress() {
+    assert_same_under_gc_stress(
+        "async function f() { const fs = []; \
+           for (let i = 0; i < 40; i++) { const o = { i, s: 'x' + i, a: [i, i] }; await null; \
+             fs.push(() => o.s + i + o.a.length); } \
+           console.log(fs.length, fs[0](), fs[39]()) } f()",
+        "40 x002 x39392\n",
+    );
+    assert_same_under_gc_stress(
+        "function* g() { for (const x of [1, 2, 3, 4, 5, 6]) { const box = [x, 'v' + x]; yield () => box[1] + x; } } \
+         const fs = [...g()]; console.log(fs.map(h => h()).join())",
+        "v11,v22,v33,v44,v55,v66\n",
+    );
+}

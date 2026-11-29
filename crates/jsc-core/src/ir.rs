@@ -1316,6 +1316,17 @@ pub enum IrNode {
     /// `env + HEADER_SIZE + 4 + 8*slot`. Used inside a closure body to reach a
     /// captured binding's cell.
     EnvLoad(u32),
+    /// Store the cell pointer `value` into environment slot `slot` of the
+    /// currently executing closure, yielding it: an `env_backed` (generator /
+    /// async) frame gives a captured loop or block binding a fresh cell per
+    /// iteration (DESIGN.md §7.8), so closures created in earlier iterations
+    /// keep theirs. `value` is a `CellNew`.
+    EnvStore {
+        /// The environment slot written.
+        slot: u32,
+        /// The expression yielding the new cell pointer.
+        value: Box<IrNode>,
+    },
     /// Load the boxed-cell pointer of **module cell** `slot`: a top-level binding
     /// referenced by a top-level function lives in a cell whose pointer is held in
     /// a dedicated wasm global, so every function — top-level declaration, arrow,
@@ -2913,6 +2924,7 @@ impl IrNode {
             | IrNode::PrivateName(_)
             | IrNode::PrivateThrow { .. } => false,
             IrNode::Assign { value: inner, .. }
+            | IrNode::EnvStore { value: inner, .. }
             | IrNode::GlobalSet { value: inner, .. }
             | IrNode::CellNew(inner)
             | IrNode::CellGet(inner)
@@ -3160,6 +3172,7 @@ impl IrNode {
             | IrNode::PrivateName(_)
             | IrNode::PrivateThrow { .. } => Vec::new(),
             IrNode::Assign { value: inner, .. }
+            | IrNode::EnvStore { value: inner, .. }
             | IrNode::GlobalSet { value: inner, .. }
             | IrNode::CellNew(inner)
             | IrNode::CellGet(inner)
