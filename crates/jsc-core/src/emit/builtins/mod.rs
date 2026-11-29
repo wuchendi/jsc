@@ -540,7 +540,8 @@ fn emit_builtin_body(
         | Builtin::DateNow => emit_fragment(builtin, f, frame, strings, helpers),
         // `WeakOp`, `WeakCell`, `ArrayBuffer`, `DataView`, `TypedArray`, `Proxy`,
         // `Reflect`, `Base64`, `Uri`, `SetMethod`, `Error.prototype.toString`,
-        // `Error.isError`.
+        // `Error.isError`, `JSON.rawJSON` / `isRawJSON`, `getOrInsert(Computed)`,
+        // `groupBy`.
         _ => emit_handle_family(builtin, f, frame, strings, helpers),
     }
 }
@@ -549,8 +550,10 @@ fn emit_builtin_body(
 /// ([`array_buffer::emit`]), `DataView` ([`data_view::emit`]), typed-array
 /// ([`typed_array::emit`]) or `Proxy` ([`proxy::emit`]) builtin into `f`
 /// (the families with a type byte of their own), a `Reflect` function
-/// ([`reflect::emit`]), a `Set` set method ([`set_methods::emit`]), or an
-/// `Error` method ([`error::emit`]).
+/// ([`reflect::emit`]), a `Set` set method ([`set_methods::emit`]), an
+/// `Error` method ([`error::emit`]), `JSON.rawJSON` / `isRawJSON`
+/// ([`json`]), a `getOrInsert(Computed)` ([`map_set::emit_upsert`],
+/// [`weak::emit_upsert`]) or a `groupBy` ([`object_static::emit_group_by`]).
 fn emit_handle_family(
     builtin: Builtin,
     f: &mut FnBuilder<'_>,
@@ -574,6 +577,17 @@ fn emit_handle_family(
         Builtin::RegExp(op) => regexp::emit(op, f, frame, strings, helpers),
         Builtin::Uri(op) => uri::emit(op, f, frame, strings, helpers),
         Builtin::SetMethod(op) => set_methods::emit(op, f, frame, strings, helpers),
+        Builtin::JsonRawJson => json::emit_raw_json(f, frame, strings, helpers),
+        Builtin::JsonIsRawJson => json::emit_is_raw_json(f, frame),
+        Builtin::MapUpsert {
+            weak: false,
+            computed,
+        } => map_set::emit_upsert(computed, f, frame, strings, helpers),
+        Builtin::MapUpsert {
+            weak: true,
+            computed,
+        } => weak::emit_upsert(computed, f, frame, strings, helpers),
+        Builtin::GroupBy { map } => object_static::emit_group_by(map, f, frame, strings, helpers),
         _ => weak::emit(builtin, f, frame, strings, helpers),
     }
 }

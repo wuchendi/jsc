@@ -1858,7 +1858,8 @@ pub(super) fn emit_map_reindex(helpers: Helpers<'_>, leaves: &LeafSet) -> Functi
 }
 
 /// Emit the `__map_set(handle: i32, key: i64, val: i64)` Map/Set insert-or-update.
-/// A `__map_find` hit overwrites the value slot. A miss appends `key` then
+/// A `__map_find` hit overwrites the value slot. A miss appends `key` (a
+/// `-0` canonicalized to `+0`, `CanonicalizeKeyedCollectionKey`) then
 /// `val` to the backing array through `__array_push` and bumps `size` (a key
 /// deleted before is not found, so re-adding it appends), then enters the
 /// new key slot into the hash index: in place while the index stays at most
@@ -1885,6 +1886,8 @@ pub(super) fn emit_map_set(helpers: Helpers<'_>, leaves: &LeafSet) -> Function {
         LocalGet(addr), LocalGet(val), I64Store(val_at),
         Return,
         End,
+        LocalGet(key), I64Const(NEG_ZERO_BITS), I64Eq,
+        If(BlockType::Empty), I64Const(0), LocalSet(key), End,
         LocalGet(handle), I64Load(mem64(MAP_ENTRIES_OFFSET)), I32WrapI64, LocalTee(arr),
         LocalGet(key), Call(helpers.array_push),
         LocalGet(val), Call(helpers.array_push),

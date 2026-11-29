@@ -126,6 +126,11 @@ pub(super) fn build_type_and_function_sections<'a>(
             || program_has_regexp(program)
             || (has_binary && program_has_bigint(program)),
         dirty_tracking: program_tests_dirty_bits(program),
+        raw_json_gate: if program_has_raw_json(program) {
+            RawJsonGate::Open
+        } else {
+            RawJsonGate::Closed
+        },
         binary: if has_binary {
             BinaryData::Reachable
         } else {
@@ -1670,6 +1675,28 @@ fn program_has_accessors(program: &IrProgram) -> bool {
         | IrNode::MethodCallUser { key, .. } => computed(key),
         _ => false,
     })
+}
+
+/// Whether the program can call `JSON.rawJSON`, the only maker of a raw JSON
+/// object (DESIGN.md §6.4 "Raw JSON gate"): it names `rawJSON` as a member
+/// or property key or a string literal, can create a proxy (whose traps can
+/// list the non-enumerable `JSON.rawJSON` to a `JSON.stringify` replacer), or
+/// meets a condition that leaves the module whole ([`shake::dynamic_key`],
+/// [`shake::runtime_key`], [`holds_global`]) other than a `JSON.stringify`
+/// itself: without a proxy, its property list and replacer only see
+/// enumerable properties, which no builtin is.
+fn program_has_raw_json(program: &IrProgram) -> bool {
+    let (reflect, proxies) = (program_has_reflect(program), program_has_proxies(program));
+    proxies
+        || program_any(program, |n| match n {
+            IrNode::Str(s) => {
+                s == "rawJSON" || (s != "stringify" && shake::runtime_key(n, reflect, proxies))
+            }
+            IrNode::JsonStringify { .. } => false,
+            n => {
+                shake::dynamic_key(n) || shake::runtime_key(n, reflect, proxies) || holds_global(n)
+            }
+        })
 }
 
 /// The globals of the binary-data constructors (DESIGN.md §6.4).

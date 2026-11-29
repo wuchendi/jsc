@@ -3,12 +3,15 @@
 //! `defineProperties`, `getOwnPropertyDescriptor(s)`, `preventExtensions`,
 //! `seal`, `freeze`, `isExtensible`, `isSealed`, `isFrozen`, `create`,
 //! `getPrototypeOf`, `setPrototypeOf`, `getOwnPropertyNames`, `assign`,
-//! `hasOwn`, `is`, `fromEntries`. The descriptor work runs in the
+//! `hasOwn`, `is`, `fromEntries`, and `groupBy` (shared with `Map.groupBy`).
+//! The descriptor work runs in the
 //! `__to_desc` / `__define_own` / `__own_desc` / `__set_integrity` /
 //! `__test_integrity` / `__own_enum` / `__set_proto` helpers.
 
 #[allow(clippy::wildcard_imports)]
 use super::*;
+
+use super::array::{CallArg, call_spilling};
 
 /// The `TypeError` of `Object.defineProperty` on a non-object.
 const DEFINE_PROPERTY_NON_OBJECT: CalleeErrorText<'static> = [
@@ -22,11 +25,25 @@ const DEFINE_PROPERTIES_NON_OBJECT: CalleeErrorText<'static> = [
     "TypeError: Object.defineProperties called on non-object",
 ];
 
+/// The `TypeError`s of `Object.groupBy` / `Map.groupBy` with a non-callable
+/// callback.
+const GROUP_BY_NOT_CALLABLE: [CalleeErrorText<'static>; 2] = [
+    [
+        "Object.groupBy callback is not a function",
+        "TypeError: Object.groupBy callback is not a function",
+    ],
+    [
+        "Map.groupBy callback is not a function",
+        "TypeError: Map.groupBy callback is not a function",
+    ],
+];
+
 /// The static strings of this family.
 pub(super) fn strings() -> impl Iterator<Item = &'static str> {
     DEFINE_PROPERTY_NON_OBJECT
         .into_iter()
         .chain(DEFINE_PROPERTIES_NON_OBJECT)
+        .chain(GROUP_BY_NOT_CALLABLE.into_iter().flatten())
         .chain(descriptor_strings())
 }
 
@@ -930,4 +947,146 @@ fn emit_from_entries(
         I64Const(UNDEFINED_BITS), Return, End,
         LocalGet(res), I64ExtendI32U, I64Const(HEAP_BITS), I64Or,
     );
+}
+
+/// `Object.groupBy(items, callback)` (`map == false`) / `Map.groupBy`
+/// (`GroupBy`): `RequireObjectCoercible(items)`, a non-callable `callback`
+/// throws, then each value of `items`' iterator record (a guarded fast path
+/// or the protocol) is passed to `callback(value, k)` (`this = undefined`)
+/// and appended to the group of the key it returns. `Object.groupBy` keys by
+/// `ToPropertyKey` into a fresh `null`-prototype object whose own data
+/// properties are the group arrays, in first-seen order; `Map.groupBy` keys
+/// by `SameValueZero` (a `-0` stored as `+0` by `__map_set`) into a fresh
+/// `%Map%`. A throw from `callback` or from the key conversion closes the
+/// iterator; one from the iterator itself does not.
+pub(super) fn emit_group_by(
+    map: bool,
+    function: &mut FnBuilder<'_>,
+    frame: Frame,
+    strings: &StrOffsets,
+    helpers: Helpers<'_>,
+) {
+    let (items, callback, value, key) = (frame.i64(0), frame.i64(1), frame.i64(2), frame.i64(3));
+    let (group, result) = (frame.x64(0), frame.x64(1));
+    let (k, res, prop) = (frame.i32(0), frame.base(0), frame.base(3));
+    let rec = iter::local_record(frame.z64(0), frame.z64(1), frame.z64(2), frame.z64(3));
+    let scratch = frame.scratch();
+    let spread = scratch + 38;
+    frame.arg(function, 0);
+    wasm!(function; LocalSet(items));
+    frame.arg(function, 1);
+    wasm!(function; LocalSet(callback));
+    object::require_object_coercible(function, frame, items, strings, helpers);
+    emit_is_function(function, callback, helpers);
+    wasm!(function; I32Eqz, If(BlockType::Empty));
+    throw_type_error(
+        function,
+        frame,
+        GROUP_BY_NOT_CALLABLE[usize::from(map)],
+        strings,
+        helpers,
+    );
+    wasm!(function; End);
+    emit_get_iterator(
+        &IrNode::Local(items),
+        &rec,
+        false,
+        function,
+        scratch,
+        strings,
+        helpers,
+    );
+    if map {
+        emit_node(
+            &IrNode::MapNew { set: false },
+            function,
+            scratch,
+            strings,
+            helpers,
+        );
+        wasm!(function; LocalSet(result));
+        return_if_pending(function);
+    } else {
+        emit_alloc_const(function, helpers, abi::OBJ_PREFIX_SIZE.cast_signed());
+        wasm!(function; LocalSet(res));
+        emit_object_prefix(function, res, TYPE_OBJECT, NULL_BITS);
+        wasm!(function; LocalGet(res), I64ExtendI32U, I64Const(HEAP_BITS), I64Or, LocalSet(result));
+    }
+    wasm!(function; I32Const(0), LocalSet(k));
+    iter::guarded(function, helpers, |function| {
+        wasm!(function; Block(BlockType::Empty), Loop(BlockType::Empty));
+        enter_frame(helpers);
+        enter_frame(helpers);
+        emit_iterator_step(&rec, function, scratch, strings, helpers);
+        wasm!(function; I32Eqz, BrIf(1));
+        emit_iterator_value(&rec, function, scratch, strings, helpers);
+        wasm!(function; LocalSet(value));
+        let args = [CallArg::Val(value), CallArg::Index(k)];
+        call_spilling(function, frame.k, spread, callback, None, &args, helpers);
+        wasm!(function; LocalSet(key));
+        emit_propagate_if_pending(function, helpers);
+        add_to_group(function, map, [result, key, prop, group, value], helpers);
+        wasm!(function; LocalGet(k), I32Const(1), I32Add, LocalSet(k));
+        leave_frame(helpers);
+        leave_frame(helpers);
+        wasm!(function; Br(0), End, End);
+    });
+    wasm!(function; GlobalGet(EXC_PENDING_GLOBAL), If(BlockType::Empty));
+    emit_iterator_close(
+        &rec,
+        CloseMode::Pending,
+        function,
+        scratch,
+        strings,
+        helpers,
+    );
+    wasm!(function; I64Const(UNDEFINED_BITS), Return, End, LocalGet(result));
+}
+
+/// `AddValueToKeyedGroup` inside the [`emit_group_by`] loop: append the
+/// value in i64 `value` to the group array of the key in i64 `key` (for
+/// `Object.groupBy` first `ToPropertyKey` into the rooted i32 `prop`, a
+/// throw propagating), creating the group (`group`, i64) on first sight in
+/// the result in i64 `result`: a data property of the object, or a `Map`
+/// entry.
+fn add_to_group(
+    function: &mut FnBuilder<'_>,
+    map: bool,
+    [result, key, prop, group, value]: [u32; 5],
+    helpers: Helpers<'_>,
+) {
+    // The group of the key: `undefined` until its first value.
+    if map {
+        wasm!(function;
+            LocalGet(result), I32WrapI64, LocalGet(key), Call(helpers.map_get), LocalSet(group),
+        );
+    } else {
+        wasm!(function; LocalGet(key), I32Const(1), Call(helpers.to_key), LocalSet(prop));
+        emit_propagate_if_pending(function, helpers);
+        wasm!(function; LocalGet(result), LocalGet(prop), Call(helpers.get), LocalSet(group));
+    }
+    wasm!(function;
+        LocalGet(group), I64Const(UNDEFINED_BITS), I64Eq,
+        If(BlockType::Empty),
+    );
+    enter_frame(helpers);
+    wasm!(function; I32Const(0), Call(helpers.new_array()));
+    wasm!(function; I64ExtendI32U, I64Const(HEAP_BITS), I64Or, LocalSet(group));
+    emit_propagate_if_pending(function, helpers);
+    if map {
+        wasm!(function;
+            LocalGet(result), I32WrapI64, LocalGet(key), LocalGet(group), Call(helpers.map_set),
+        );
+    } else {
+        wasm!(function;
+            LocalGet(result), I32WrapI64, LocalGet(prop), LocalGet(group),
+            I32Const(abi::ATTRS_DEFAULT.cast_signed()), Call(helpers.define),
+        );
+    }
+    leave_frame(helpers);
+    wasm!(function;
+        End,
+        LocalGet(group), I32WrapI64, LocalGet(value), Call(helpers.array_push), Drop,
+    );
+    emit_propagate_if_pending(function, helpers);
 }

@@ -649,3 +649,145 @@ fn weakmap_ctor_two_entries_keep_values() {
          [run(2), run(4), run(5), run(9)].join('|')";
     assert_string(by_set, expected);
 }
+
+// --- getOrInsert / getOrInsertComputed -------------------------------------------
+
+/// `n(f)` runs `f` and yields `ok` or the name of the error it throws.
+const NAMED: &str = "function n(f) { try { f(); return 'ok' } catch (e) { return e.name } } ";
+
+#[test]
+fn weak_map_upsert_function_values() {
+    for name in ["getOrInsert", "getOrInsertComputed"] {
+        assert_string(&format!("typeof WeakMap.prototype.{name}"), "function");
+        assert_string(&format!("WeakMap.prototype.{name}.name"), name);
+        assert_number(&format!("WeakMap.prototype.{name}.length"), 2.0);
+        assert_string(
+            &format!(
+                "const d = Object.getOwnPropertyDescriptor(WeakMap.prototype, '{name}'); [d.writable, d.enumerable, d.configurable].join()"
+            ),
+            "true,false,true",
+        );
+        assert_string(
+            &format!("{NAMED}n(() => new WeakMap.prototype.{name}({{}}, () => 1))"),
+            "TypeError",
+        );
+    }
+}
+
+#[test]
+fn weak_map_get_or_insert() {
+    for (src, expected) in [
+        (
+            "const w = new WeakMap(); const o = {}; [w.getOrInsert(o, 1), w.getOrInsert(o, 2), w.get(o), w.has(o)].join()",
+            "1,1,1,true",
+        ),
+        (
+            "const w = new WeakMap(); const s = Symbol('s'); [w.getOrInsert(s, 'a'), w.getOrInsert(s, 'b')].join()",
+            "a,a",
+        ),
+        (
+            "const w = new WeakMap(); const ks = []; for (let i = 0; i < 9; i++) { ks.push({}); w.getOrInsert(ks[i], i) } \
+             ks.map((k) => w.get(k)).join()",
+            "0,1,2,3,4,5,6,7,8",
+        ),
+        (
+            "const w = new WeakMap(); const o = {}; w.set(o, 1); w.delete(o); [w.getOrInsert(o, 2), w.get(o)].join()",
+            "2,2",
+        ),
+    ] {
+        assert_string(src, expected);
+    }
+}
+
+#[test]
+fn weak_map_get_or_insert_computed() {
+    for (src, expected) in [
+        (
+            "const w = new WeakMap(); const o = {}; let calls = 0; const f = (k) => { calls++; return k === o }; \
+             [w.getOrInsertComputed(o, f), w.getOrInsertComputed(o, f), calls].join()",
+            "true,true,1",
+        ),
+        (
+            "const w = new WeakMap(); const o = {}; let seen; \
+             w.getOrInsertComputed(o, function (...a) { seen = [this === undefined, a.length, a[0] === o] }); seen.join()",
+            "true,1,true",
+        ),
+        (
+            "const w = new WeakMap(); const o = {}; const p = {}; \
+             w.getOrInsertComputed(o, () => { w.set(o, 0); return 3 }); \
+             w.getOrInsertComputed(p, () => { w.set(p, 1) }); [w.get(o), String(w.get(p))].join()",
+            "3,undefined",
+        ),
+        (
+            "const w = new WeakMap(); const o = {}; w.set(o, 1); w.getOrInsertComputed(o, () => { throw new Error('no') })",
+            "1",
+        ),
+        (
+            "const w = new WeakMap(); const o = {}; let r; \
+             try { w.getOrInsertComputed(o, () => { throw new RangeError('cb') }) } catch (e) { r = e.name } r + w.has(o)",
+            "RangeErrorfalse",
+        ),
+    ] {
+        assert_string(src, expected);
+    }
+}
+
+#[test]
+fn weak_map_upsert_errors() {
+    for (src, expected) in [
+        ("n(() => new WeakMap().getOrInsert(1, 1))", "TypeError"),
+        ("n(() => new WeakMap().getOrInsert('s', 1))", "TypeError"),
+        (
+            "n(() => new WeakMap().getOrInsert(Symbol.for('r'), 1))",
+            "TypeError",
+        ),
+        (
+            "n(() => new WeakMap().getOrInsertComputed({}, null))",
+            "TypeError",
+        ),
+        (
+            "n(() => WeakMap.prototype.getOrInsert.call(new Map(), {}, 1))",
+            "TypeError",
+        ),
+        (
+            "n(() => WeakMap.prototype.getOrInsert.call(new WeakSet(), {}, 1))",
+            "TypeError",
+        ),
+        (
+            "n(() => WeakMap.prototype.getOrInsert.call(WeakMap.prototype, {}, 1))",
+            "TypeError",
+        ),
+        (
+            "n(() => WeakMap.prototype.getOrInsertComputed.call({}, {}, () => 1))",
+            "TypeError",
+        ),
+        (
+            "n(() => WeakMap.prototype.getOrInsertComputed.call([], {}, () => 1))",
+            "TypeError",
+        ),
+    ] {
+        assert_string(&format!("{NAMED}{src}"), expected);
+    }
+    // An invalid key throws before the callback runs (or is checked).
+    assert_string(
+        &format!(
+            "{NAMED} const log = []; [1, false, undefined, 'string', null, Symbol.for('r')].map((k) => \
+             n(() => new WeakMap().getOrInsertComputed(k, () => log.push(k)))).join() + log.length"
+        ),
+        "TypeError,TypeError,TypeError,TypeError,TypeError,TypeError0",
+    );
+    assert_string(
+        &format!("{NAMED}n(() => new WeakMap().getOrInsertComputed(1, null))"),
+        "TypeError",
+    );
+}
+
+#[test]
+fn weak_map_upsert_under_gc_stress() {
+    stressed(
+        "const w = new WeakMap(); const ks = []; for (let i = 0; i < 40; i++) { ks.push({}); \
+         w.getOrInsertComputed(ks[i], () => [i]) } \
+         console.log(w.get(ks[39])[0], w.getOrInsert(ks[0], 'x')[0], w.getOrInsert({}, 'y'))",
+        "39 0 y\n",
+    );
+}

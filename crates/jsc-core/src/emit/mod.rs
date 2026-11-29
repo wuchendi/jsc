@@ -927,6 +927,9 @@ fn json_syntax_error() -> IrNode {
 /// The NaN-boxed `null` jsval (see [`abi::NULL`]).
 const NULL_BITS: i64 = abi::NULL.cast_signed();
 
+/// The jsval bits of the number `-0` (the f64 sign bit alone).
+const NEG_ZERO_BITS: i64 = i64::MIN;
+
 /// The literal token strings the in-wasm `JSON.stringify` serializer concatenates:
 /// the three literal keywords plus the structural punctuation. They are
 /// interned like any static string (seeded into the string table when a program
@@ -1056,6 +1059,24 @@ enum ProxyGate {
     Closed,
     /// A proxy may exist.
     Open,
+}
+
+/// The DESIGN.md §6.4 raw JSON gate: whether the program can call
+/// `JSON.rawJSON`, the only maker of a raw JSON object. When closed,
+/// `__json_rep` emits no raw JSON arm.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RawJsonGate {
+    /// No raw JSON object can exist.
+    Closed,
+    /// A raw JSON object may exist.
+    Open,
+}
+
+impl Helpers<'_> {
+    /// Whether the program can hold a raw JSON object (the raw JSON gate).
+    fn raw_json(self) -> bool {
+        self.raw_json_gate == RawJsonGate::Open
+    }
 }
 
 /// The DESIGN.md §6.11 `Reflect` reachability gate: whether the program can
@@ -1298,6 +1319,9 @@ struct Helpers<'a> {
     /// Whether the program tests an intrinsics dirty bit (DESIGN.md §6.4). When
     /// `false`, `__set` / `__define` / `__delete` do not set the bits.
     dirty_tracking: bool,
+    /// Whether the program can call `JSON.rawJSON` (see
+    /// [`Helpers::raw_json`]).
+    raw_json_gate: RawJsonGate,
     /// Whether the program can reach binary data (DESIGN.md §6.4). When
     /// not, the collector and the renderer leave out their binary-data arms.
     binary: BinaryData,

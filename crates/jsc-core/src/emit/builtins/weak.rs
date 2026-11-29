@@ -27,6 +27,7 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
 
+use super::array::{CallArg, call_spilling};
 use super::map_set::{Collection, emit_add_from_iterable};
 use crate::emit::realm::WeakCellOp;
 
@@ -45,7 +46,7 @@ macro_rules! incompatible {
 }
 
 /// The receiver `TypeError`s, one per method.
-const RECEIVER_TEXTS: [(Builtin, CalleeErrorText<'static>); 10] = [
+const RECEIVER_TEXTS: [(Builtin, CalleeErrorText<'static>); 12] = [
     (
         op(false, MapOp::Delete),
         incompatible!("WeakMap.prototype.delete"),
@@ -80,6 +81,26 @@ const RECEIVER_TEXTS: [(Builtin, CalleeErrorText<'static>); 10] = [
         Builtin::WeakCell(WeakCellOp::Unregister),
         incompatible!("FinalizationRegistry.prototype.unregister"),
     ),
+    (
+        Builtin::MapUpsert {
+            weak: true,
+            computed: false,
+        },
+        incompatible!("WeakMap.prototype.getOrInsert"),
+    ),
+    (
+        Builtin::MapUpsert {
+            weak: true,
+            computed: true,
+        },
+        incompatible!("WeakMap.prototype.getOrInsertComputed"),
+    ),
+];
+
+/// The non-callable `getOrInsertComputed` callback `TypeError`.
+const UPSERT_NOT_CALLABLE: CalleeErrorText<'static> = [
+    "WeakMap.prototype.getOrInsertComputed callback is not a function",
+    "TypeError: WeakMap.prototype.getOrInsertComputed callback is not a function",
 ];
 
 /// `[message, stack]` of a `TypeError` with `message`.
@@ -160,6 +181,7 @@ pub(super) fn strings() -> impl Iterator<Item = &'static str> {
         .flat_map(|(_, text)| text)
         .chain(INVALID_KEY.into_iter().flatten())
         .chain(CELL_TEXTS.into_iter().flatten())
+        .chain(UPSERT_NOT_CALLABLE)
 }
 
 /// The receiver `TypeError` of `builtin`.
@@ -500,6 +522,92 @@ fn emit_op(
             wasm!(function; LocalGet(this));
         }
     }
+}
+
+/// `WeakMap.prototype.getOrInsert(key, value)` (`computed == false`) /
+/// `getOrInsertComputed(key, callbackfn)`: the receiver check, then a key
+/// that cannot be held weakly throws, then (for `getOrInsertComputed`) a
+/// non-callable `callbackfn`. A present key returns its value. Otherwise the
+/// value is `value`, or `callbackfn(key)` with `this = undefined` (a throw
+/// returns), after which the key is looked up again: an entry the callback
+/// added is overwritten, else the pair takes the first `HOLE` (or a grown
+/// store). Returns the value.
+pub(super) fn emit_upsert(
+    computed: bool,
+    function: &mut FnBuilder<'_>,
+    frame: Frame,
+    strings: &StrOffsets,
+    helpers: Helpers<'_>,
+) {
+    let (this, key, value) = (frame.i64(0), frame.i64(1), frame.i64(2));
+    let (at, end, found) = (frame.i32(0), frame.i32(1), frame.i32(2));
+    let (fresh, old) = (frame.w32(0), frame.w32(1));
+    let builtin = Builtin::MapUpsert {
+        weak: true,
+        computed,
+    };
+    let m64 = |offset: u64| MemArg {
+        offset,
+        align: 3,
+        memory_index: 0,
+    };
+    this_weak(
+        function,
+        frame,
+        this,
+        abi::TYPE_WEAKMAP,
+        builtin,
+        strings,
+        helpers,
+    );
+    frame.arg(function, 0);
+    wasm!(function; LocalSet(key));
+    frame.arg(function, 1);
+    wasm!(function; LocalSet(value));
+    emit_can_be_held_weakly(function, key);
+    wasm!(function; I32Eqz, If(BlockType::Empty));
+    throw_type_error(function, frame, INVALID_KEY[0], strings, helpers);
+    wasm!(function; End);
+    if computed {
+        emit_is_function(function, value, helpers);
+        wasm!(function; I32Eqz, If(BlockType::Empty));
+        throw_type_error(function, frame, UPSERT_NOT_CALLABLE, strings, helpers);
+        wasm!(function; End);
+    }
+    let by_key = Instruction::LocalGet(key);
+    scan(function, stride(false), this, &by_key, [at, end, found]);
+    wasm!(function;
+        LocalGet(found), If(BlockType::Empty), LocalGet(found), I64Load(m64(8)), Return, End,
+    );
+    if computed {
+        let spread = frame.scratch() + 38;
+        let args = [CallArg::Val(key)];
+        call_spilling(function, frame.k, spread, value, None, &args, helpers);
+        wasm!(function; LocalSet(value));
+        return_if_pending(function);
+        scan(function, stride(false), this, &by_key, [at, end, found]);
+    }
+    wasm!(function; LocalGet(found), I32Eqz, If(BlockType::Empty));
+    let by_hole = Instruction::I64Const(HOLE_BITS);
+    scan(function, stride(false), this, &by_hole, [at, end, found]);
+    wasm!(function; LocalGet(found), I32Eqz, If(BlockType::Empty));
+    grow(
+        function,
+        empty_entry(false),
+        this,
+        [old, end, fresh, at, found],
+        helpers,
+    );
+    wasm!(function;
+        End,
+        LocalGet(found), LocalGet(key), I64Store(m64(0)),
+    );
+    bump_live(function, this, 1);
+    wasm!(function;
+        End,
+        LocalGet(found), LocalGet(value), I64Store(m64(8)),
+        LocalGet(value),
+    );
 }
 
 /// `new WeakMap(iterable)` / `new WeakSet(iterable)`: the prototype from
