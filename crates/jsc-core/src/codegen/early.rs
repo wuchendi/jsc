@@ -31,7 +31,13 @@
 //! - a regular expression literal whose pattern or flags break the grammar
 //!   of `crate::regexp` (a spanned `Invalid regular expression: /…/…: reason`),
 //!   and one using a construct of a later `RegExp` stage (a spanned "… not
-//!   supported yet").
+//!   supported yet"); a line terminator in a literal's body or flags (swc's
+//!   lexer lets U+2028 / U+2029 through; `RegularExpressionNonTerminator`
+//!   excludes every `LineTerminator`, while `new RegExp("\u{2028}")` stays
+//!   valid);
+//! - an `AwaitExpression` in an arrow function's parameters (an arrow nested
+//!   in an async body, where `await` parses as one; nested functions and
+//!   arrows are not searched, per `Contains`).
 
 use std::collections::HashMap;
 
@@ -293,6 +299,14 @@ impl Visit for Checker {
     }
 
     fn visit_arrow_expr(&mut self, a: &ArrowExpr) {
+        let mut contains = ContainsAwait::default();
+        a.params.visit_with(&mut contains);
+        if let Some(span) = contains.found {
+            self.fail(
+                span,
+                "`await` expressions are not allowed in arrow function parameters".to_owned(),
+            );
+        }
         match a.body.as_ref() {
             ArrowFunctionBody::FunctionBody(block) => self.nested(true, |this| {
                 this.function(a.params.iter(), Some(block), a.is_async);
@@ -525,6 +539,11 @@ impl Visit for Checker {
     }
 
     fn visit_regex(&mut self, r: &Regex) {
+        let is_line_terminator = |c: char| matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}');
+        if r.exp.contains(is_line_terminator) || r.flags.contains(is_line_terminator) {
+            self.fail(r.span, "Invalid regular expression: missing /".to_owned());
+            return;
+        }
         let pattern: Vec<u32> = r.exp.chars().map(u32::from).collect();
         if let Err(issue) = crate::regexp::parse(&pattern, &r.flags) {
             self.fail(r.span, issue.render(&r.exp, &r.flags));
@@ -551,6 +570,23 @@ impl Visit for Checker {
             );
         }
     }
+}
+
+/// `Contains AwaitExpression` (ES2025 §8.5.1): the first `await` expression
+/// outside nested functions and arrows.
+#[derive(Default)]
+struct ContainsAwait {
+    found: Option<Span>,
+}
+
+impl Visit for ContainsAwait {
+    fn visit_await_expr(&mut self, a: &AwaitExpr) {
+        self.found.get_or_insert(a.span);
+    }
+
+    fn visit_function(&mut self, _: &Function) {}
+
+    fn visit_arrow_expr(&mut self, _: &ArrowExpr) {}
 }
 
 /// Whether `expr`, parentheses stripped, is a private member reference

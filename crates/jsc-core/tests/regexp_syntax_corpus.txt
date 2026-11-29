@@ -176,6 +176,9 @@ unterminated-group	v	(?=a
 unterminated-group		(?!a
 unterminated-group	u	(?!a
 unterminated-group	v	(?!a
+unterminated-group		(?=
+unterminated-group	u	(?=
+unterminated-group	v	(?=
 unterminated-group		a(b|c
 unterminated-group	u	a(b|c
 unterminated-group	v	a(b|c
@@ -224,9 +227,6 @@ invalid-group	v	(?>a)
 invalid-group		(?|a)
 invalid-group	u	(?|a)
 invalid-group	v	(?|a)
-invalid-group		(?=
-invalid-group	u	(?=
-invalid-group	v	(?=
 invalid-group		(?)
 invalid-group	u	(?)
 invalid-group	v	(?)
