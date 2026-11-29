@@ -6,7 +6,9 @@
 #![allow(clippy::expect_used)]
 
 mod common;
-use common::{assert_bool, assert_number, assert_same_under_gc_stress, assert_string};
+use common::{
+    assert_bool, assert_number, assert_output, assert_same_under_gc_stress, assert_string,
+};
 
 /// `exec`'s result: an array of the match and the captures (`undefined` when
 /// unset) with `index`, `input` and `groups` in that creation order; `null`
@@ -379,5 +381,71 @@ fn object_to_string_tag() {
            JSON.stringify([ts.call(/a/), ts.call(new RegExp("b", "g")),
              ts.call(RegExp.prototype), ts.call(new R("a")), ts.call(o)])"#,
         r#"["[object RegExp]","[object RegExp]","[object Object]","[object RegExp]","[object Custom]"]"#,
+    );
+}
+
+/// The `%RegExp.prototype%` accessors run on instances even in a program
+/// that builds no accessor of its own: `__get` must call the realm getters
+/// (`source`, `flags`, each flag getter) rather than hand out the accessor
+/// pair (design/regexp.md §6.4).
+#[test]
+fn prototype_accessors_on_instances() {
+    assert_output(
+        r#"console.log(/x/gi.flags, /x/gi.global, /x/gi.ignoreCase, /x/gi.source,
+             new RegExp("a|b", "y").sticky, RegExp.prototype.source, RegExp.prototype.flags)"#,
+        "gi true true x true (?:) \n",
+    );
+    assert_output(
+        r#"for (const f of ["", "g", "i", "m", "s", "u", "y", "gimsuy"]) {
+             const re = new RegExp("a", f);
+             console.log([re.flags, re.global, re.ignoreCase, re.multiline, re.dotAll,
+               re.unicode, re.sticky, re.hasIndices, re.unicodeSets].join());
+           }"#,
+        ",false,false,false,false,false,false,false,false\n\
+         g,true,false,false,false,false,false,false,false\n\
+         i,false,true,false,false,false,false,false,false\n\
+         m,false,false,true,false,false,false,false,false\n\
+         s,false,false,false,true,false,false,false,false\n\
+         u,false,false,false,false,true,false,false,false\n\
+         y,false,false,false,false,false,true,false,false\n\
+         gimsuy,true,true,true,true,true,true,false,false\n",
+    );
+}
+
+/// `RegExp.prototype.toString` is its own builtin, reached by a call and by
+/// `ToPrimitive` (`String(re)`, `+`, a template), and is generic over any
+/// object's `source` / `flags` (§6.4).
+#[test]
+fn to_string_and_to_primitive() {
+    assert_output(r#"console.log(/a/ + "")"#, "/a/\n");
+    assert_output(
+        r#"console.log(String(/x\/y/), /a/ + "", `${/a/g}`,
+             RegExp.prototype.toString.call({ source: "a", flags: "b" }) === "/a/b")"#,
+        "/x\\/y/ /a/ /a/g true\n",
+    );
+}
+
+/// The generic `flags` getter reads the flag properties of any object in
+/// the spec order `hasIndices global ignoreCase multiline dotAll unicode
+/// unicodeSets sticky`, appending each truthy one's letter (§22.2.6.4);
+/// a non-object receiver throws.
+#[test]
+fn flags_getter_generic_order() {
+    assert_output(
+        r#"const log = [];
+           const obj = {
+             get sticky() { log.push("y"); return 1; },
+             get unicodeSets() { log.push("v"); return "x"; },
+             get unicode() { log.push("u"); return 0; },
+             get dotAll() { log.push("s"); return ""; },
+             get multiline() { log.push("m"); return null; },
+             get ignoreCase() { log.push("i"); return undefined; },
+             get global() { log.push("g"); return true; },
+             get hasIndices() { log.push("d"); return NaN; },
+           };
+           const get = Object.getOwnPropertyDescriptor(RegExp.prototype, "flags").get;
+           console.log(get.call(obj), log.join(""));
+           try { get.call(1); console.log("no"); } catch (e) { console.log(e instanceof TypeError); }"#,
+        "gvy dgimsuvy\ntrue\n",
     );
 }
