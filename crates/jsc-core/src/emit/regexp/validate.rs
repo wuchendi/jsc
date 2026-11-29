@@ -558,7 +558,6 @@ fn group_specifier(a: &mut Asm<'_>, v: &Vx<'_>) {
     let l = &v.l;
     group_name(a, v, SyntaxIssue::InvalidGroupName);
     wasm!(a; LocalGet(l.captures), I32Const(1), I32Add, LocalSet(l.captures));
-    not_supported(a, v, SyntaxIssue::UnsupportedNamedGroup);
     // `q` = a clash, over the earlier names `j`.
     wasm!(a; I32Const(0), LocalSet(l.q), I32Const(0), LocalSet(l.j), Block(BlockType::Empty), Loop(BlockType::Empty));
     let (done, again) = (a.label() - 1, a.label());
@@ -925,7 +924,6 @@ fn atom_escape(a: &mut Asm<'_>, v: &Vx<'_>) {
         LocalGet(l.t), LocalGet(l.npool), LocalGet(l.nstart), I32Sub, I32Store(m32(4)),
         LocalGet(l.nrefs), I32Const(1), I32Add, LocalSet(l.nrefs),
     );
-    not_supported(a, v, SyntaxIssue::UnsupportedNamedReference);
     wasm!(a; I32Const(1));
     a.br(result);
     wasm!(a; End);

@@ -1400,77 +1400,77 @@ unsupported-flag-v	v	[[a]]
 lone-bracket		[a]]
 lone-bracket	u	[a]]
 lone-bracket	v	[a]]
-unsupported-named-group		(?<a>x)
-unsupported-named-group	u	(?<a>x)
+ok		(?<a>x)
+ok	u	(?<a>x)
 unsupported-flag-v	v	(?<a>x)
-unsupported-named-group		(?<abc>x)
-unsupported-named-group	u	(?<abc>x)
+ok		(?<abc>x)
+ok	u	(?<abc>x)
 unsupported-flag-v	v	(?<abc>x)
-unsupported-named-group		(?<$>x)
-unsupported-named-group	u	(?<$>x)
+ok		(?<$>x)
+ok	u	(?<$>x)
 unsupported-flag-v	v	(?<$>x)
-unsupported-named-group		(?<_>x)
-unsupported-named-group	u	(?<_>x)
+ok		(?<_>x)
+ok	u	(?<_>x)
 unsupported-flag-v	v	(?<_>x)
-unsupported-named-group		(?<a1>x)
-unsupported-named-group	u	(?<a1>x)
+ok		(?<a1>x)
+ok	u	(?<a1>x)
 unsupported-flag-v	v	(?<a1>x)
-unsupported-named-group		(?<a$_>x)
-unsupported-named-group	u	(?<a$_>x)
+ok		(?<a$_>x)
+ok	u	(?<a$_>x)
 unsupported-flag-v	v	(?<a$_>x)
-unsupported-named-group		(?<π>x)
-unsupported-named-group	u	(?<π>x)
+ok		(?<π>x)
+ok	u	(?<π>x)
 unsupported-flag-v	v	(?<π>x)
-unsupported-named-group		(?<\u0061>x)
-unsupported-named-group	u	(?<\u0061>x)
+ok		(?<\u0061>x)
+ok	u	(?<\u0061>x)
 unsupported-flag-v	v	(?<\u0061>x)
-unsupported-named-group		(?<\u{61}>x)
-unsupported-named-group	u	(?<\u{61}>x)
+ok		(?<\u{61}>x)
+ok	u	(?<\u{61}>x)
 unsupported-flag-v	v	(?<\u{61}>x)
-unsupported-named-group		(?<a\u0062>x)
-unsupported-named-group	u	(?<a\u0062>x)
+ok		(?<a\u0062>x)
+ok	u	(?<a\u0062>x)
 unsupported-flag-v	v	(?<a\u0062>x)
-unsupported-named-group		(?<𝒜>x)
-unsupported-named-group	u	(?<𝒜>x)
+ok		(?<𝒜>x)
+ok	u	(?<𝒜>x)
 unsupported-flag-v	v	(?<𝒜>x)
-unsupported-named-group		(?<\uD835\uDC9C>x)
-unsupported-named-group	u	(?<\uD835\uDC9C>x)
+ok		(?<\uD835\uDC9C>x)
+ok	u	(?<\uD835\uDC9C>x)
 unsupported-flag-v	v	(?<\uD835\uDC9C>x)
-unsupported-named-group		(?<\u{1D49C}>x)
-unsupported-named-group	u	(?<\u{1D49C}>x)
+ok		(?<\u{1D49C}>x)
+ok	u	(?<\u{1D49C}>x)
 unsupported-flag-v	v	(?<\u{1D49C}>x)
-unsupported-named-group		(?<a\u200Cb>x)
-unsupported-named-group	u	(?<a\u200Cb>x)
+ok		(?<a\u200Cb>x)
+ok	u	(?<a\u200Cb>x)
 unsupported-flag-v	v	(?<a\u200Cb>x)
-unsupported-named-group		(?<a‍b>x)
-unsupported-named-group	u	(?<a‍b>x)
+ok		(?<a‍b>x)
+ok	u	(?<a‍b>x)
 unsupported-flag-v	v	(?<a‍b>x)
-unsupported-named-group		(?<a>x)\k<a>
-unsupported-named-group	u	(?<a>x)\k<a>
+ok		(?<a>x)\k<a>
+ok	u	(?<a>x)\k<a>
 unsupported-flag-v	v	(?<a>x)\k<a>
-unsupported-named-group		(?<a>x)+
-unsupported-named-group	u	(?<a>x)+
+ok		(?<a>x)+
+ok	u	(?<a>x)+
 unsupported-flag-v	v	(?<a>x)+
-unsupported-named-group		(?<a>x)(?<b>y)
-unsupported-named-group	u	(?<a>x)(?<b>y)
+ok		(?<a>x)(?<b>y)
+ok	u	(?<a>x)(?<b>y)
 unsupported-flag-v	v	(?<a>x)(?<b>y)
-unsupported-named-group		(?<a>.)\1
-unsupported-named-group	u	(?<a>.)\1
+ok		(?<a>.)\1
+ok	u	(?<a>.)\1
 unsupported-flag-v	v	(?<a>.)\1
-unsupported-named-group		(?<ab>x)\k<ab>
-unsupported-named-group	u	(?<ab>x)\k<ab>
+ok		(?<ab>x)\k<ab>
+ok	u	(?<ab>x)\k<ab>
 unsupported-flag-v	v	(?<ab>x)\k<ab>
-unsupported-named-group		(?<日本>x)
-unsupported-named-group	u	(?<日本>x)
+ok		(?<日本>x)
+ok	u	(?<日本>x)
 unsupported-flag-v	v	(?<日本>x)
-unsupported-named-reference		\k<a>(?<a>x)
-unsupported-named-reference	u	\k<a>(?<a>x)
+ok		\k<a>(?<a>x)
+ok	u	\k<a>(?<a>x)
 unsupported-flag-v	v	\k<a>(?<a>x)
-unsupported-named-reference		\k<a>|(?<a>x)
-unsupported-named-reference	u	\k<a>|(?<a>x)
+ok		\k<a>|(?<a>x)
+ok	u	\k<a>|(?<a>x)
 unsupported-flag-v	v	\k<a>|(?<a>x)
-unsupported-named-reference		a\k<b>(?<b>c)
-unsupported-named-reference	u	a\k<b>(?<b>c)
+ok		a\k<b>(?<b>c)
+ok	u	a\k<b>(?<b>c)
 unsupported-flag-v	v	a\k<b>(?<b>c)
 invalid-group-name		(?<1>x)
 invalid-group-name	u	(?<1>x)
@@ -1556,32 +1556,32 @@ undefined-group-name	v	(?<a>x)\k<A>
 undefined-group-name		(?<ab>x)\k<a>
 undefined-group-name	u	(?<ab>x)\k<a>
 undefined-group-name	v	(?<ab>x)\k<a>
-unsupported-named-group		(?<a>x)|(?<a>y)
-unsupported-named-group	u	(?<a>x)|(?<a>y)
+ok		(?<a>x)|(?<a>y)
+ok	u	(?<a>x)|(?<a>y)
 unsupported-flag-v	v	(?<a>x)|(?<a>y)
-unsupported-named-group		(?<a>x)|(?<a>y)|(?<a>z)
-unsupported-named-group	u	(?<a>x)|(?<a>y)|(?<a>z)
+ok		(?<a>x)|(?<a>y)|(?<a>z)
+ok	u	(?<a>x)|(?<a>y)|(?<a>z)
 unsupported-flag-v	v	(?<a>x)|(?<a>y)|(?<a>z)
-unsupported-named-group		((?<a>x)|(?<a>y))
-unsupported-named-group	u	((?<a>x)|(?<a>y))
+ok		((?<a>x)|(?<a>y))
+ok	u	((?<a>x)|(?<a>y))
 unsupported-flag-v	v	((?<a>x)|(?<a>y))
-unsupported-named-group		(?:(?<a>x)|(?<a>y))\k<a>
-unsupported-named-group	u	(?:(?<a>x)|(?<a>y))\k<a>
+ok		(?:(?<a>x)|(?<a>y))\k<a>
+ok	u	(?:(?<a>x)|(?<a>y))\k<a>
 unsupported-flag-v	v	(?:(?<a>x)|(?<a>y))\k<a>
-unsupported-named-group		((?<a>x))|(?<a>y)
-unsupported-named-group	u	((?<a>x))|(?<a>y)
+ok		((?<a>x))|(?<a>y)
+ok	u	((?<a>x))|(?<a>y)
 unsupported-flag-v	v	((?<a>x))|(?<a>y)
-unsupported-named-group		(?<a>x)|(?:y|(?<a>z))
-unsupported-named-group	u	(?<a>x)|(?:y|(?<a>z))
+ok		(?<a>x)|(?:y|(?<a>z))
+ok	u	(?<a>x)|(?:y|(?<a>z))
 unsupported-flag-v	v	(?<a>x)|(?:y|(?<a>z))
-unsupported-named-group		(?<a>x)(?<b>y)|(?<b>z)(?<a>w)
-unsupported-named-group	u	(?<a>x)(?<b>y)|(?<b>z)(?<a>w)
+ok		(?<a>x)(?<b>y)|(?<b>z)(?<a>w)
+ok	u	(?<a>x)(?<b>y)|(?<b>z)(?<a>w)
 unsupported-flag-v	v	(?<a>x)(?<b>y)|(?<b>z)(?<a>w)
-unsupported-named-group		(?:(?<a>x)|(?<a>y))+
-unsupported-named-group	u	(?:(?<a>x)|(?<a>y))+
+ok		(?:(?<a>x)|(?<a>y))+
+ok	u	(?:(?<a>x)|(?<a>y))+
 unsupported-flag-v	v	(?:(?<a>x)|(?<a>y))+
-unsupported-named-group		(?<a>x)|(?<a>y)\k<a>
-unsupported-named-group	u	(?<a>x)|(?<a>y)\k<a>
+ok		(?<a>x)|(?<a>y)\k<a>
+ok	u	(?<a>x)|(?<a>y)\k<a>
 unsupported-flag-v	v	(?<a>x)|(?<a>y)\k<a>
 duplicate-group-name		(?<a>x)(?<a>y)
 duplicate-group-name	u	(?<a>x)(?<a>y)
@@ -1934,6 +1934,6 @@ invalid-flags	uv	(
 nothing-to-repeat	i	*
 lone-bracket	gm	]
 invalid-escape	iu	\a
-unsupported-named-group	gi	(?<a>x)
+ok	gi	(?<a>x)
 ok	ms	(?<=a)
 unsupported-modifiers	g	(?i:a)

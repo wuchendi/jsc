@@ -25,13 +25,13 @@ use super::super::{FnBuilder, Helpers, LeafSet, RAW_I32, ROOT_BASE, RX_STACK_GLO
 use super::super::{emit_str_two_byte, helper_builder};
 use super::data::{FOLD_RECORD, fold_runs};
 use super::{
-    Asm, BIT_IGNORE_CASE_UNICODE, BIT_UNICODE_MODE, COPY, ENTRY_SIZE, FLAG_I, FLAG_M, Input,
-    OP_ANY, OP_ANY_ALL, OP_BACKREF, OP_BACKWARD, OP_BOL, OP_CHAR, OP_CLASS, OP_CLEAR, OP_COUNT,
-    OP_EOL, OP_JMP, OP_LOOK, OP_LOOK_END, OP_MASK, OP_MATCH, OP_NCLASS, OP_NWORDB, OP_POS_SET,
-    OP_PROGRESS, OP_REG_SET, OP_REPEAT, OP_REPEAT_LAZY, OP_SAVE, OP_SPLIT, OP_SPLIT_LAZY, OP_STAR,
-    OP_STAR_LAZY, OP_WORDB, PROG_BITS, PROG_CODE, PROG_NCAP, PROG_NREGS, RAW_DATA,
-    REGEXP_STACK_INITIAL, REGEXP_STACK_LIMIT, case_simple, is_line_terminator, m8, m32, m64,
-    read_char, read_char_back, unicode_find, unit,
+    Asm, BACKREF_LIST, BIT_IGNORE_CASE_UNICODE, BIT_UNICODE_MODE, COPY, ENTRY_SIZE, FLAG_I, FLAG_M,
+    Input, OP_ANY, OP_ANY_ALL, OP_BACKREF, OP_BACKWARD, OP_BOL, OP_CHAR, OP_CLASS, OP_CLEAR,
+    OP_COUNT, OP_EOL, OP_JMP, OP_LOOK, OP_LOOK_END, OP_MASK, OP_MATCH, OP_NCLASS, OP_NWORDB,
+    OP_POS_SET, OP_PROGRESS, OP_REG_SET, OP_REPEAT, OP_REPEAT_LAZY, OP_SAVE, OP_SPLIT,
+    OP_SPLIT_LAZY, OP_STAR, OP_STAR_LAZY, OP_WORDB, PROG_BITS, PROG_CODE, PROG_NCAP, PROG_NREGS,
+    RAW_DATA, REGEXP_STACK_INITIAL, REGEXP_STACK_LIMIT, case_simple, is_line_terminator, m8, m32,
+    m64, read_char, read_char_back, unicode_find, unit,
 };
 
 /// Entry kind: resume at `pc` with position `pos`.
@@ -595,10 +595,33 @@ fn emit_clear(a: &mut Asm<'_>, v: Vm, labels: Labels) {
 
 /// `BACKREF group`: compare the captured text character by character with
 /// the input (each side read as characters of the mode; canonicalized under
-/// `i`); with `dir` from the capture's end leftward, ending at `pos`.
+/// `i`); with `dir` from the capture's end leftward, ending at `pos`. A
+/// duplicate name's operand ([`BACKREF_LIST`]) names its group list: the
+/// first participating group is compared (at most one participates), none
+/// matches empty.
 fn emit_backref(a: &mut Asm<'_>, v: Vm, labels: Labels, helpers: Helpers<'_>) {
     word(a, v, 1);
-    wasm!(a; I32Const(1), I32Shl, LocalSet(v.x));
+    wasm!(a; LocalTee(v.x), I32Const(0), I32LtS, If(BlockType::Empty));
+    // `y` walks the list `(count, groups…)`, `k` counts down.
+    wasm!(a;
+        LocalGet(v.prog), LocalGet(v.x), I32Const(!BACKREF_LIST), I32And, I32Add, LocalTee(v.y),
+        I32Load(m32(0)), LocalSet(v.k),
+        Block(BlockType::Empty), Loop(BlockType::Empty),
+        LocalGet(v.k), I32Eqz, BrIf(1),
+        LocalGet(v.y), I32Const(4), I32Add, LocalTee(v.y), I32Load(m32(0)), LocalTee(v.x),
+        I32Const(1), I32Shl, LocalSet(v.z),
+    );
+    slot_get(a, v, v.z);
+    wasm!(a; LocalGet(v.z), I32Const(1), I32Add, LocalSet(v.z));
+    slot_get(a, v, v.z);
+    wasm!(a;
+        I32Or, I32Const(0), I32GeS, BrIf(1),
+        LocalGet(v.k), I32Const(1), I32Sub, LocalSet(v.k),
+        Br(0),
+        End, End,
+        End,
+        LocalGet(v.x), I32Const(1), I32Shl, LocalSet(v.x),
+    );
     slot_get(a, v, v.x);
     wasm!(a; LocalSet(v.k), LocalGet(v.x), I32Const(1), I32Add, LocalSet(v.x));
     slot_get(a, v, v.x);
@@ -1407,6 +1430,40 @@ mod regexp_vm {
         assert_eq!(exec("(?<!x(a))b", "", "ab", 4), matched(&[1, 2, -1, -1]));
     }
 
+    /// Named groups are numbered with the others; `\k<name>` resolves
+    /// forward through the name table; a duplicate name's `BACKREF`
+    /// compares the participating group of its list (none: empty).
+    #[test]
+    fn named_groups_and_backreferences() {
+        assert_eq!(exec("(?<a>x)\\k<a>", "", "xx", 4), matched(&[0, 2, 0, 1]));
+        assert_eq!(exec("\\k<a>(?<a>x)", "", "x", 4), matched(&[0, 1, 0, 1]));
+        assert_eq!(
+            exec("(.)(?<n>.)\\k<n>\\1", "", "abba", 6),
+            matched(&[0, 4, 0, 1, 1, 2])
+        );
+        assert_eq!(
+            exec("(?:(?<a>x)|(?<a>y))\\k<a>", "", "yy", 6),
+            matched(&[0, 2, -1, -1, 0, 1])
+        );
+        assert_eq!(
+            exec("^(?:(?<a>x)|(?<a>y))\\k<a>$", "", "yx", 6),
+            Outcome::NoMatch
+        );
+        assert_eq!(
+            exec("(?<b>.)(?:(?<a>x)|(?<a>y))?\\k<a>\\k<b>", "", "qq", 8),
+            matched(&[0, 2, 0, 1, -1, -1, -1, -1])
+        );
+        assert_eq!(
+            exec("(?<\\u0061>.)\\k<\\u{61}>", "u", "\u{1F600}\u{1F600}", 4),
+            matched(&[0, 4, 0, 2])
+        );
+        assert_eq!(exec("(?<=(?<a>x))y", "", "xy", 4), matched(&[1, 2, 0, 1]));
+        assert_eq!(
+            exec("(?<=\\k<a>(?<a>.))z", "", "aaz", 4),
+            matched(&[2, 3, 1, 2])
+        );
+    }
+
     #[test]
     fn canonicalize_non_unicode_keeps_non_ascii() {
         // U+017F uppercases to ASCII `S`, U+212A is its own uppercase: both
@@ -1494,10 +1551,8 @@ mod regexp_vm {
                 &issue.render(pattern, flags),
             );
         };
-        not_supported("(?<x>a)", "", SyntaxIssue::UnsupportedNamedGroup);
         not_supported("\\p{L}", "u", SyntaxIssue::UnsupportedPropertyEscape);
         not_supported("(?i:a)", "", SyntaxIssue::UnsupportedModifiers);
-        not_supported("(?<x>a)\\k<x>", "", SyntaxIssue::UnsupportedNamedGroup);
         not_supported("a", "d", SyntaxIssue::UnsupportedHasIndices);
         not_supported("(?<=a)", "dv", SyntaxIssue::UnsupportedHasIndices);
         not_supported("a", "v", SyntaxIssue::UnsupportedUnicodeSets);

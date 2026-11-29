@@ -122,7 +122,8 @@ fn assertions() {
         ok(p, "u");
     }
     err("(?<=a)", "v", S::UnsupportedUnicodeSets);
-    err("(?<=(?<x>a))", "", S::UnsupportedNamedGroup);
+    ok("(?<=(?<x>a))", "");
+    ok("(?<=(?<x>a))\\k<x>", "u");
     err("(?<=a)*", "", S::NothingToRepeat);
     err("(?<!a)+", "u", S::NothingToRepeat);
 }
@@ -416,15 +417,21 @@ fn group_specifier_and_regexp_identifier_name() {
         "(?<a>x)\\k<a>",
         "(?<a>x)+",
     ] {
-        err(p, "", S::UnsupportedNamedGroup);
-        err(p, "u", S::UnsupportedNamedGroup);
+        ok(p, "");
+        ok(p, "u");
         err(p, "v", S::UnsupportedUnicodeSets);
     }
     // A literal surrogate pair names a group in non-unicode mode too.
     let mut pair = units("(?<");
     pair.extend([0xD835, 0xDC9C]);
     pair.extend(units(">x)"));
-    assert_eq!(parse(&pair, ""), Err(S::UnsupportedNamedGroup));
+    assert_eq!(
+        parse(&pair, ""),
+        Ok(PatternInfo {
+            flags: 0,
+            captures: 1
+        })
+    );
     for p in [
         "(?<1>x)",
         "(?<>x)",
@@ -446,8 +453,10 @@ fn group_specifier_and_regexp_identifier_name() {
 
 #[test]
 fn group_name_references() {
-    err("\\k<a>(?<a>x)", "", S::UnsupportedNamedReference);
-    err("\\k<a>(?<a>x)", "u", S::UnsupportedNamedReference);
+    for p in ["\\k<a>(?<a>x)", "\\k<a>|(?<a>x)", "(?<a>x)\\k<a>"] {
+        ok(p, "");
+        ok(p, "u");
+    }
     for p in [
         "\\k",
         "\\ka",
@@ -475,8 +484,8 @@ fn duplicate_group_names_might_both_participate() {
         "(?<a>x)|(?:y|(?<a>z))",
         "(?<a>x)(?<b>y)|(?<b>z)(?<a>w)",
     ] {
-        err(p, "", S::UnsupportedNamedGroup);
-        err(p, "u", S::UnsupportedNamedGroup);
+        ok(p, "");
+        ok(p, "u");
     }
     for p in [
         "(?<a>x)(?<a>y)",

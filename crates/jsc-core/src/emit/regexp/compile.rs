@@ -101,7 +101,7 @@ macro_rules! locals {
 
 locals! {
     nb: ROOT_BASE, cb: ROOT_BASE, cs: ROOT_BASE, pl: ROOT_BASE, cl: ROOT_BASE,
-    prog: ROOT_BASE, text: ROOT_BASE,
+    prog: ROOT_BASE, text: ROOT_BASE, nt: ROOT_BASE,
     num: RAW_I64, num2: RAW_I64, num3: RAW_I64, e64: RAW_I64, prev: RAW_I64,
     bits: RAW_I32, umode: RAW_I32, icase: RAW_I32, wext: RAW_I32, len: RAW_I32, w: RAW_I32,
     i: RAW_I32, c: RAW_I32, t: RAW_I32, x: RAW_I32, y: RAW_I32, z: RAW_I32, k: RAW_I32,
@@ -114,6 +114,7 @@ locals! {
     r: RAW_I32, rec: RAW_I32, start: RAW_I32, rlen: RAW_I32, stride: RAW_I32, delta: RAW_I32,
     cpv: RAW_I32, tbl: RAW_I32, nrun: RAW_I32, gap: RAW_I32, pb: RAW_I32, out: RAW_I32,
     blo: RAW_I32, bhi: RAW_I32, reason: RAW_I32, ekind: RAW_I32, dir: RAW_I32, opc: RAW_I32,
+    nrec: RAW_I32, nfin: RAW_I32, nlen: RAW_I32,
 }
 
 /// What every piece of `__rx_compile` needs: the locals, the error and
@@ -944,20 +945,21 @@ fn merge_ranges(a: &mut Asm<'_>, cx: &Ctx<'_>) {
     wasm!(a;
         End, End,
         LocalGet(l.pb), LocalGet(l.out), I32Store(m32(0)),
-        LocalGet(l.plused), I32Const(i32::try_from(PROG_DATA).unwrap_or(0)), I32Add, LocalSet(l.cls),
+        LocalGet(l.plused), I32Const(i32::try_from(PROG_DATA).unwrap_or(0)), I32Add,
+        LocalGet(l.nlen), I32Add, LocalSet(l.cls),
         LocalGet(l.plused), LocalGet(l.out), I32Const(3), I32Shl, I32Add, I32Const(4), I32Add,
         LocalSet(l.plused),
     );
 }
 
-/// The program block (design §3.3): header, class pool, code.
+/// The program block (design §3.3): header, name table, class pool, code.
 fn assemble(a: &mut Asm<'_>, cx: &Ctx<'_>) {
     let l = &cx.l;
     let data = i32::try_from(PROG_DATA).unwrap_or(0);
     alloc(a, cx, l.prog, |a| {
         wasm!(a;
             LocalGet(l.plused), LocalGet(l.pc), I32Const(2), I32Shl, I32Add, I32Const(data - RAW_DATA),
-            I32Add,
+            I32Add, LocalGet(l.nlen), I32Add,
         );
     });
     let field = |a: &mut Asm<'_>, offset: u32, value: &dyn Fn(&mut Asm<'_>)| {
@@ -978,20 +980,27 @@ fn assemble(a: &mut Asm<'_>, cx: &Ctx<'_>) {
         &|a| wasm!(a; LocalGet(l.ncap), I32Const(1), I32Add),
     );
     field(a, PROG_NREGS, &|a| wasm!(a; LocalGet(l.nregs)));
+    field(a, PROG_CODE, &|a| {
+        wasm!(a; LocalGet(l.plused), I32Const(data), I32Add, LocalGet(l.nlen), I32Add);
+    });
+    field(a, PROG_CODE_LEN, &|a| wasm!(a; LocalGet(l.pc)));
+    field(a, PROG_NAMES, &|a| {
+        wasm!(a; I32Const(data), I32Const(0), LocalGet(l.nlen), Select);
+    });
     field(
         a,
-        PROG_CODE,
-        &|a| wasm!(a; LocalGet(l.plused), I32Const(data), I32Add),
+        PROG_CLASSES,
+        &|a| wasm!(a; I32Const(data), LocalGet(l.nlen), I32Add),
     );
-    field(a, PROG_CODE_LEN, &|a| wasm!(a; LocalGet(l.pc)));
-    field(a, PROG_NAMES, &|a| wasm!(a; I32Const(0)));
-    field(a, PROG_CLASSES, &|a| wasm!(a; I32Const(data)));
     field(a, PROG_STRINGS, &|a| wasm!(a; I32Const(0)));
     wasm!(a;
         LocalGet(l.prog), I32Const(data), I32Add,
+        LocalGet(l.nt), I32Const(RAW_DATA), I32Add, LocalGet(l.nfin), I32Add,
+        LocalGet(l.nlen), COPY,
+        LocalGet(l.prog), I32Const(data), I32Add, LocalGet(l.nlen), I32Add,
         LocalGet(l.pl), I32Const(RAW_DATA), I32Add,
         LocalGet(l.plused), COPY,
-        LocalGet(l.prog), I32Const(data), I32Add, LocalGet(l.plused), I32Add,
+        LocalGet(l.prog), I32Const(data), I32Add, LocalGet(l.nlen), I32Add, LocalGet(l.plused), I32Add,
         LocalGet(l.cb), I32Const(RAW_DATA), I32Add,
         LocalGet(l.pc), I32Const(2), I32Shl, COPY,
         LocalGet(l.prog), Return,
