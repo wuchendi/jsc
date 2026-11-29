@@ -126,11 +126,7 @@ pub(super) fn build_type_and_function_sections<'a>(
             || program_has_regexp(program)
             || (has_binary && program_has_bigint(program)),
         dirty_tracking: program_tests_dirty_bits(program),
-        raw_json_gate: if program_has_raw_json(program) {
-            RawJsonGate::Open
-        } else {
-            RawJsonGate::Closed
-        },
+        raw_json_gate: raw_json_gate(program),
         binary: if has_binary {
             BinaryData::Reachable
         } else {
@@ -140,6 +136,7 @@ pub(super) fn build_type_and_function_sections<'a>(
         reflect_gate: reflect_gate(program),
         bigint_gate: bigint_gate(program),
         regexp_gate: regexp_gate(program),
+        disposal_gate: disposal_gate(program),
         unicode: layout.unicode,
         fn_info: layout.info,
     };
@@ -538,6 +535,12 @@ pub(super) fn collect_strings(program: &IrProgram) -> (StrOffsets, i32) {
                 })
                 .into_iter()
                 .flatten(),
+        )
+        .chain(
+            program_has_disposal(program)
+                .then(builtins::disposal_strings)
+                .into_iter()
+                .flatten(),
         );
     for text in realm_strs {
         strs.add(text);
@@ -805,8 +808,11 @@ pub(super) fn collect_node<'a>(node: &'a IrNode, strs: &mut Strs<'a>) {
             strs.add(key);
             collect_node(value, strs);
         }
-        IrNode::ArrayPush { value, .. } => collect_node(value, strs),
-        IrNode::Assign { value, .. } => {
+        // `__dispose_method`'s keys and fragments are interned behind the
+        // disposal gate (`builtins::disposal_strings`).
+        IrNode::ArrayPush { value, .. }
+        | IrNode::DisposeMethod { value, .. }
+        | IrNode::Assign { value, .. } => {
             collect_node(value, strs);
         }
         // A direct call and a `console.log` both just collect their argument
@@ -1415,9 +1421,11 @@ fn seed_prop_strs(strs: &mut Strs<'_>) {
     // The RegExp modes' fragments are interned behind the RegExp gate
     // (`builtins::regexp_strings`); `__prop_throw` never selects them in a
     // program that cannot create a `RegExp`.
+    // The disposal modes' fragments likewise wait for the disposal gate
+    // (`builtins::disposal_strings`).
     let keyed = PROP_KEYED_MSGS
         .iter()
-        .filter(|&&(mode, _, _)| !is_regexp_prop_mode(mode))
+        .filter(|&&(mode, _, _)| !is_regexp_prop_mode(mode) && !is_disposal_prop_mode(mode))
         .flat_map(|&(_, prefix, suffix)| [prefix, suffix]);
     for s in PROP_ERROR_STRS.into_iter().chain(keyed) {
         strs.add(s);
@@ -1528,6 +1536,45 @@ fn reaches_regexp(node: &IrNode, reflect: bool, proxies: bool) -> bool {
             }
             n => holds_global(n),
         }
+}
+
+/// Whether the program can reach explicit resource management (DESIGN.md
+/// §7.10.5): it has a `using` scope ([`IrNode::DisposeMethod`]), names
+/// `SuppressedError`, `DisposableStack`, `AsyncDisposableStack`, `dispose`,
+/// `asyncDispose` or `disposeAsync` as a global, a member or property key or
+/// a string literal (`dispose` / `asyncDispose` cover `Symbol.dispose`, whose
+/// key reaches the iterator dispose methods), [`holds_global`], or meets a
+/// condition that leaves the module whole ([`shake::dynamic_key`] /
+/// [`shake::runtime_key`]), as [`reaches_regexp`] does.
+fn program_has_disposal(program: &IrProgram) -> bool {
+    const NAMES: [&str; 6] = [
+        "SuppressedError",
+        "DisposableStack",
+        "AsyncDisposableStack",
+        "dispose",
+        "asyncDispose",
+        "disposeAsync",
+    ];
+    let (reflect, proxies) = (program_has_reflect(program), program_has_proxies(program));
+    program_any(program, |n| {
+        shake::dynamic_key(n)
+            || shake::runtime_key(n, reflect, proxies)
+            || match n {
+                IrNode::DisposeMethod { .. } => true,
+                IrNode::Str(s) => NAMES.iter().any(|&k| s == k),
+                IrNode::ProtoGuard { key, .. } | IrNode::ProtoMethod { key, .. }
+                    if NAMES.contains(&key.as_str()) =>
+                {
+                    true
+                }
+                IrNode::GlobalGet { global, .. } | IrNode::GlobalSet { global, .. }
+                    if NAMES.contains(&global.name.as_str()) =>
+                {
+                    true
+                }
+                n => holds_global(n),
+            }
+    })
 }
 
 /// The names under which a program that holds only literals can still hand
@@ -1664,7 +1711,10 @@ fn program_has_accessors(program: &IrProgram) -> bool {
         .chain(&BINARY_NAMES)
         .any(|name| s == name)
             // A set method reads `size` (the `%Set.prototype%` / `%Map.prototype%`
-            // getter, a user getter) off its argument (DESIGN.md §6.4).
+            // getter, a user getter) off its argument (DESIGN.md §6.4). The
+            // `Iterator` statics (`concat`, `zip`, `zipKeyed`) need no name:
+            // they are reachable only through `%Iterator%`, which the
+            // `Iterator` arms above already gate on.
             || realm::SetMethodOp::ALL.iter().any(|op| s == op.name())
         }
         IrNode::Index { index: key, .. }
@@ -1697,6 +1747,24 @@ fn program_has_raw_json(program: &IrProgram) -> bool {
                 shake::dynamic_key(n) || shake::runtime_key(n, reflect, proxies) || holds_global(n)
             }
         })
+}
+
+/// The [`DisposalGate`] of `program` ([`program_has_disposal`]).
+fn disposal_gate(program: &IrProgram) -> DisposalGate {
+    if program_has_disposal(program) {
+        DisposalGate::Open
+    } else {
+        DisposalGate::Closed
+    }
+}
+
+/// The [`RawJsonGate`] of `program` ([`program_has_raw_json`]).
+fn raw_json_gate(program: &IrProgram) -> RawJsonGate {
+    if program_has_raw_json(program) {
+        RawJsonGate::Open
+    } else {
+        RawJsonGate::Closed
+    }
 }
 
 /// The globals of the binary-data constructors (DESIGN.md §6.4).

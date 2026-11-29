@@ -415,8 +415,7 @@ pub(super) fn emit(
         Builtin::Ctor(ctor) => {
             emit_ctor(ctor == BuiltinCtor::WeakSet, f, frame, strings, helpers);
         }
-        // Only the variants `emit_builtin` routes here reach this match.
-        _ => {}
+        _ => misrouted(f),
     }
 }
 

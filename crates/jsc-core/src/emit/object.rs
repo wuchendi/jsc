@@ -3270,12 +3270,17 @@ pub(super) fn emit_prop_throw(
     concat(&mut function);
     function.instruction(&Instruction::Else);
     // prefix(mode) + String(key) + suffix(mode), each fragment picked from
-    // PROP_KEYED_MSGS by a `select` chain on `mode`.
+    // PROP_KEYED_MSGS by a `select` chain on `mode`. The disposal modes'
+    // arms exist only behind the disposal gate (DESIGN.md §7.10.5).
+    let disposal = helpers.disposal();
     let pick = |function: &mut FnBuilder<'_>,
                 part: fn(&(i32, &'static str, &'static str)) -> &'static str| {
         let [first, rest @ ..] = &PROP_KEYED_MSGS;
         function.instruction(&Instruction::I32Const(at(part(first))));
-        for entry in rest {
+        for entry in rest
+            .iter()
+            .filter(|entry| disposal || !is_disposal_prop_mode(entry.0))
+        {
             function.instruction(&Instruction::I32Const(at(part(entry))));
             function.instruction(&Instruction::LocalGet(mode));
             function.instruction(&Instruction::I32Const(entry.0));

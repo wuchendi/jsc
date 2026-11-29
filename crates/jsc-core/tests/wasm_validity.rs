@@ -141,6 +141,30 @@ fn promise_keyed_try_is_error_modules_validate() {
     }
 }
 
+/// Programs that keep `Iterator.concat` / `zip` / `zipKeyed`: a dynamic key
+/// (the whole module), direct calls of all three with every mode and a
+/// `return()`, and the statics reached through a computed key.
+const ITERATOR_ZIP_PROGRAMS: [&str; 3] = [
+    "let o = {}; let k = \"a\" + \"b\"; o[k] = 1; console.log(o.ab)",
+    "const c = Iterator.concat([1], new Set([2])); console.log(c.next().value, c.return().done); \
+     console.log([...Iterator.zip([[1, 2], [3]])], [...Iterator.zip([[1], [2, 3]], { mode: 'longest', padding: [0, 9] })]); \
+     try { [...Iterator.zip([[1], []], { mode: 'strict' })] } catch (e) { console.log(e instanceof TypeError) } \
+     const z = Iterator.zipKeyed({ a: [1, 2], b: [3] }, { mode: 'longest', padding: { b: 0 } }); \
+     console.log(JSON.stringify([...z]), Iterator.zip([[1]]).return().done)",
+    "for (const m of ['concat', 'zip', 'zipKeyed']) { \
+       const it = m === 'zipKeyed' ? Iterator[m]({ x: [1] }) : m === 'zip' ? Iterator[m]([[1]]) : Iterator[m]([1]); \
+       console.log(m, JSON.stringify(it.next())) }",
+];
+
+#[test]
+fn iterator_zip_modules_validate() {
+    for src in ITERATOR_ZIP_PROGRAMS {
+        validate(src, false, 0);
+        validate(src, true, 0);
+        validate(src, true, 1);
+    }
+}
+
 /// Programs that keep `JSON.rawJSON` / `isRawJSON` (and the raw JSON arm of
 /// `__json_rep`), the `getOrInsert` / `getOrInsertComputed` methods of `Map`
 /// and `WeakMap`, and `Object.groupBy` / `Map.groupBy`: a dynamic key (the

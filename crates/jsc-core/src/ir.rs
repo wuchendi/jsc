@@ -449,6 +449,23 @@ pub enum InstanceOfKind {
     Ctor(Box<IrNode>),
 }
 
+/// The lookup of an [`IrNode::DisposeMethod`] (DESIGN.md §7.10.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DisposeLookup {
+    /// A `using` resource: `@@dispose`, which must exist.
+    Sync,
+    /// An `await using` resource: `@@asyncDispose`, `undefined` when absent.
+    Async,
+    /// The `@@dispose` fallback of an `await using` resource, which must
+    /// exist.
+    AsyncFallback,
+}
+
+impl DisposeLookup {
+    /// Every lookup, in builtin order.
+    pub(crate) const ALL: [DisposeLookup; 3] = [Self::Sync, Self::Async, Self::AsyncFallback];
+}
+
 /// A builtin error kind with a static prototype object in the realm image
 /// (`%Error.prototype%` and the six native-error prototypes inheriting from it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -470,11 +487,15 @@ pub enum ErrorKind {
     /// `AggregateError` (`errors` first, then `message`): only ever built by
     /// its constructor body, never by the syntactic `Error(m)` lowering.
     AggregateError,
+    /// `SuppressedError` (`error`, `suppressed`, then `message`; DESIGN.md
+    /// §7.10.3): built by its constructor body and by disposal, never by the
+    /// syntactic `Error(m)` lowering.
+    SuppressedError,
 }
 
 impl ErrorKind {
     /// Every kind, in realm-image order.
-    pub(crate) const ALL: [ErrorKind; 8] = [
+    pub(crate) const ALL: [ErrorKind; 9] = [
         Self::Error,
         Self::TypeError,
         Self::RangeError,
@@ -483,15 +504,17 @@ impl ErrorKind {
         Self::EvalError,
         Self::UriError,
         Self::AggregateError,
+        Self::SuppressedError,
     ];
 
     /// The kind named by the constructor identifier `name` whose calls and
     /// `new`s lower syntactically (`message` first): every kind but
-    /// `AggregateError`, which always runs its constructor body.
+    /// `AggregateError` and `SuppressedError`, which always run their
+    /// constructor bodies.
     pub(crate) fn from_name(name: &str) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|kind| *kind != Self::AggregateError && kind.name() == name)
+        Self::ALL.into_iter().find(|kind| {
+            !matches!(kind, Self::AggregateError | Self::SuppressedError) && kind.name() == name
+        })
     }
 
     /// The constructor name, which is also the prototype's `name` value.
@@ -505,6 +528,7 @@ impl ErrorKind {
             Self::EvalError => "EvalError",
             Self::UriError => "URIError",
             Self::AggregateError => "AggregateError",
+            Self::SuppressedError => "SuppressedError",
         }
     }
 }
@@ -697,7 +721,7 @@ impl ElementKind {
 
 impl BuiltinCtor {
     /// Every constructor, in realm-image order.
-    pub(crate) const ALL: [BuiltinCtor; 40] = [
+    pub(crate) const ALL: [BuiltinCtor; 41] = [
         Self::Object,
         Self::Function,
         Self::Array,
@@ -712,6 +736,7 @@ impl BuiltinCtor {
         Self::Error(ErrorKind::EvalError),
         Self::Error(ErrorKind::UriError),
         Self::Error(ErrorKind::AggregateError),
+        Self::Error(ErrorKind::SuppressedError),
         Self::Map,
         Self::Set,
         Self::Promise,
@@ -1623,6 +1648,17 @@ pub enum IrNode {
         rec: Box<IterRecord>,
         /// Whether the completion being propagated is a throw.
         throwing: bool,
+    },
+    /// `GetDisposeMethod` of a `using` / `await using` resource (DESIGN.md
+    /// §7.10.2): evaluate `value` and call the guest `__dispose_method` for
+    /// `lookup`, yielding the method (`undefined` for an `Async` lookup that
+    /// found none). A non-object, a non-callable method or a missing one
+    /// throws its `TypeError`.
+    DisposeMethod {
+        /// The resource (an object, else the call throws).
+        value: Box<IrNode>,
+        /// Which method is looked up.
+        lookup: DisposeLookup,
     },
     /// Drive a generator one step — `gen.next(sent)`. Evaluate `gen` to
     /// a handle, `call_indirect` its state machine with `(sent, gen)`, then build
@@ -2709,6 +2745,25 @@ impl IrNode {
         Self::error_with_proto(IrNode::ErrorProto(kind), message, stack)
     }
 
+    /// The `SuppressedError` disposal records when a disposer throws after
+    /// an earlier error (DESIGN.md §7.10.3): a `CLASS_ERROR` instance of
+    /// `%SuppressedError.prototype%` (the intrinsic, never a `prototype`
+    /// lookup) with own non-enumerable `error`, `suppressed` and `stack`
+    /// (`"SuppressedError"`) and no `message`; no user code runs.
+    pub(crate) fn suppressed_error(error: IrNode, suppressed: IrNode) -> Self {
+        let name = ErrorKind::SuppressedError.name();
+        Self::Object {
+            entries: vec![
+                (PropKey::Hidden("error".into()), error),
+                (PropKey::Hidden("suppressed".into()), suppressed),
+                (PropKey::Hidden("stack".into()), IrNode::Str(name.into())),
+            ],
+            proto: Some(Box::new(IrNode::ErrorProto(ErrorKind::SuppressedError))),
+            class: crate::abi::CLASS_ERROR,
+            reserve: 0,
+        }
+    }
+
     /// An Error instance like [`Self::error_object`] whose `proto` is the
     /// value of `proto` (a subclass prototype for `new.target`).
     fn error_with_proto(proto: IrNode, message: Option<IrNode>, stack: IrNode) -> Self {
@@ -2899,7 +2954,8 @@ impl IrNode {
             | IrNode::ProtoMethod { recv: inner, .. }
             | IrNode::ConsoleLogSpread { args: inner }
             | IrNode::MathSpread { args: inner, .. }
-            | IrNode::PrivEnvLoad { env: inner, .. } => f(inner),
+            | IrNode::PrivEnvLoad { env: inner, .. }
+            | IrNode::DisposeMethod { value: inner, .. } => f(inner),
             IrNode::InstanceOf { value, kind } => {
                 f(value)
                     || match kind {
@@ -3145,7 +3201,8 @@ impl IrNode {
             | IrNode::ProtoMethod { recv: inner, .. }
             | IrNode::ConsoleLogSpread { args: inner }
             | IrNode::MathSpread { args: inner, .. }
-            | IrNode::PrivEnvLoad { env: inner, .. } => vec![&mut **inner],
+            | IrNode::PrivEnvLoad { env: inner, .. }
+            | IrNode::DisposeMethod { value: inner, .. } => vec![&mut **inner],
             IrNode::InstanceOf { value, kind } => match kind {
                 InstanceOfKind::Proto(rhs) | InstanceOfKind::Ctor(rhs) => {
                     vec![&mut **value, &mut **rhs]

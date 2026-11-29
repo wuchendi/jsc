@@ -1204,6 +1204,7 @@ fn stmt_arrow_super(stmt: &Stmt, arrow: bool) -> bool {
         Stmt::Block(b) => b.stmts.iter().any(s),
         Stmt::If(i) => e(&i.test) || s(&i.cons) || i.alt.as_deref().is_some_and(s),
         Stmt::Decl(Decl::Var(v)) => v.decls.iter().any(|d| d.init.as_deref().is_some_and(e)),
+        Stmt::Decl(Decl::Using(u)) => u.decls.iter().any(|d| d.init.as_deref().is_some_and(e)),
         Stmt::Try(t) => {
             t.block.stmts.iter().any(s)
                 || t.handler

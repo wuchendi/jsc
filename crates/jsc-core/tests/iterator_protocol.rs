@@ -457,3 +457,54 @@ fn closing_a_done_or_builtin_iterator_is_harmless() {
         "1,a,7,g",
     );
 }
+
+// --- %IteratorPrototype%[@@dispose] (DESIGN.md §7.10.4) ---------------------------
+
+#[test]
+fn iterator_prototype_dispose_calls_return() {
+    assert_string(
+        "const IP = Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]())); \
+         let log = []; const it = Object.create(IP); \
+         it.return = function () { log.push(this === it, arguments.length); return 'ignored'; }; \
+         log.push(it[Symbol.dispose]()); log.join()",
+        "true,0,",
+    );
+    assert_string(
+        "const f = Iterator.prototype[Symbol.dispose]; \
+         typeof f + ' ' + f.length + ' ' + f.name",
+        "function 0 [Symbol.dispose]",
+    );
+    assert_string(
+        "const d = Object.getOwnPropertyDescriptor(Iterator.prototype, Symbol.dispose); \
+         '' + d.writable + d.enumerable + d.configurable",
+        "truefalsetrue",
+    );
+    // No `return`: nothing is called.
+    assert_bool(
+        "Iterator.prototype[Symbol.dispose].call({}) === undefined",
+        true,
+    );
+    // A generator's `return` completes it.
+    assert_string(
+        "function* g() { try { yield 1; } finally { globalThis.done = 'closed'; } } \
+         const it = g(); it.next(); it[Symbol.dispose](); globalThis.done",
+        "closed",
+    );
+    assert_uncaught(
+        "Iterator.prototype[Symbol.dispose].call({ return: 1 })",
+        "TypeError: return is not a function",
+    );
+    assert_uncaught(
+        "Iterator.prototype[Symbol.dispose].call({ return() { throw 'r'; } })",
+        "r",
+    );
+}
+
+#[test]
+fn using_an_iterator_closes_it() {
+    assert_string(
+        "let log = []; function* g() { try { yield 1; yield 2; } finally { log.push('fin'); } } \
+         { using it = g(); log.push(it.next().value); } log.join()",
+        "1,fin",
+    );
+}

@@ -73,7 +73,9 @@ const OBJECT_TAG: &str = "#<Object>";
 /// The static strings the descriptor helpers reference, plus every
 /// `__prop_throw` fragment (these helpers and `__define` throw through it in
 /// any program) but the `RegExp` modes', which are interned behind the
-/// `RegExp` gate (`builtins::regexp::strings`, design/regexp.md §3.8).
+/// `RegExp` gate (`builtins::regexp::strings`, design/regexp.md §3.8), and
+/// the disposal modes', interned behind the disposal gate
+/// (`builtins::disposal_strings`, DESIGN.md §7.10.5).
 pub(in crate::emit) fn descriptor_strings() -> impl Iterator<Item = &'static str> {
     FIELDS
         .map(|(key, ..)| key)
@@ -83,7 +85,7 @@ pub(in crate::emit) fn descriptor_strings() -> impl Iterator<Item = &'static str
         .chain(
             PROP_KEYED_MSGS
                 .into_iter()
-                .filter(|&(mode, _, _)| !is_regexp_prop_mode(mode))
+                .filter(|&(mode, _, _)| !is_regexp_prop_mode(mode) && !is_disposal_prop_mode(mode))
                 .flat_map(|(_, prefix, suffix)| [prefix, suffix]),
         )
 }

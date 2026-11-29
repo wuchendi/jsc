@@ -39,7 +39,11 @@
 //!   valid);
 //! - an `AwaitExpression` in an arrow function's parameters (an arrow nested
 //!   in an async body, where `await` parses as one; nested functions and
-//!   arrows are not searched, per `Contains`).
+//!   arrows are not searched, per `Contains`);
+//! - a `using` / `await using` declaration directly in the script's (or
+//!   module's) outermost statement list or directly in a `case` / `default`
+//!   clause (DESIGN.md §7.10.1; its other rules are swc's, and its bound
+//!   names join the lexical checks above like a `const`'s).
 
 use std::collections::HashMap;
 
@@ -60,9 +64,14 @@ use crate::error::CompileError;
 pub(super) fn check(program: &Program) -> anyhow::Result<()> {
     let mut checker = Checker::default();
     match program {
-        Program::Script(script) => checker.body(&[], script.body.iter()),
+        Program::Script(script) => {
+            checker.no_using(script.body.iter(), "at the top level of a script");
+            checker.body(&[], script.body.iter());
+        }
         Program::Module(module) => {
-            checker.body(&[], module.body.iter().filter_map(|item| item.as_stmt()));
+            let stmts = module.body.iter().filter_map(|item| item.as_stmt());
+            checker.no_using(stmts.clone(), "at the top level of a script");
+            checker.body(&[], stmts);
         }
     }
     checker.error.map_or(Ok(()), |e| Err(e.into()))
@@ -221,6 +230,20 @@ impl Checker {
         }
     }
 
+    /// Reject a `using` / `await using` declaration directly in `stmts`,
+    /// placed `where`.
+    fn no_using<'a>(&mut self, stmts: impl Iterator<Item = &'a Stmt>, where_: &str) {
+        for stmt in stmts {
+            if let Stmt::Decl(Decl::Using(u)) = stmt {
+                let form = if u.is_await { "await using" } else { "using" };
+                self.fail(
+                    u.span,
+                    format!("`{form}` declarations are not allowed {where_}"),
+                );
+            }
+        }
+    }
+
     /// Reject an `async function` declaration as the body of a statement.
     fn statement_position(&mut self, stmt: &Stmt) {
         if let Stmt::Decl(Decl::Fn(f)) = stmt
@@ -352,6 +375,10 @@ impl Visit for Checker {
     }
 
     fn visit_switch_stmt(&mut self, s: &SwitchStmt) {
+        self.no_using(
+            s.cases.iter().flat_map(|c| c.cons.iter()),
+            "directly in a `case` or `default` clause",
+        );
         self.scope(s.cases.iter().flat_map(|c| c.cons.iter()), true, &[]);
         s.visit_children_with(self);
     }
@@ -644,14 +671,19 @@ fn already_declared(name: &str) -> String {
     format!("`{name}` has already been declared")
 }
 
-/// The lexically declared names of a statement list (`let`/`const`/`class`,
-/// and function declarations when `block`), in source order.
+/// The lexically declared names of a statement list (`let`/`const`/`using`/
+/// `class`, and function declarations when `block`), in source order.
 fn lexical_names<'a>(stmts: impl Iterator<Item = &'a Stmt>, block: bool) -> Vec<(String, Span)> {
     let mut out = Vec::new();
     for stmt in stmts {
         match stmt {
             Stmt::Decl(Decl::Var(v)) if v.kind != VarDeclKind::Var => {
                 for d in &v.decls {
+                    pat_names(&d.name, &mut out);
+                }
+            }
+            Stmt::Decl(Decl::Using(u)) => {
+                for d in &u.decls {
                     pat_names(&d.name, &mut out);
                 }
             }

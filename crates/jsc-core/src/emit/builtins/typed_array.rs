@@ -578,8 +578,7 @@ pub(super) fn emit(
         }
         Builtin::TypedArray(TypedArrayOp::ToStringTag) => emit_to_string_tag(f, frame, strings),
         Builtin::TypedArray(op) => emit_getter(op, f, frame, strings, helpers),
-        // Only the variants `emit_builtin` routes here reach this match.
-        _ => {}
+        _ => misrouted(f),
     }
 }
 
