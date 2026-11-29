@@ -1540,6 +1540,17 @@ fn emit_trace(helpers: Helpers<'_>, leaves: &LeafSet) -> Function {
         raw(&mut f, abi::REGEXP_PROGRAM_OFFSET);
         wasm!(f; End);
     }
+    // A `DisposableStack` / `AsyncDisposableStack` (DESIGN.md §7.10.6): its
+    // `[[DisposeCapability]]`. Only a program behind the disposal gate can
+    // create one.
+    if helpers.disposal() {
+        wasm!(f;
+            LocalGet(ty), I32Const(i32::from(abi::CLASS_DISPOSABLE_STACK)), I32Eq,
+            If(BlockType::Empty),
+        );
+        jsval(&mut f, abi::DSTACK_CAP_OFFSET);
+        wasm!(f; End);
+    }
     wasm!(f; End, End);
     finish_builder(f)
 }

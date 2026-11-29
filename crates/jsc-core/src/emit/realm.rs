@@ -104,6 +104,15 @@ pub(super) enum Intrinsic {
     /// `CLASS_ITERATOR` kind-22 objects `[@@matchAll]` creates; not
     /// reachable from the global object.
     RegExpStringIteratorPrototype,
+    /// `%DisposableStack%` (`false`) / `%AsyncDisposableStack%` (`true`)
+    /// (DESIGN.md §7.10.4): the constructor (`length` 0) and its
+    /// `prototype`.
+    DisposableStack(bool),
+    /// `%DisposableStack.prototype%` (`false`) /
+    /// `%AsyncDisposableStack.prototype%` (`true`): an ordinary object
+    /// holding the stack methods, `get disposed`, the dispose alias and
+    /// `@@toStringTag`.
+    DisposableStackPrototype(bool),
 }
 
 /// A builtin iterator family: the receivers of one iterator prototype's
@@ -296,7 +305,8 @@ impl Intrinsic {
             | Self::AsyncIteratorPrototype
             | Self::BigIntPrototype
             | Self::Reflect
-            | Self::RegExpPrototype => Some(Self::ObjectPrototype),
+            | Self::RegExpPrototype
+            | Self::DisposableStackPrototype(_) => Some(Self::ObjectPrototype),
             Self::IterPrototype(_)
             | Self::GeneratorPrototype
             | Self::WrapForValidIteratorPrototype
@@ -314,7 +324,9 @@ impl Intrinsic {
             // The concrete typed-array constructors inherit from
             // `%TypedArray%` (DESIGN.md §7.9).
             Self::Ctor(BuiltinCtor::Typed(_)) => Some(Self::Ctor(BuiltinCtor::TypedArray)),
-            Self::Ctor(_) | Self::Proxy | Self::RegExp => Some(Self::FunctionPrototype),
+            Self::Ctor(_) | Self::Proxy | Self::RegExp | Self::DisposableStack(_) => {
+                Some(Self::FunctionPrototype)
+            }
         }
     }
 
@@ -326,6 +338,7 @@ impl Intrinsic {
             Self::Ctor(ctor) => Some(Builtin::Ctor(ctor)),
             Self::Proxy => Some(Builtin::Proxy(ProxyOp::Ctor)),
             Self::RegExp => Some(Builtin::RegExp(RegExpOp::Ctor)),
+            Self::DisposableStack(is_async) => Some(stack_builtin(is_async, StackOp::Ctor)),
             _ => None,
         }
     }
@@ -357,7 +370,8 @@ impl Intrinsic {
                 | BuiltinCtor::Typed(_),
             )
             | Self::Proxy
-            | Self::RegExp => abi::FUNC_FLAG_CONSTRUCTOR | abi::FUNC_FLAG_SELF_ALLOC,
+            | Self::RegExp
+            | Self::DisposableStack(_) => abi::FUNC_FLAG_CONSTRUCTOR | abi::FUNC_FLAG_SELF_ALLOC,
             Self::Ctor(_) => abi::FUNC_FLAG_CONSTRUCTOR,
             _ => 0,
         }
@@ -485,7 +499,16 @@ pub(super) fn intrinsics() -> impl Iterator<Item = Intrinsic> {
             Intrinsic::RegExpPrototype,
             Intrinsic::RegExpStringIteratorPrototype,
         ])
+        .chain(DSTACK_INTRINSICS)
 }
+
+/// The stack intrinsics (DESIGN.md §7.10.4), which close the image.
+const DSTACK_INTRINSICS: [Intrinsic; 4] = [
+    Intrinsic::DisposableStack(false),
+    Intrinsic::DisposableStackPrototype(false),
+    Intrinsic::DisposableStack(true),
+    Intrinsic::DisposableStackPrototype(true),
+];
 
 /// The binary-data constructors (DESIGN.md §7.9), whose constructor and
 /// prototype intrinsics follow every other intrinsic in the image but
@@ -2116,6 +2139,85 @@ pub(super) enum DisposalOp {
     IteratorDispose,
     /// `%AsyncIteratorPrototype%[@@asyncDispose]`.
     AsyncIteratorDispose,
+    /// A `DisposableStack` (`is_async` `false`) or `AsyncDisposableStack`
+    /// constructor or prototype member.
+    Stack { is_async: bool, op: StackOp },
+    /// A step of the `disposeAsync()` state machine (`env` its state
+    /// block). Not installed on any intrinsic.
+    AsyncStep(AsyncDisposeStep),
+}
+
+/// A `DisposableStack` / `AsyncDisposableStack` member (DESIGN.md §7.10.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StackOp {
+    /// The constructor.
+    Ctor,
+    /// `get disposed`.
+    Disposed,
+    /// `use(value)`.
+    Use,
+    /// `adopt(value, onDispose)`.
+    Adopt,
+    /// `defer(onDispose)`.
+    Defer,
+    /// `move()`.
+    Move,
+    /// `dispose()` / `disposeAsync()` (also `@@dispose` / `@@asyncDispose`).
+    Dispose,
+}
+
+impl StackOp {
+    /// Every member, in builtin order.
+    pub(super) const ALL: [StackOp; 7] = [
+        Self::Ctor,
+        Self::Disposed,
+        Self::Use,
+        Self::Adopt,
+        Self::Defer,
+        Self::Move,
+        Self::Dispose,
+    ];
+
+    /// The member's key on the prototype (the constructor's global name).
+    pub(super) fn key(self, is_async: bool) -> &'static str {
+        match (self, is_async) {
+            (Self::Ctor, false) => "DisposableStack",
+            (Self::Ctor, true) => "AsyncDisposableStack",
+            (Self::Disposed, _) => "disposed",
+            (Self::Use, _) => "use",
+            (Self::Adopt, _) => "adopt",
+            (Self::Defer, _) => "defer",
+            (Self::Move, _) => "move",
+            (Self::Dispose, false) => "dispose",
+            (Self::Dispose, true) => "disposeAsync",
+        }
+    }
+
+    /// The function's `length`.
+    fn length(self) -> u32 {
+        match self {
+            Self::Use | Self::Defer => 1,
+            Self::Adopt => 2,
+            Self::Ctor | Self::Disposed | Self::Move | Self::Dispose => 0,
+        }
+    }
+}
+
+/// A step of the `disposeAsync()` state machine (DESIGN.md §7.10.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AsyncDisposeStep {
+    /// Dispose records from the top until one awaits, or settle the result
+    /// promise.
+    Run,
+    /// The fulfillment reaction of an await: run on.
+    Resume,
+    /// The rejection reaction of an await: record the reason, run on.
+    Reject,
+}
+
+/// The stack builtin `op` of the family `is_async`.
+pub(super) const fn stack_builtin(is_async: bool, op: StackOp) -> Builtin {
+    Builtin::Disposal(DisposalOp::Stack { is_async, op })
 }
 
 /// An iteration builtin: an iterator-creating method, a builtin iterator
@@ -2750,7 +2852,7 @@ impl StringOp {
 
 impl Builtin {
     /// Every builtin, in funcref-table (and `__fn_info`) order.
-    pub(super) const ALL: [Builtin; 541] = [
+    pub(super) const ALL: [Builtin; 558] = [
         Self::FunctionPrototype,
         Self::HasOwnProperty,
         Self::ObjectToString,
@@ -3400,6 +3502,23 @@ impl Builtin {
         },
         Self::GroupBy { map: false },
         Self::GroupBy { map: true },
+        stack_builtin(false, StackOp::ALL[0]),
+        stack_builtin(false, StackOp::ALL[1]),
+        stack_builtin(false, StackOp::ALL[2]),
+        stack_builtin(false, StackOp::ALL[3]),
+        stack_builtin(false, StackOp::ALL[4]),
+        stack_builtin(false, StackOp::ALL[5]),
+        stack_builtin(false, StackOp::ALL[6]),
+        stack_builtin(true, StackOp::ALL[0]),
+        stack_builtin(true, StackOp::ALL[1]),
+        stack_builtin(true, StackOp::ALL[2]),
+        stack_builtin(true, StackOp::ALL[3]),
+        stack_builtin(true, StackOp::ALL[4]),
+        stack_builtin(true, StackOp::ALL[5]),
+        stack_builtin(true, StackOp::ALL[6]),
+        Self::Disposal(DisposalOp::AsyncStep(AsyncDisposeStep::Run)),
+        Self::Disposal(DisposalOp::AsyncStep(AsyncDisposeStep::Resume)),
+        Self::Disposal(DisposalOp::AsyncStep(AsyncDisposeStep::Reject)),
     ];
 
     /// The function's `name`.
@@ -3410,13 +3529,18 @@ impl Builtin {
             | Self::MethodCall
             | Self::BoundCall
             | Self::Protocol(_)
-            | Self::Disposal(DisposalOp::Method(_))
+            | Self::Disposal(DisposalOp::Method(_) | DisposalOp::AsyncStep(_))
             | Self::AsyncGeneratorDrain
             | Self::AsyncGeneratorStep
             | Self::AsyncGeneratorReaction(_)
             | Self::Proxy(ProxyOp::Revoke | ProxyOp::Call) => "",
             Self::Disposal(DisposalOp::IteratorDispose) => "[Symbol.dispose]",
             Self::Disposal(DisposalOp::AsyncIteratorDispose) => "[Symbol.asyncDispose]",
+            Self::Disposal(DisposalOp::Stack {
+                op: StackOp::Disposed,
+                ..
+            }) => "get disposed",
+            Self::Disposal(DisposalOp::Stack { is_async, op }) => op.key(is_async),
             Self::ProtoGet => "get __proto__",
             Self::ProtoSet => "set __proto__",
             Self::CollectionSize { .. } => "get size",
@@ -3551,7 +3675,12 @@ impl Builtin {
             | Self::MethodCall
             | Self::BoundCall
             | Self::Protocol(_)
-            | Self::Disposal(_)
+            | Self::Disposal(
+                DisposalOp::Method(_)
+                | DisposalOp::IteratorDispose
+                | DisposalOp::AsyncIteratorDispose
+                | DisposalOp::AsyncStep(AsyncDisposeStep::Run),
+            )
             | Self::AsyncGeneratorDrain
             | Self::AsyncGeneratorStep
             | Self::Proxy(ProxyOp::Revoke | ProxyOp::Call)
@@ -3632,6 +3761,7 @@ impl Builtin {
             Self::TypedArray(op) => op.length(),
             Self::Reflect(op) => op.length(),
             Self::RegExp(op) => op.length(),
+            Self::Disposal(DisposalOp::Stack { op, .. }) => op.length(),
             Self::JsonStringify
             | Self::Ctor(BuiltinCtor::Typed(_) | BuiltinCtor::Error(ErrorKind::SuppressedError)) => {
                 3
@@ -3774,18 +3904,26 @@ pub(super) struct Entry {
 
 impl Entry {
     /// Whether the entry belongs to explicit resource management (DESIGN.md
-    /// §7.10.5): an own property of `%SuppressedError%` or its prototype, or
-    /// a disposal builtin (the symbol-keyed iterator dispose methods).
-    /// Runtime shaking ignores such an entry while the disposal gate is
-    /// closed.
+    /// §7.10.5): an own property of `%SuppressedError%`, a stack intrinsic
+    /// or their prototypes, a disposal builtin (the symbol-keyed iterator
+    /// dispose methods), or the global binding of one of those
+    /// constructors. Runtime shaking ignores such an entry while the
+    /// disposal gate is closed.
     pub(super) fn is_disposal(&self) -> bool {
         let suppressed = BuiltinCtor::Error(ErrorKind::SuppressedError);
+        let stack = |intrinsic| DSTACK_INTRINSICS.contains(&intrinsic);
         matches!(
             self.intrinsic,
             Intrinsic::Ctor(ctor) if ctor == suppressed
         ) || self.intrinsic == Intrinsic::ErrorPrototype(ErrorKind::SuppressedError)
+            || stack(self.intrinsic)
             || matches!(self.value, Value::Method(builtin) if builtin.is_disposal())
+            || matches!(
+                self.value,
+                Value::Accessor { get, .. } if get.is_disposal()
+            )
             || self.value == Value::Intrinsic(Intrinsic::Ctor(suppressed))
+            || matches!(self.value, Value::Intrinsic(intrinsic) if stack(intrinsic))
     }
 
     /// Whether the entry belongs to binary data (DESIGN.md §6.4): it is an
@@ -3925,7 +4063,7 @@ const NUMBER_CONSTANTS: [(&str, f64); 8] = [
 
 /// The global object's own properties, one line per global binding (design
 /// 4.2).
-const GLOBALS: [(&str, u32, Value); 58] = [
+const GLOBALS: [(&str, u32, Value); 60] = [
     (
         "globalThis",
         METHOD_ATTRS,
@@ -4184,6 +4322,16 @@ const GLOBALS: [(&str, u32, Value); 58] = [
         Value::Intrinsic(Intrinsic::Ctor(BuiltinCtor::Typed(ElementKind::BigUint64))),
     ),
     ("RegExp", METHOD_ATTRS, Value::Intrinsic(Intrinsic::RegExp)),
+    (
+        "DisposableStack",
+        METHOD_ATTRS,
+        Value::Intrinsic(Intrinsic::DisposableStack(false)),
+    ),
+    (
+        "AsyncDisposableStack",
+        METHOD_ATTRS,
+        Value::Intrinsic(Intrinsic::DisposableStack(true)),
+    ),
 ];
 
 /// The `%Object.prototype%` methods, in slot order.
@@ -4302,6 +4450,7 @@ pub(super) fn registry() -> Vec<Entry> {
     reflect_entries(&mut entries);
     bigint_entries(&mut entries);
     regexp_entries(&mut entries);
+    disposable_stack_entries(&mut entries);
     entries.extend(GLOBALS.map(|(key, attrs, value)| entry(Intrinsic::Global, key, attrs, value)));
     entries
 }
@@ -4451,6 +4600,80 @@ fn proxy_entries(entries: &mut Vec<Entry>) {
             Value::Method(Builtin::Proxy(ProxyOp::Revocable)),
         ),
     ]);
+}
+
+/// The own properties of `%DisposableStack%` / `%AsyncDisposableStack%`
+/// (`length`, `name`, the non-writable `prototype`) and of their prototypes
+/// (DESIGN.md §7.10.4), in the spec's section order: `adopt`,
+/// `constructor`, `defer`, `dispose` / `disposeAsync`, `get disposed`,
+/// `move`, `use`, then `@@dispose` / `@@asyncDispose` (the same method
+/// block as `dispose` / `disposeAsync`) and `@@toStringTag`.
+fn disposable_stack_entries(entries: &mut Vec<Entry>) {
+    for is_async in [false, true] {
+        let ctor = Intrinsic::DisposableStack(is_async);
+        let proto = Intrinsic::DisposableStackPrototype(is_async);
+        let entry = |intrinsic, key, attrs, value| Entry {
+            intrinsic,
+            key,
+            attrs,
+            value,
+        };
+        let method = |op: StackOp| {
+            entry(
+                proto,
+                Key::Str(op.key(is_async)),
+                METHOD_ATTRS,
+                Value::Method(stack_builtin(is_async, op)),
+            )
+        };
+        let (dispose_symbol, tag) = if is_async {
+            (WellKnown::AsyncDispose, "AsyncDisposableStack")
+        } else {
+            (WellKnown::Dispose, "DisposableStack")
+        };
+        entries.extend([
+            entry(ctor, Key::Str("length"), FN_FACT_ATTRS, Value::Num(0.0)),
+            entry(ctor, Key::Str("name"), FN_FACT_ATTRS, Value::Str(tag)),
+            entry(
+                ctor,
+                Key::Str("prototype"),
+                CONST_ATTRS,
+                Value::Intrinsic(proto),
+            ),
+            method(StackOp::Adopt),
+            entry(
+                proto,
+                Key::Str("constructor"),
+                METHOD_ATTRS,
+                Value::Intrinsic(ctor),
+            ),
+            method(StackOp::Defer),
+            method(StackOp::Dispose),
+            entry(
+                proto,
+                Key::Str("disposed"),
+                ACCESSOR_ATTRS,
+                Value::Accessor {
+                    get: stack_builtin(is_async, StackOp::Disposed),
+                    set: None,
+                },
+            ),
+            method(StackOp::Move),
+            method(StackOp::Use),
+            entry(
+                proto,
+                Key::Symbol(dispose_symbol),
+                METHOD_ATTRS,
+                Value::Method(stack_builtin(is_async, StackOp::Dispose)),
+            ),
+            entry(
+                proto,
+                Key::Symbol(WellKnown::ToStringTag),
+                FN_FACT_ATTRS,
+                Value::Str(tag),
+            ),
+        ]);
+    }
 }
 
 /// The own properties of `%RegExp%` (`length`, `name`, the non-writable
@@ -5436,6 +5659,7 @@ mod tests {
                     | Intrinsic::RegExp
                     | Intrinsic::RegExpPrototype
                     | Intrinsic::RegExpStringIteratorPrototype
+                    | Intrinsic::DisposableStackPrototype(_)
             );
             assert_eq!(
                 tflags & abi::PROPS_HAS_SYMBOL_KEYS != 0,
@@ -5577,9 +5801,9 @@ mod tests {
         let ctor = Intrinsic::Ctor(BuiltinCtor::ArrayBuffer);
         let proto = Intrinsic::Prototype(BuiltinCtor::ArrayBuffer);
         // The binary pairs, then `%BigInt.prototype%`, `%RegExp%`,
-        // `%RegExp.prototype%` and `%RegExpStringIteratorPrototype%`, close
-        // the image.
-        let binary = all.len() - 4 - 2 * BINARY_CTORS.len();
+        // `%RegExp.prototype%`, `%RegExpStringIteratorPrototype%` and the
+        // stack intrinsics close the image.
+        let binary = all.len() - 4 - DSTACK_INTRINSICS.len() - 2 * BINARY_CTORS.len();
         assert_eq!(all[binary..binary + 2], [ctor, proto]);
         assert_eq!(all.iter().filter(|i| **i == ctor).count(), 1);
         assert_eq!(
@@ -5737,6 +5961,7 @@ mod tests {
                 Intrinsic::RegExpPrototype,
                 Intrinsic::RegExpStringIteratorPrototype,
             ])
+            .chain(DSTACK_INTRINSICS)
             .collect();
         assert_eq!(all[all.len() - tail.len()..], tail[..]);
         assert_eq!(BINARY_CTORS[2], BuiltinCtor::TypedArray);
@@ -5965,6 +6190,107 @@ mod tests {
         assert_eq!(ElementKind::Float16.kind(), 7);
         assert_eq!(ElementKind::Float16.size(), 2);
         assert!(Intrinsic::Ctor(float16).is_binary());
+    }
+
+    #[test]
+    fn disposable_stack_intrinsics_close_the_image() {
+        // DESIGN.md §7.10.4: both families, `SELF_ALLOC` constructors of
+        // `length` 0, their members in the spec's section order, the
+        // dispose alias sharing the method block, every entry a disposal
+        // entry.
+        let all: Vec<Intrinsic> = intrinsics().collect();
+        assert_eq!(all[all.len() - 4..], DSTACK_INTRINSICS[..]);
+        let registry = registry();
+        for is_async in [false, true] {
+            let ctor = Intrinsic::DisposableStack(is_async);
+            let proto = Intrinsic::DisposableStackPrototype(is_async);
+            assert_eq!(
+                ctor.flags(),
+                abi::FUNC_FLAG_CONSTRUCTOR | abi::FUNC_FLAG_SELF_ALLOC
+            );
+            assert_eq!(ctor.call(), Some(stack_builtin(is_async, StackOp::Ctor)));
+            assert_eq!(ctor.proto(), Some(Intrinsic::FunctionPrototype));
+            assert_eq!(proto.proto(), Some(Intrinsic::ObjectPrototype));
+            assert_eq!(ctor.watch_bit(), None);
+            let keys: Vec<Key> = registry
+                .iter()
+                .filter(|e| e.intrinsic == proto)
+                .map(|e| e.key)
+                .collect();
+            let (dispose, symbol, tag) = if is_async {
+                (
+                    "disposeAsync",
+                    WellKnown::AsyncDispose,
+                    "AsyncDisposableStack",
+                )
+            } else {
+                ("dispose", WellKnown::Dispose, "DisposableStack")
+            };
+            assert_eq!(
+                keys,
+                [
+                    Key::Str("adopt"),
+                    Key::Str("constructor"),
+                    Key::Str("defer"),
+                    Key::Str(dispose),
+                    Key::Str("disposed"),
+                    Key::Str("move"),
+                    Key::Str("use"),
+                    Key::Symbol(symbol),
+                    Key::Symbol(WellKnown::ToStringTag),
+                ]
+            );
+            let dispose_builtin = stack_builtin(is_async, StackOp::Dispose);
+            assert_eq!(method_of(proto, dispose), Some(dispose_builtin));
+            assert_eq!(dispose_builtin.name(), dispose);
+            let alias = registry.iter().find_map(|e| {
+                (e.intrinsic == proto && e.key == Key::Symbol(symbol)).then_some(e.value)
+            });
+            assert_eq!(alias, Some(Value::Method(dispose_builtin)));
+            for (op, length) in [
+                (StackOp::Use, 1),
+                (StackOp::Adopt, 2),
+                (StackOp::Defer, 1),
+                (StackOp::Move, 0),
+                (StackOp::Dispose, 0),
+                (StackOp::Disposed, 0),
+                (StackOp::Ctor, 0),
+            ] {
+                assert_eq!(stack_builtin(is_async, op).length(), length, "{op:?}");
+            }
+            assert_eq!(
+                stack_builtin(is_async, StackOp::Disposed).name(),
+                "get disposed"
+            );
+            let global = registry
+                .iter()
+                .find(|e| e.intrinsic == Intrinsic::Global && e.key == Key::Str(tag))
+                .map(|e| (e.attrs, e.value));
+            assert_eq!(global, Some((METHOD_ATTRS, Value::Intrinsic(ctor))));
+            for entry in registry
+                .iter()
+                .filter(|e| e.intrinsic == ctor || e.intrinsic == proto)
+            {
+                assert!(entry.is_disposal(), "{entry:?}");
+            }
+            assert!(
+                registry
+                    .iter()
+                    .filter(|e| e.value == Value::Intrinsic(ctor))
+                    .all(Entry::is_disposal)
+            );
+        }
+        // The internal steps of `disposeAsync()` are installed nowhere.
+        for step in [
+            AsyncDisposeStep::Run,
+            AsyncDisposeStep::Resume,
+            AsyncDisposeStep::Reject,
+        ] {
+            let builtin = Builtin::Disposal(DisposalOp::AsyncStep(step));
+            assert!(Builtin::ALL.contains(&builtin));
+            assert!(builtin.is_disposal());
+            assert!(registry.iter().all(|e| e.value != Value::Method(builtin)));
+        }
     }
 
     #[test]
