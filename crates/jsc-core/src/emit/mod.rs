@@ -1403,6 +1403,8 @@ struct Helpers<'a> {
     /// Whether the program can reach explicit resource management
     /// (DESIGN.md §7.10.5 reachability gate; see [`Helpers::disposal`]).
     disposal_gate: DisposalGate,
+    /// The open name gates (DESIGN.md §6.4; see [`Helpers::name_gate`]).
+    name_gates: realm::NameGates,
     /// Base address of the Unicode tables (see [`unicode`]).
     unicode: i32,
     /// Base address of the `__fn_info` table (see [`FnLayout`]). The static
@@ -1689,6 +1691,12 @@ impl Helpers<'_> {
     /// (DESIGN.md §7.10.5 reachability gate, [`Self::disposal_gate`]).
     fn disposal(self) -> bool {
         self.disposal_gate == DisposalGate::Open
+    }
+
+    /// Whether the name gate `gate` is open: the program can reach its
+    /// builtins (DESIGN.md §6.4, [`sections::name_gates`]).
+    fn name_gate(self, gate: realm::NameGate) -> bool {
+        self.name_gates.open(gate)
     }
 
     /// Whether the engine can compile a pattern with `\p` / `\P` or the `v`

@@ -178,9 +178,20 @@ const fn op(set: bool, op: MapOp) -> Builtin {
 pub(super) fn strings() -> impl Iterator<Item = &'static str> {
     RECEIVER_TEXTS
         .into_iter()
+        .filter(|(b, _)| b.name_gate().is_none())
         .flat_map(|(_, text)| text)
         .chain(INVALID_KEY.into_iter().flatten())
         .chain(CELL_TEXTS.into_iter().flatten())
+}
+
+/// The static strings of `WeakMap.prototype.getOrInsert` /
+/// `getOrInsertComputed`, interned only behind their name gate (DESIGN.md
+/// §6.4).
+pub(super) fn upsert_strings() -> impl Iterator<Item = &'static str> {
+    RECEIVER_TEXTS
+        .into_iter()
+        .filter(|(b, _)| b.name_gate().is_some())
+        .flat_map(|(_, text)| text)
         .chain(UPSERT_NOT_CALLABLE)
 }
 

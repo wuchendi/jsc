@@ -90,22 +90,42 @@ const SIZE_RANGE: [&str; 2] = [
     "RangeError: The 'size' of the set-like argument is negative",
 ];
 
-/// The static strings of this family.
-pub(super) fn strings() -> impl Iterator<Item = &'static str> {
-    RECEIVER_TEXTS
-        .into_iter()
-        .chain([
-            NOT_OBJECT,
-            SIZE_NAN,
-            HAS_NOT_CALLABLE,
-            KEYS_NOT_CALLABLE,
-            KEYS_NOT_OBJECT,
-            NEXT_NOT_CALLABLE,
-        ])
-        .flatten()
-        .chain(SIZE_RANGE)
-        .chain(["size", "has", "keys", "next", "value"])
-}
+/// The static strings of the set methods, interned only behind their name
+/// gate (DESIGN.md §6.4).
+pub(super) const STRINGS: [&str; 28] = [
+    RECEIVER_TEXTS[0][0],
+    RECEIVER_TEXTS[0][1],
+    RECEIVER_TEXTS[1][0],
+    RECEIVER_TEXTS[1][1],
+    RECEIVER_TEXTS[2][0],
+    RECEIVER_TEXTS[2][1],
+    RECEIVER_TEXTS[3][0],
+    RECEIVER_TEXTS[3][1],
+    RECEIVER_TEXTS[4][0],
+    RECEIVER_TEXTS[4][1],
+    RECEIVER_TEXTS[5][0],
+    RECEIVER_TEXTS[5][1],
+    RECEIVER_TEXTS[6][0],
+    RECEIVER_TEXTS[6][1],
+    NOT_OBJECT[0],
+    NOT_OBJECT[1],
+    SIZE_NAN[0],
+    SIZE_NAN[1],
+    HAS_NOT_CALLABLE[0],
+    HAS_NOT_CALLABLE[1],
+    KEYS_NOT_CALLABLE[0],
+    KEYS_NOT_CALLABLE[1],
+    KEYS_NOT_OBJECT[0],
+    KEYS_NOT_OBJECT[1],
+    NEXT_NOT_CALLABLE[0],
+    NEXT_NOT_CALLABLE[1],
+    SIZE_RANGE[0],
+    SIZE_RANGE[1],
+];
+
+/// The keys the bodies look up, interned with or without the gate (other
+/// families share them).
+pub(super) const KEYS: [&str; 5] = ["size", "has", "keys", "next", "value"];
 
 /// The IR fragments the bodies emit, for the static-string scan.
 pub(super) fn fragments() -> Vec<IrNode> {

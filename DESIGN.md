@@ -382,9 +382,9 @@ program cannot reach still emits `unreachable` stubs that record no use
 (`builtins::gated_off`: `Proxy` under the proxy gate, `Reflect` under the `Reflect` gate, the
 binary-data builtins and `__render_binary` / `__ta_canonical` under
 `has_binary`, §6.4, the `BigInt` builtins and every `Big` kernel under
-`bigints`, §6.10.9), and the static strings only such stubs would look up
-are not interned (`builtins::gated_strings`, `builtins::strings(binary,
-bigints)`). Breaking
+`bigints`, §6.10.9, the builtins of a closed name gate, §6.4), and the
+static strings only such stubs would look up are not interned
+(`builtins::gated_strings`, `builtins::strings(binary, bigints, gates)`). Breaking
 the rule is what made every program the full runtime after the `Reflect`
 merge (`Reflect.set` reached via `"constructor"` → `Map` → `"set"`), and
 every proxy program after it (`__own_prop`, `__proxy_own_keys`).
@@ -1950,6 +1950,33 @@ and replacer only see enumerable properties, which no builtin is, so it
 cannot hand out `JSON.rawJSON`). `JSON.rawJSON` makes the only objects that
 carry the `RAW_JSON` flag, so a program that cannot call it serializes
 exactly as before (every `tests/opcount` row unchanged).
+
+**Name gates.** A built-in family reachable only through the keys of its
+builtins is gated by name (`realm::NameGate`, `Builtin::name_gate`): the
+`%Set.prototype%` set methods (`union` .. `isDisjointFrom`), the URI
+functions (`decodeURI`, `decodeURIComponent`, `encodeURI`,
+`encodeURIComponent`), `Promise.try` / `allKeyed` / `allSettledKeyed`,
+`Iterator.concat` / `zip` / `zipKeyed`, `Iterator.prototype.chunks` /
+`windows`, `Iterator.prototype.includes` / `join`, `getOrInsert` /
+`getOrInsertComputed` (of `%Map.prototype%` and `%WeakMap.prototype%`) and
+`Object.groupBy` / `Map.groupBy`. A gate is open
+(`sections.rs::name_gates`, `Helpers::name_gate`) when the program names one
+of its keys (`NameGate::names`, exactly its builtins' names) as a global, a
+member or property key, a guarded call's key or a string, and every gate
+is open when the program meets a condition that leaves the module whole
+(`shake::dynamic_key`, `shake::runtime_key`, `holds_global`, §4.2), under
+which the builtins are reachable by names no body mentions. With a gate
+closed the family's builtins are `unreachable` stubs (`builtins::gated_off`),
+their static strings (messages, the `zip` mode names and option keys, the
+`windows` undersized modes) and IR fragments are not interned, and the
+concat / zip and `chunks` / `windows` arms of `%IteratorHelperPrototype%`'s
+`next` / `return` are left out (no helper object of those kinds can
+exist). The keys the bodies share with other families (`next`, `value`,
+`size`, `has`, `keys`, `""`, `","`) are interned either way. As with the
+binary-data gate, the realm image's entries, method blocks and key / name
+strings of these builtins remain, as the data segments are not shaken.
+`Error.isError` and `JSON.isRawJSON` look up no string of their own and
+need no gate; `JSON.rawJSON` is behind the raw JSON gate above.
 
 **Binary-data gate.** A program that never touches binary data emits and
 executes exactly what it would without it (every `tests/opcount` row is

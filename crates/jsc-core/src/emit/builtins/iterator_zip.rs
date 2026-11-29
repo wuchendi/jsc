@@ -105,8 +105,9 @@ const STRICT_MISMATCH: CalleeErrorText<'static> = [
 /// The mode names, by mode code.
 const MODES: [&str; 3] = ["shortest", "longest", "strict"];
 
-/// Every static string the bodies reference.
-pub(super) const STRINGS: [&str; 24] = [
+/// The static strings of `Iterator.concat` / `zip` / `zipKeyed`, interned
+/// only behind their name gate (DESIGN.md §6.4).
+pub(super) const STRINGS: [&str; 23] = [
     CONCAT_NOT_OBJECT[0],
     CONCAT_NOT_OBJECT[1],
     CONCAT_NOT_ITERABLE[0],
@@ -130,8 +131,11 @@ pub(super) const STRINGS: [&str; 24] = [
     MODES[2],
     "mode",
     "padding",
-    "value",
 ];
+
+/// The keys the bodies look up, interned with or without the gate (other
+/// families share them).
+pub(super) const KEYS: [&str; 1] = ["value"];
 
 /// Push element `i` (i32 local) of the internal array whose base is in i32
 /// local `arr` (never a hole: the lists are filled by `__array_push`).

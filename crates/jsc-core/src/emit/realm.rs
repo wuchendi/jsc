@@ -4057,6 +4057,128 @@ impl Builtin {
             Self::Disposal(_) | Self::Ctor(BuiltinCtor::Error(ErrorKind::SuppressedError))
         )
     }
+
+    /// The name gate of this builtin (DESIGN.md §6.4), if it has one.
+    pub(super) fn name_gate(self) -> Option<NameGate> {
+        match self {
+            Self::SetMethod(_) => Some(NameGate::SetMethods),
+            Self::Uri(_) => Some(NameGate::Uri),
+            Self::PromiseStatic(
+                PromiseStaticOp::Try
+                | PromiseStaticOp::Combinator(CombinatorOp::AllKeyed | CombinatorOp::AllSettledKeyed),
+            ) => Some(NameGate::PromiseKeyed),
+            Self::Iterator(IteratorOp::Concat | IteratorOp::Zip | IteratorOp::ZipKeyed) => {
+                Some(NameGate::IteratorZip)
+            }
+            Self::Iterator(IteratorOp::Helper(HelperKind::Chunks | HelperKind::Windows)) => {
+                Some(NameGate::IteratorChunks)
+            }
+            Self::Iterator(IteratorOp::Eager(EagerKind::Includes | EagerKind::Join)) => {
+                Some(NameGate::IteratorSearch)
+            }
+            Self::MapUpsert { .. } => Some(NameGate::Upsert),
+            Self::GroupBy { .. } => Some(NameGate::GroupBy),
+            _ => None,
+        }
+    }
+}
+
+/// A built-in family reachable only by the keys of its builtins (DESIGN.md
+/// §6.4 name gates): unless the program names one of [`Self::names`] (an
+/// identifier, a member or property key, a string) or meets a condition that
+/// leaves the module whole, the family's builtins are `unreachable` stubs,
+/// its static strings are not interned and its helper arms are left out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NameGate {
+    /// The `%Set.prototype%` set methods.
+    SetMethods,
+    /// The global URI functions.
+    Uri,
+    /// `Promise.try`, `Promise.allKeyed` and `Promise.allSettledKeyed`.
+    PromiseKeyed,
+    /// `Iterator.concat`, `Iterator.zip` and `Iterator.zipKeyed`, with the
+    /// concat / zip arms of `%IteratorHelperPrototype%`'s `next` / `return`.
+    IteratorZip,
+    /// `Iterator.prototype.chunks` / `windows`, with their arms of
+    /// `%IteratorHelperPrototype%`'s `next` / `return`.
+    IteratorChunks,
+    /// `Iterator.prototype.includes` / `join`.
+    IteratorSearch,
+    /// `getOrInsert` / `getOrInsertComputed` of `%Map.prototype%` and
+    /// `%WeakMap.prototype%`.
+    Upsert,
+    /// `Object.groupBy` / `Map.groupBy`.
+    GroupBy,
+}
+
+impl NameGate {
+    /// Every name gate.
+    pub(super) const ALL: [Self; 8] = [
+        Self::SetMethods,
+        Self::Uri,
+        Self::PromiseKeyed,
+        Self::IteratorZip,
+        Self::IteratorChunks,
+        Self::IteratorSearch,
+        Self::Upsert,
+        Self::GroupBy,
+    ];
+
+    /// The keys of the gate's builtins: naming one opens the gate.
+    pub(super) fn names(self) -> &'static [&'static str] {
+        match self {
+            Self::SetMethods => &[
+                "union",
+                "intersection",
+                "difference",
+                "symmetricDifference",
+                "isSubsetOf",
+                "isSupersetOf",
+                "isDisjointFrom",
+            ],
+            Self::Uri => &[
+                "decodeURI",
+                "decodeURIComponent",
+                "encodeURI",
+                "encodeURIComponent",
+            ],
+            Self::PromiseKeyed => &["try", "allKeyed", "allSettledKeyed"],
+            Self::IteratorZip => &["concat", "zip", "zipKeyed"],
+            Self::IteratorChunks => &["chunks", "windows"],
+            Self::IteratorSearch => &["includes", "join"],
+            Self::Upsert => &["getOrInsert", "getOrInsertComputed"],
+            Self::GroupBy => &["groupBy"],
+        }
+    }
+
+    /// The gate's bit in a [`NameGates`] set.
+    const fn bit(self) -> u8 {
+        1 << self as u8
+    }
+}
+
+/// The open [`NameGate`]s of a program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct NameGates(u8);
+
+impl NameGates {
+    /// Every gate open (a program left whole).
+    pub(super) const ALL: Self = Self(u8::MAX);
+
+    /// The set of the gates for which `open` is true.
+    pub(super) fn from_fn(open: impl Fn(NameGate) -> bool) -> Self {
+        Self(
+            NameGate::ALL
+                .into_iter()
+                .filter(|&gate| open(gate))
+                .fold(0, |bits, gate| bits | gate.bit()),
+        )
+    }
+
+    /// Whether `gate` is open.
+    pub(super) const fn open(self, gate: NameGate) -> bool {
+        self.0 & gate.bit() != 0
+    }
 }
 
 /// Builtin methods and error `name`/`message`: writable, configurable, not
@@ -5527,6 +5649,28 @@ pub(super) fn image(base: i32, first_slot: u32, strings: &StrOffsets) -> Vec<u8>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A name gate's names are exactly the names of its builtins, so naming
+    /// any of them, and only them, opens it (DESIGN.md §6.4).
+    #[test]
+    fn name_gates_list_their_builtins_names() {
+        for gate in NameGate::ALL {
+            let mut builtins: Vec<&str> = Builtin::ALL
+                .into_iter()
+                .filter(|b| b.name_gate() == Some(gate))
+                .map(Builtin::name)
+                .collect();
+            builtins.sort_unstable();
+            builtins.dedup();
+            let mut listed = gate.names().to_vec();
+            listed.sort_unstable();
+            assert_eq!(builtins, listed, "{gate:?}");
+        }
+        let gates = NameGates::from_fn(|gate| gate == NameGate::Uri);
+        assert!(gates.open(NameGate::Uri));
+        assert!(!gates.open(NameGate::SetMethods));
+        assert!(NameGate::ALL.into_iter().all(|g| NameGates::ALL.open(g)));
+    }
 
     /// Static-string offsets for every realm string, as `collect_strings`
     /// would assign them.
