@@ -20,6 +20,7 @@
 
 use super::array::{CallArg, call_spilling};
 use super::iter::guarded;
+use super::iterator_zip;
 #[allow(clippy::wildcard_imports)]
 use super::*;
 use crate::emit::realm::{EagerKind, HelperKind, IteratorOp};
@@ -29,11 +30,11 @@ use crate::ir::ConvertOp;
 /// of the helper kinds, DESIGN.md §5.2).
 const WRAP_KIND: i32 = 16;
 /// Offset of the head's `[[IteratedObject]]` (unused by a wrapper).
-const WRAP_ITERATED_OFFSET: u64 = abi::OBJ_PREFIX_SIZE as u64;
+pub(super) const WRAP_ITERATED_OFFSET: u64 = abi::OBJ_PREFIX_SIZE as u64;
 /// Offset of the head's `[[NextIndex]]` (unused by a wrapper).
 const WRAP_INDEX_OFFSET: u64 = WRAP_ITERATED_OFFSET + 8;
 /// Offset of the head's `kind` byte (and its three pad bytes).
-const WRAP_KIND_OFFSET: u64 = WRAP_ITERATED_OFFSET + 12;
+pub(super) const WRAP_KIND_OFFSET: u64 = WRAP_ITERATED_OFFSET + 12;
 /// Offset of the wrapped record's `[[Iterator]]`.
 const WRAP_ITERATOR_OFFSET: u64 = 32;
 /// Offset of the wrapped record's `[[NextMethod]]`.
@@ -42,7 +43,7 @@ const WRAP_NEXT_OFFSET: u64 = 40;
 const WRAP_BLOCK_SIZE: i32 = 48;
 
 /// Offset of a helper's generator state (the head's `[[NextIndex]]`).
-const HELPER_STATE_OFFSET: u64 = WRAP_INDEX_OFFSET;
+pub(super) const HELPER_STATE_OFFSET: u64 = WRAP_INDEX_OFFSET;
 /// Offset of a helper's underlying `[[Iterator]]`.
 const HELPER_ITERATOR_OFFSET: u64 = 32;
 /// Offset of a helper's underlying `[[NextMethod]]`.
@@ -58,17 +59,23 @@ const HELPER_INNER_OFFSET: u64 = 64;
 const HELPER_INNER_NEXT_OFFSET: u64 = 72;
 /// Byte size of a helper block.
 const HELPER_BLOCK_SIZE: i32 = 80;
-/// The number of helper kinds (the `kind` bytes past [`WRAP_KIND`]).
+/// The number of lazy helper kinds (the `kind` bytes past [`WRAP_KIND`]).
 const HELPER_KINDS: i32 = 5;
+/// The `kind` byte of an `Iterator.concat` helper object
+/// ([`super::iterator_zip`]); `22` is the `RegExp` String Iterator's.
+pub(super) const CONCAT_KIND: i32 = 23;
+/// The `kind` byte of an `Iterator.zip` / `zipKeyed` helper object
+/// ([`super::iterator_zip`]).
+pub(super) const ZIP_KIND: i32 = 24;
 
 /// Generator state: not started (`return()` closes without resuming).
-const SUSPENDED_START: i32 = 0;
+pub(super) const SUSPENDED_START: i32 = 0;
 /// Generator state: suspended after a yield.
-const SUSPENDED_YIELD: i32 = 1;
+pub(super) const SUSPENDED_YIELD: i32 = 1;
 /// Generator state: a `next` / `return` in progress.
-const RUNNING: i32 = 2;
+pub(super) const RUNNING: i32 = 2;
 /// Generator state: finished.
-const COMPLETED: i32 = 3;
+pub(super) const COMPLETED: i32 = 3;
 
 /// The `kind` byte of a `kind` helper object.
 fn helper_kind_byte(kind: HelperKind) -> i32 {
@@ -83,7 +90,7 @@ fn helper_kind_byte(kind: HelperKind) -> i32 {
 }
 
 /// An `i32` access at `offset`.
-fn m32(offset: u64) -> MemArg {
+pub(super) fn m32(offset: u64) -> MemArg {
     MemArg {
         offset,
         align: 2,
@@ -92,7 +99,7 @@ fn m32(offset: u64) -> MemArg {
 }
 
 /// An `i64` / `f64` access at `offset`.
-fn m64(offset: u64) -> MemArg {
+pub(super) fn m64(offset: u64) -> MemArg {
     MemArg {
         offset,
         align: 3,
@@ -107,7 +114,7 @@ const FROM_PRIMITIVE: CalleeErrorText<'static> = [
 ];
 
 /// `Iterator.from` of a value whose `@@iterator` is not callable.
-const FROM_NOT_CALLABLE: CalleeErrorText<'static> = [
+pub(super) const FROM_NOT_CALLABLE: CalleeErrorText<'static> = [
     "Symbol.iterator is not a function",
     "TypeError: Symbol.iterator is not a function",
 ];
@@ -306,7 +313,7 @@ fn iter_result(value: IrNode, done: bool) -> IrNode {
 }
 
 /// `CreateIterResultObject(undefined, true)`.
-fn done_result() -> IrNode {
+pub(super) fn done_result() -> IrNode {
     iter_result(IrNode::Undefined, true)
 }
 
@@ -348,6 +355,9 @@ pub(super) fn emit(
         IteratorOp::HelperNext => emit_helper_next(function, frame, strings, helpers),
         IteratorOp::HelperReturn => emit_helper_return(function, frame, strings, helpers),
         IteratorOp::Eager(kind) => emit_eager(kind, function, frame, strings, helpers),
+        IteratorOp::Concat => iterator_zip::emit_concat(function, frame, strings, helpers),
+        IteratorOp::Zip => iterator_zip::emit_zip(false, function, frame, strings, helpers),
+        IteratorOp::ZipKeyed => iterator_zip::emit_zip(true, function, frame, strings, helpers),
     }
 }
 
@@ -385,7 +395,7 @@ fn call_args(
 /// Push the result of the internal protocol builtin `op` with `this` = i64
 /// `this` and `env` = i64 `env` (`0` when `None`), no arguments; a throw
 /// is left pending.
-fn call_protocol(
+pub(super) fn call_protocol(
     function: &mut FnBuilder<'_>,
     op: ProtocolOp,
     this: u32,
@@ -425,7 +435,7 @@ fn close_pending(function: &mut FnBuilder<'_>, it: u32, saved: u32, helpers: Hel
 
 /// Throw a `TypeError` with `text`, leaving it pending (no return), so the
 /// caller's abrupt path follows.
-fn raise_type(
+pub(super) fn raise_type(
     function: &mut FnBuilder<'_>,
     frame: Frame,
     text: CalleeErrorText<'_>,
@@ -438,22 +448,22 @@ fn raise_type(
 }
 
 /// The operands of [`emit_flattenable`].
-struct Flattenable<'a> {
+pub(super) struct Flattenable<'a> {
     /// The i64 local holding the value.
-    o: u32,
+    pub(super) o: u32,
     /// The i64 local receiving the iterator.
-    it: u32,
+    pub(super) it: u32,
     /// The i64 local receiving its `next`.
-    next: u32,
+    pub(super) next: u32,
     /// An i64 temp.
-    method: u32,
+    pub(super) method: u32,
     /// Strings are iterated (`iterate-string-primitives`), not rejected.
-    iterate_strings: bool,
+    pub(super) iterate_strings: bool,
     /// The `TypeError` of a rejected primitive.
-    not_object: CalleeErrorText<'static>,
+    pub(super) not_object: CalleeErrorText<'static>,
     /// The abrupt path, entered with the exception pending; it must not
     /// fall through.
-    abrupt: &'a dyn Fn(&mut FnBuilder<'_>),
+    pub(super) abrupt: &'a dyn Fn(&mut FnBuilder<'_>),
 }
 
 /// `GetIteratorFlattenable(o, strings)` into the record `it` / `next`: a
@@ -461,7 +471,7 @@ struct Flattenable<'a> {
 /// `GetMethod(o, @@iterator)`, `o` itself when nullish, else its call,
 /// which must yield an object; then `GetIteratorDirect` (`next` read once).
 /// Every throw runs `abrupt`.
-fn emit_flattenable(
+pub(super) fn emit_flattenable(
     function: &mut FnBuilder<'_>,
     frame: Frame,
     op: &Flattenable<'_>,
@@ -669,31 +679,31 @@ fn emit_helper(
 
 /// The locals of a helper's `next` / `return` body.
 #[derive(Clone, Copy)]
-struct Helper {
+pub(super) struct Helper {
     /// The receiver (i64).
-    this: u32,
+    pub(super) this: u32,
     /// The receiver's address (i32).
-    h: u32,
+    pub(super) h: u32,
     /// The underlying iterator (i64).
-    it: u32,
+    pub(super) it: u32,
     /// The underlying `next` (i64).
-    next: u32,
+    pub(super) next: u32,
     /// A step result (i64).
-    r: u32,
+    pub(super) r: u32,
     /// A stepped value (i64).
-    v: u32,
+    pub(super) v: u32,
     /// A callback result, or the inner iterator (i64).
-    m: u32,
+    pub(super) m: u32,
     /// The callback, or the inner `next` (i64).
-    cb: u32,
+    pub(super) cb: u32,
     /// The counter as a jsval (i64).
-    cv: u32,
+    pub(super) cv: u32,
     /// The exception set aside while closing (i64).
-    saved: u32,
+    pub(super) saved: u32,
     /// An i64 temp.
-    tmp: u32,
+    pub(super) tmp: u32,
     /// The counter or remaining limit (f64).
-    counter: u32,
+    pub(super) counter: u32,
 }
 
 impl Helper {
@@ -718,7 +728,7 @@ impl Helper {
 
 /// How a helper body leaves on a throw.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Abrupt {
+pub(super) enum Abrupt {
     /// The helper completes and the throw propagates (a throw from the
     /// underlying iterator itself).
     Propagate,
@@ -728,7 +738,7 @@ enum Abrupt {
 }
 
 /// Store generator state `state` into the helper.
-fn set_state(function: &mut FnBuilder<'_>, n: Helper, state: i32) {
+pub(super) fn set_state(function: &mut FnBuilder<'_>, n: Helper, state: i32) {
     wasm!(function; LocalGet(n.h), I32Const(state), I32Store(m32(HELPER_STATE_OFFSET)));
 }
 
@@ -742,14 +752,19 @@ fn leave_abrupt(function: &mut FnBuilder<'_>, n: Helper, abrupt: Abrupt, helpers
 }
 
 /// [`leave_abrupt`] when an exception is pending.
-fn if_abrupt(function: &mut FnBuilder<'_>, n: Helper, abrupt: Abrupt, helpers: Helpers<'_>) {
+pub(super) fn if_abrupt(
+    function: &mut FnBuilder<'_>,
+    n: Helper,
+    abrupt: Abrupt,
+    helpers: Helpers<'_>,
+) {
     wasm!(function; GlobalGet(EXC_PENDING_GLOBAL), If(BlockType::Empty));
     leave_abrupt(function, n, abrupt, helpers);
     wasm!(function; End);
 }
 
 /// Complete the helper and return `{ value: undefined, done: true }`.
-fn finish(
+pub(super) fn finish(
     function: &mut FnBuilder<'_>,
     n: Helper,
     frame: Frame,
@@ -808,7 +823,7 @@ fn step_underlying(
 }
 
 /// Suspend the helper yielding the jsval in i64 `value`.
-fn yield_value(
+pub(super) fn yield_value(
     function: &mut FnBuilder<'_>,
     n: Helper,
     value: u32,
@@ -845,7 +860,8 @@ fn call_callback(function: &mut FnBuilder<'_>, n: Helper, frame: Frame, helpers:
 }
 
 /// Read `this` into `n.this` / `n.h`, throwing unless it is a helper object
-/// (`GeneratorValidate`'s brand check), then its state into i32 `state`:
+/// (`GeneratorValidate`'s brand check: a lazy helper, a concat or a zip
+/// helper), then its state into i32 `state`:
 /// running throws, completed returns `{ value: undefined, done: true }`.
 fn helper_receiver(
     function: &mut FnBuilder<'_>,
@@ -861,7 +877,8 @@ fn helper_receiver(
         If(BlockType::Result(ValType::I32)),
         LocalGet(n.this), I32WrapI64,
         I32Load8U(MemArg { offset: WRAP_KIND_OFFSET, align: 0, memory_index: 0 }),
-        I32Const(WRAP_KIND + 1), I32Sub, I32Const(HELPER_KINDS), I32LtU,
+        LocalTee(state), I32Const(WRAP_KIND + 1), I32Sub, I32Const(HELPER_KINDS), I32LtU,
+        LocalGet(state), I32Const(CONCAT_KIND), I32Sub, I32Const(2), I32LtU, I32Or,
         Else, I32Const(0), End,
         I32Eqz, If(BlockType::Empty),
     );
@@ -917,7 +934,11 @@ fn emit_helper_next(
         }
         wasm!(function; End);
     }
-    wasm!(function; I64Const(UNDEFINED_BITS));
+    wasm!(function; LocalGet(kind), I32Const(CONCAT_KIND), I32Eq, If(BlockType::Empty));
+    iterator_zip::next_concat(function, n, frame, strings, helpers);
+    wasm!(function; End, LocalGet(kind), I32Const(ZIP_KIND), I32Eq, If(BlockType::Empty));
+    iterator_zip::next_zip(function, n, frame, strings, helpers);
+    wasm!(function; End, I64Const(UNDEFINED_BITS));
 }
 
 /// `map`: the mapped value of the next underlying value.
@@ -1065,7 +1086,9 @@ fn next_flat_map(
     wasm!(function; End);
 }
 
-/// `%IteratorHelperPrototype%.return()`: before the first `next`, the
+/// `%IteratorHelperPrototype%.return()` (a concat or zip helper: see
+/// [`iterator_zip::return_concat`] / [`iterator_zip::return_zip`]): before
+/// the first `next`, the
 /// helper completes and its underlying iterator is closed; after a yield,
 /// the return completion resumes the closure: a `flatMap`'s open inner
 /// iterator is closed first (a throw from that closes the underlying one
@@ -1078,9 +1101,19 @@ fn emit_helper_return(
     helpers: Helpers<'_>,
 ) {
     let n = Helper::new(frame);
-    let state = frame.i32(1);
+    let (state, kind) = (frame.i32(1), frame.i32(2));
     helper_receiver(function, n, state, frame, strings, helpers);
-    wasm!(function; LocalGet(state), I32Const(SUSPENDED_START), I32Eq, If(BlockType::Empty));
+    wasm!(function;
+        LocalGet(n.h), I32Load8U(MemArg { offset: WRAP_KIND_OFFSET, align: 0, memory_index: 0 }),
+        LocalTee(kind), I32Const(CONCAT_KIND), I32Eq, If(BlockType::Empty),
+    );
+    iterator_zip::return_concat(function, n, state, frame, strings, helpers);
+    wasm!(function; End, LocalGet(kind), I32Const(ZIP_KIND), I32Eq, If(BlockType::Empty));
+    iterator_zip::return_zip(function, n, state, frame, strings, helpers);
+    wasm!(function;
+        End,
+        LocalGet(state), I32Const(SUSPENDED_START), I32Eq, If(BlockType::Empty),
+    );
     set_state(function, n, COMPLETED);
     call_protocol(function, ProtocolOp::Close, n.it, None, helpers);
     wasm!(function; Drop);

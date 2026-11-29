@@ -140,3 +140,54 @@ fn promise_keyed_try_is_error_modules_validate() {
         validate(src, true, 1);
     }
 }
+
+/// Programs that keep `Iterator.concat` / `zip` / `zipKeyed`: a dynamic key
+/// (the whole module), direct calls of all three with every mode and a
+/// `return()`, and the statics reached through a computed key.
+const ITERATOR_ZIP_PROGRAMS: [&str; 3] = [
+    "let o = {}; let k = \"a\" + \"b\"; o[k] = 1; console.log(o.ab)",
+    "const c = Iterator.concat([1], new Set([2])); console.log(c.next().value, c.return().done); \
+     console.log([...Iterator.zip([[1, 2], [3]])], [...Iterator.zip([[1], [2, 3]], { mode: 'longest', padding: [0, 9] })]); \
+     try { [...Iterator.zip([[1], []], { mode: 'strict' })] } catch (e) { console.log(e instanceof TypeError) } \
+     const z = Iterator.zipKeyed({ a: [1, 2], b: [3] }, { mode: 'longest', padding: { b: 0 } }); \
+     console.log(JSON.stringify([...z]), Iterator.zip([[1]]).return().done)",
+    "for (const m of ['concat', 'zip', 'zipKeyed']) { \
+       const it = m === 'zipKeyed' ? Iterator[m]({ x: [1] }) : m === 'zip' ? Iterator[m]([[1]]) : Iterator[m]([1]); \
+       console.log(m, JSON.stringify(it.next())) }",
+];
+
+#[test]
+fn iterator_zip_modules_validate() {
+    for src in ITERATOR_ZIP_PROGRAMS {
+        validate(src, false, 0);
+        validate(src, true, 0);
+        validate(src, true, 1);
+    }
+}
+
+/// Programs that keep `JSON.rawJSON` / `isRawJSON` (and the raw JSON arm of
+/// `__json_rep`), the `getOrInsert` / `getOrInsertComputed` methods of `Map`
+/// and `WeakMap`, and `Object.groupBy` / `Map.groupBy`: a dynamic key (the
+/// whole module) with each called by name, each called by name alone, and
+/// `JSON.stringify` with the raw JSON gate closed.
+const RAW_JSON_UPSERT_GROUP_BY_PROGRAMS: [&str; 3] = [
+    "let o = {}; let k = \"a\" + \"b\"; o[k] = 1; const w = new WeakMap(); const m = new Map(); const x = {}; \
+     console.log(o.ab, JSON.stringify([JSON.rawJSON('1'), { a: JSON.rawJSON(2) }, new Number(3), new String('s')]), \
+       JSON.isRawJSON(JSON.rawJSON(null)), m.getOrInsert(-0, 1), m.getOrInsertComputed('k', (q) => q), \
+       w.getOrInsert(x, 2), w.getOrInsertComputed({}, () => 3), Object.groupBy([1, 2, 3], (v) => v % 2), \
+       Map.groupBy('abc', (c, i) => i > 0), new Set([-0]))",
+    "const w = new WeakMap(); const m = new Map(); \
+     console.log(JSON.stringify({ r: JSON.rawJSON('\"x\"') }, null, 2), JSON.isRawJSON({}), \
+       m.getOrInsert(1, 2), m.getOrInsertComputed(2, () => 3), w.getOrInsert({}, 4), \
+       w.getOrInsertComputed({}, () => 5), Object.groupBy([1], () => 'a').a, Map.groupBy([1], () => 0).size)",
+    "console.log(JSON.stringify([new Number(1), new String('a'), { b: [true] }]), JSON.parse('\"a\"'))",
+];
+
+#[test]
+fn raw_json_upsert_group_by_modules_validate() {
+    for src in RAW_JSON_UPSERT_GROUP_BY_PROGRAMS {
+        validate(src, false, 0);
+        validate(src, true, 0);
+        validate(src, true, 1);
+    }
+}

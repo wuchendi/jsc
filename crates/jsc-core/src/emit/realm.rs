@@ -587,6 +587,10 @@ pub(super) enum Builtin {
     JsonStringify,
     /// `JSON.parse`.
     JsonParse,
+    /// `JSON.rawJSON`.
+    JsonRawJson,
+    /// `JSON.isRawJSON`.
+    JsonIsRawJson,
     /// `console.log`.
     ConsoleLog,
     /// A constructor's body (called or constructed).
@@ -724,6 +728,21 @@ pub(super) enum Builtin {
     /// A `%WeakRef.prototype%` / `%FinalizationRegistry.prototype%` method
     /// (`emit/builtins/weak.rs`).
     WeakCell(WeakCellOp),
+    /// `getOrInsert` (`computed == false`) / `getOrInsertComputed` of
+    /// `%Map.prototype%` (`emit/builtins/map_set.rs`) or, with `weak`,
+    /// `%WeakMap.prototype%` (`emit/builtins/weak.rs`).
+    MapUpsert {
+        /// `%WeakMap.prototype%` rather than `%Map.prototype%`.
+        weak: bool,
+        /// `getOrInsertComputed`: the value comes from a callback.
+        computed: bool,
+    },
+    /// `Object.groupBy` (`map == false`) / `Map.groupBy`
+    /// (`emit/builtins/object_static.rs`).
+    GroupBy {
+        /// `Map.groupBy`: zero-canonicalized keys into a `%Map%`.
+        map: bool,
+    },
     /// `Promise.prototype.then`.
     PromiseThen,
     /// `Promise.prototype.catch`.
@@ -1625,6 +1644,13 @@ pub(super) enum IteratorOp {
     HelperReturn,
     /// An eager `Iterator.prototype` helper: consumes the iterator.
     Eager(EagerKind),
+    /// `Iterator.concat(...items)`: a helper object sequencing the items.
+    Concat,
+    /// `Iterator.zip(iterables[, options])`: a helper object yielding arrays.
+    Zip,
+    /// `Iterator.zipKeyed(iterables[, options])`: a helper object yielding
+    /// null-prototype objects.
+    ZipKeyed,
 }
 
 /// The eager `Iterator.prototype` helpers (DESIGN.md §7.9).
@@ -1688,7 +1714,7 @@ impl HelperKind {
 
 impl IteratorOp {
     /// Every op, in [`Builtin::ALL`] order.
-    const ALL: [IteratorOp; 20] = [
+    const ALL: [IteratorOp; 23] = [
         Self::From,
         Self::WrapNext,
         Self::WrapReturn,
@@ -1709,6 +1735,9 @@ impl IteratorOp {
         Self::Eager(EagerKind::Some),
         Self::Eager(EagerKind::Every),
         Self::Eager(EagerKind::Find),
+        Self::Concat,
+        Self::Zip,
+        Self::ZipKeyed,
     ];
 
     /// The builtin's `name`.
@@ -1723,20 +1752,29 @@ impl IteratorOp {
             Self::TagSet => "set [Symbol.toStringTag]",
             Self::Helper(kind) => kind.name(),
             Self::Eager(kind) => kind.name(),
+            Self::Concat => "concat",
+            Self::Zip => "zip",
+            Self::ZipKeyed => "zipKeyed",
         }
     }
 
     /// The builtin's `length`.
     fn length(self) -> u32 {
         match self {
-            Self::From | Self::ConstructorSet | Self::TagSet | Self::Helper(_) => 1,
+            Self::From
+            | Self::ConstructorSet
+            | Self::TagSet
+            | Self::Helper(_)
+            | Self::Zip
+            | Self::ZipKeyed => 1,
             Self::Eager(kind) => u32::from(kind != EagerKind::ToArray),
             Self::WrapNext
             | Self::WrapReturn
             | Self::ConstructorGet
             | Self::TagGet
             | Self::HelperNext
-            | Self::HelperReturn => 0,
+            | Self::HelperReturn
+            | Self::Concat => 0,
         }
     }
 
@@ -1750,6 +1788,14 @@ impl IteratorOp {
         }
     }
 }
+
+/// The `Iterator` statics, in installation order.
+const ITERATOR_STATICS: [Builtin; 4] = [
+    Builtin::Iterator(IteratorOp::From),
+    Builtin::Iterator(IteratorOp::Concat),
+    Builtin::Iterator(IteratorOp::Zip),
+    Builtin::Iterator(IteratorOp::ZipKeyed),
+];
 
 /// The `Promise` statics, in installation order.
 const PROMISE_STATICS: [Builtin; 9] = [
@@ -2806,7 +2852,7 @@ impl StringOp {
 
 impl Builtin {
     /// Every builtin, in funcref-table (and `__fn_info`) order.
-    pub(super) const ALL: [Builtin; 547] = [
+    pub(super) const ALL: [Builtin; 558] = [
         Self::FunctionPrototype,
         Self::HasOwnProperty,
         Self::ObjectToString,
@@ -3271,6 +3317,9 @@ impl Builtin {
         Self::Iterator(IteratorOp::ALL[17]),
         Self::Iterator(IteratorOp::ALL[18]),
         Self::Iterator(IteratorOp::ALL[19]),
+        Self::Iterator(IteratorOp::ALL[20]),
+        Self::Iterator(IteratorOp::ALL[21]),
+        Self::Iterator(IteratorOp::ALL[22]),
         Self::PromiseStatic(PromiseStaticOp::Combinator(CombinatorOp::ALL[0])),
         Self::PromiseStatic(PromiseStaticOp::Combinator(CombinatorOp::ALL[1])),
         Self::PromiseStatic(PromiseStaticOp::Combinator(CombinatorOp::ALL[2])),
@@ -3433,6 +3482,26 @@ impl Builtin {
         Self::Disposal(DisposalOp::Method(DisposeLookup::ALL[2])),
         Self::Disposal(DisposalOp::IteratorDispose),
         Self::Disposal(DisposalOp::AsyncIteratorDispose),
+        Self::JsonRawJson,
+        Self::JsonIsRawJson,
+        Self::MapUpsert {
+            weak: false,
+            computed: false,
+        },
+        Self::MapUpsert {
+            weak: false,
+            computed: true,
+        },
+        Self::MapUpsert {
+            weak: true,
+            computed: false,
+        },
+        Self::MapUpsert {
+            weak: true,
+            computed: true,
+        },
+        Self::GroupBy { map: false },
+        Self::GroupBy { map: true },
         stack_builtin(false, StackOp::ALL[0]),
         stack_builtin(false, StackOp::ALL[1]),
         stack_builtin(false, StackOp::ALL[2]),
@@ -3482,6 +3551,13 @@ impl Builtin {
             Self::TypedArray(op) => op.name(),
             Self::Reflect(op) => op.name(),
             Self::RegExp(op) => op.name(),
+            Self::JsonRawJson => "rawJSON",
+            Self::JsonIsRawJson => "isRawJSON",
+            Self::MapUpsert {
+                computed: false, ..
+            } => "getOrInsert",
+            Self::MapUpsert { computed: true, .. } => "getOrInsertComputed",
+            Self::GroupBy { .. } => "groupBy",
             method => method.method_name(),
         }
     }
@@ -3667,6 +3743,8 @@ impl Builtin {
             | Self::ArrayCopy(ArrayCopyOp::With | ArrayCopyOp::ToSpliced)
             | Self::CollectionOp { op: MapOp::Set, .. }
             | Self::WeakOp { op: MapOp::Set, .. }
+            | Self::MapUpsert { .. }
+            | Self::GroupBy { .. }
             | Self::WeakCell(WeakCellOp::Register)
             | Self::PromiseThen
             | Self::DefineAccessor { .. }
@@ -3737,7 +3815,10 @@ impl Builtin {
             Self::CollectionOp { set, .. } | Self::CollectionForEach { set } => {
                 Some(collection(set))
             }
-            Self::WeakOp { set: false, .. } => Some(BuiltinCtor::WeakMap),
+            Self::WeakOp { set: false, .. } | Self::MapUpsert { weak: true, .. } => {
+                Some(BuiltinCtor::WeakMap)
+            }
+            Self::MapUpsert { weak: false, .. } => Some(BuiltinCtor::Map),
             Self::WeakOp { set: true, .. } => Some(BuiltinCtor::WeakSet),
             Self::WeakCell(WeakCellOp::Deref) => Some(BuiltinCtor::WeakRef),
             Self::WeakCell(_) => Some(BuiltinCtor::FinalizationRegistry),
@@ -4350,7 +4431,10 @@ pub(super) fn registry() -> Vec<Entry> {
     for builtin in Builtin::ALL {
         let namespace = match builtin {
             Builtin::Math(_) | Builtin::MathSumPrecise => Intrinsic::Math,
-            Builtin::JsonStringify | Builtin::JsonParse => Intrinsic::Json,
+            Builtin::JsonStringify
+            | Builtin::JsonParse
+            | Builtin::JsonRawJson
+            | Builtin::JsonIsRawJson => Intrinsic::Json,
             Builtin::ConsoleLog => Intrinsic::Console,
             _ => continue,
         };
@@ -4388,12 +4472,13 @@ fn ctor_statics(ctor: BuiltinCtor) -> &'static [Builtin] {
         ],
         BuiltinCtor::Promise => &PROMISE_STATICS,
         BuiltinCtor::Error(ErrorKind::Error) => &[Builtin::ErrorIsError],
+        BuiltinCtor::Map => &[Builtin::GroupBy { map: true }],
         BuiltinCtor::Date => &[
             Builtin::DateNow,
             Builtin::DateBody(DateBodyOp::Utc),
             Builtin::DateBody(DateBodyOp::Parse),
         ],
-        BuiltinCtor::Iterator => &[Builtin::Iterator(IteratorOp::From)],
+        BuiltinCtor::Iterator => &ITERATOR_STATICS,
         BuiltinCtor::Symbol => &[
             Builtin::Symbol(SymbolOp::For),
             Builtin::Symbol(SymbolOp::KeyFor),
@@ -5080,7 +5165,7 @@ fn bigint_entries(entries: &mut Vec<Entry>) {
 }
 
 /// The statics of `Object`, in slot order.
-const OBJECT_STATICS: [Builtin; 22] = [
+const OBJECT_STATICS: [Builtin; 23] = [
     Builtin::ObjectStatic(ObjectBuiltinOp::Keys),
     Builtin::ObjectStatic(ObjectBuiltinOp::Values),
     Builtin::ObjectStatic(ObjectBuiltinOp::Entries),
@@ -5103,6 +5188,7 @@ const OBJECT_STATICS: [Builtin; 22] = [
     Builtin::ObjectReflect(ReflectOp::ALL[16]),
     Builtin::ObjectReflect(ReflectOp::ALL[17]),
     Builtin::ObjectReflect(ReflectOp::ALL[18]),
+    Builtin::GroupBy { map: false },
 ];
 
 /// The builtin method `intrinsic.key` of the registry, if any.

@@ -36,6 +36,7 @@ mod generator;
 mod global;
 mod iter;
 mod iterator;
+mod iterator_zip;
 mod json;
 mod map_set;
 mod namespace;
@@ -375,6 +376,7 @@ pub(super) fn strings(binary: bool, bigints: bool) -> impl Iterator<Item = &'sta
         .chain(iter::strings())
         .chain(async_iter::strings())
         .chain(iterator::STRINGS)
+        .chain(iterator_zip::STRINGS)
         .chain(binary_families)
         .chain(proxy_strings())
         .chain(bigints.then_some(bigint::STRINGS).into_iter().flatten())
@@ -438,6 +440,38 @@ fn gated_off(builtin: Builtin, helpers: Helpers<'_>) -> bool {
     }
 }
 
+/// The `Array` static and `%Array.prototype%` variants, the pattern
+/// [`emit_builtin_body`] routes to [`emit_array_family`].
+macro_rules! array_family {
+    () => {
+        Builtin::ArrayPush
+            | Builtin::ArrayPop
+            | Builtin::ArrayHof(_)
+            | Builtin::ArrayIndexOf
+            | Builtin::ArrayIncludes
+            | Builtin::ArrayJoin
+            | Builtin::ArraySlice
+            | Builtin::ArrayToString
+            | Builtin::ArrayToLocaleString
+            | Builtin::ArrayOf
+            | Builtin::ArrayFrom
+            | Builtin::ArrayAt
+            | Builtin::ArrayFind(_)
+            | Builtin::ArrayReduceRight
+            | Builtin::ArrayLastIndexOf
+            | Builtin::ArrayConcat
+            | Builtin::ArrayFlat { .. }
+            | Builtin::ArraySplice
+            | Builtin::ArraySort
+            | Builtin::ArrayReverse
+            | Builtin::ArrayShift
+            | Builtin::ArrayUnshift
+            | Builtin::ArrayFill
+            | Builtin::ArrayCopyWithin
+            | Builtin::ArrayCopy(_)
+    };
+}
+
 /// Emit the instructions of `builtin` into `f`, its frame's builder.
 fn emit_builtin_body(
     builtin: Builtin,
@@ -464,31 +498,7 @@ fn emit_builtin_body(
         | Builtin::BoundCall
         | Builtin::ThrowTypeError
         | Builtin::MethodCall => emit_function_family(builtin, f, frame, strings, helpers),
-        Builtin::ArrayPush
-        | Builtin::ArrayPop
-        | Builtin::ArrayHof(_)
-        | Builtin::ArrayIndexOf
-        | Builtin::ArrayIncludes
-        | Builtin::ArrayJoin
-        | Builtin::ArraySlice
-        | Builtin::ArrayToString
-        | Builtin::ArrayToLocaleString
-        | Builtin::ArrayOf
-        | Builtin::ArrayFrom
-        | Builtin::ArrayAt
-        | Builtin::ArrayFind(_)
-        | Builtin::ArrayReduceRight
-        | Builtin::ArrayLastIndexOf
-        | Builtin::ArrayConcat
-        | Builtin::ArrayFlat { .. }
-        | Builtin::ArraySplice
-        | Builtin::ArraySort
-        | Builtin::ArrayReverse
-        | Builtin::ArrayShift
-        | Builtin::ArrayUnshift
-        | Builtin::ArrayFill
-        | Builtin::ArrayCopyWithin
-        | Builtin::ArrayCopy(_) => emit_array_family(builtin, f, frame, strings, helpers),
+        array_family!() => emit_array_family(builtin, f, frame, strings, helpers),
         Builtin::StringMethod(_)
         | Builtin::StringToString
         | Builtin::StringValueOf
@@ -543,19 +553,46 @@ fn emit_builtin_body(
         | Builtin::ObjectStatic(_)
         | Builtin::IsArray
         | Builtin::DateNow => emit_fragment(builtin, f, frame, strings, helpers),
-        // `WeakOp`, `WeakCell`, `ArrayBuffer`, `DataView`, `TypedArray`, `Proxy`,
-        // `Reflect`, `Base64`, `RegExp`, `Disposal`, `Uri`, `SetMethod`,
-        // `Error.prototype.toString`, `Error.isError`.
-        _ => emit_handle_family(builtin, f, frame, strings, helpers),
+        Builtin::ErrorToString
+        | Builtin::ErrorIsError
+        | Builtin::ArrayBuffer(_)
+        | Builtin::DataView(_)
+        | Builtin::TypedArray(_)
+        | Builtin::Proxy(_)
+        | Builtin::Reflect(_)
+        | Builtin::Base64(_)
+        | Builtin::RegExp(_)
+        | Builtin::Uri(_)
+        | Builtin::SetMethod(_)
+        | Builtin::Disposal(_)
+        | Builtin::JsonRawJson
+        | Builtin::JsonIsRawJson
+        | Builtin::MapUpsert { .. }
+        | Builtin::GroupBy { .. } => emit_handle_family(builtin, f, frame, strings, helpers),
     }
 }
 
-/// Emit the body of a weak-collection ([`weak::emit`]), `ArrayBuffer`
-/// ([`array_buffer::emit`]), `DataView` ([`data_view::emit`]), typed-array
-/// ([`typed_array::emit`]) or `Proxy` ([`proxy::emit`]) builtin into `f`
-/// (the families with a type byte of their own), a `Reflect` function
-/// ([`reflect::emit`]), a `Set` set method ([`set_methods::emit`]), or an
-/// `Error` method ([`error::emit`]).
+/// The body of a builtin a family dispatch received although
+/// [`emit_builtin_body`] routes it elsewhere: an `unreachable` trap (valid
+/// wasm under any result type), never an empty body. [`emit_builtin_body`]
+/// matches every [`Builtin`] variant without a wildcard, so a new variant
+/// cannot compile without a route; this arm only catches a route that
+/// names the wrong family.
+fn misrouted(f: &mut FnBuilder<'_>) {
+    wasm!(f; Unreachable);
+}
+
+/// Emit the body of an `ArrayBuffer` ([`array_buffer::emit`]), `DataView`
+/// ([`data_view::emit`]), typed-array ([`typed_array::emit`]) or `Proxy`
+/// ([`proxy::emit`]) builtin into `f` (the families with a type byte of
+/// their own), a `Reflect` function ([`reflect::emit`]), a base64 / hex
+/// method ([`base64::emit`]), a `RegExp` builtin ([`regexp::emit`]), a URI
+/// function ([`uri::emit`]), a `Set` set method ([`set_methods::emit`]), an
+/// `Error` method ([`error::emit`]), a disposal builtin
+/// ([`disposal::emit`]), `JSON.rawJSON` / `isRawJSON` ([`json`]), a
+/// `getOrInsert(Computed)` ([`map_set::emit_upsert`], [`weak::emit_upsert`])
+/// or a `groupBy` ([`object_static::emit_group_by`]) (the variants
+/// [`emit_builtin_body`] routes here).
 fn emit_handle_family(
     builtin: Builtin,
     f: &mut FnBuilder<'_>,
@@ -580,7 +617,18 @@ fn emit_handle_family(
         Builtin::Uri(op) => uri::emit(op, f, frame, strings, helpers),
         Builtin::SetMethod(op) => set_methods::emit(op, f, frame, strings, helpers),
         Builtin::Disposal(op) => disposal::emit(op, f, frame, strings, helpers),
-        _ => weak::emit(builtin, f, frame, strings, helpers),
+        Builtin::JsonRawJson => json::emit_raw_json(f, frame, strings, helpers),
+        Builtin::JsonIsRawJson => json::emit_is_raw_json(f, frame),
+        Builtin::MapUpsert {
+            weak: false,
+            computed,
+        } => map_set::emit_upsert(computed, f, frame, strings, helpers),
+        Builtin::MapUpsert {
+            weak: true,
+            computed,
+        } => weak::emit_upsert(computed, f, frame, strings, helpers),
+        Builtin::GroupBy { map } => object_static::emit_group_by(map, f, frame, strings, helpers),
+        _ => misrouted(f),
     }
 }
 
@@ -641,8 +689,7 @@ fn emit_prim(
     match builtin {
         Builtin::Symbol(op) => symbol::emit(op, f, frame, strings, helpers),
         Builtin::BigInt(op) => bigint::emit(op, f, frame, strings, helpers),
-        // Only the variants `emit_builtin` routes here reach this match.
-        _ => {}
+        _ => misrouted(f),
     }
 }
 
@@ -664,8 +711,7 @@ fn emit_string_family(
             string::emit_from_char_code(code_point, f, frame, strings, helpers);
         }
         Builtin::StringRaw => string::emit_raw(f, frame, strings, helpers),
-        // Only the variants `emit_builtin` routes here reach this match.
-        _ => {}
+        _ => misrouted(f),
     }
 }
 
@@ -734,8 +780,7 @@ fn emit_object_family(
             generator::emit_async_reaction(reaction, f, frame, strings, helpers);
         }
         Builtin::Species(op) => promise::emit_species(op, f, frame, strings, helpers),
-        // Only the variants `emit_builtin` routes here reach this match.
-        _ => {}
+        _ => misrouted(f),
     }
 }
 
@@ -758,7 +803,7 @@ fn emit_function_family(
         Builtin::BoundCall => function::emit_bound_call(f, frame, strings, helpers),
         Builtin::ThrowTypeError => function::emit_throw_type_error(f, frame, strings, helpers),
         Builtin::MethodCall => function::emit_method_call(f, frame, strings, helpers),
-        _ => {}
+        _ => misrouted(f),
     }
 }
 
@@ -806,8 +851,7 @@ fn emit_array_family(
         Builtin::ArrayCopy(ArrayCopyOp::ToSpliced) => {
             array::emit_to_spliced(f, frame, strings, helpers);
         }
-        // Only the variants `emit_builtin` routes here reach this match.
-        _ => {}
+        _ => misrouted(f),
     }
 }
 
@@ -844,8 +888,7 @@ fn emit_number_family(
         Builtin::BooleanToString => number::emit_boolean(false, f, frame, strings, helpers),
         Builtin::BooleanValueOf => number::emit_boolean(true, f, frame, strings, helpers),
         Builtin::MathSumPrecise => number::emit_sum_precise(f, frame, strings, helpers),
-        // Only the variants `emit_builtin` routes here reach this match.
-        _ => {}
+        _ => misrouted(f),
     }
 }
 

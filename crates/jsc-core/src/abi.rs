@@ -98,7 +98,7 @@ pub(crate) const HEADER_GC_OFFSET: u32 = 1;
 
 /// Header byte 2: the per-kind `flags` byte, `0` by default: a string's
 /// [`STR_FLAG_INTERNED`] / [`STR_FLAG_ARRAY_INDEX`] / [`STR_FLAG_TWO_BYTE`], an object-family block's
-/// [`OBJ_FLAG_NOT_EXTENSIBLE`], a function's [`FUNC_FLAG_LAZY`] /
+/// [`OBJ_FLAG_NOT_EXTENSIBLE`] (and a raw JSON object's [`OBJ_FLAG_RAW_JSON`]), a function's [`FUNC_FLAG_LAZY`] /
 /// [`FUNC_FLAG_CONSTRUCTOR`] / [`FUNC_FLAG_CLASS_CTOR`], a symbol's
 /// [`SYMBOL_FLAG_REGISTERED`].
 pub(crate) const HEADER_FLAGS_OFFSET: u32 = 2;
@@ -223,6 +223,11 @@ pub(crate) const OBJ_PROPS_OFFSET: u32 = HEADER_SIZE;
 /// Object-family header `flags` bit (byte [`HEADER_FLAGS_OFFSET`]): the object
 /// is not extensible, so adding an own property throws a `TypeError`.
 pub(crate) const OBJ_FLAG_NOT_EXTENSIBLE: u8 = 1;
+
+/// [`TYPE_OBJECT`] header `flags` bit (byte [`HEADER_FLAGS_OFFSET`]): a raw
+/// JSON object (`[[IsRawJSON]]`), made only by `JSON.rawJSON`: frozen, `proto`
+/// `null`, its one own property `rawJSON` in table entry 0.
+pub(crate) const OBJ_FLAG_RAW_JSON: u8 = 2;
 
 /// Byte offset of the object-family prefix's `proto: i64` jsval slot (a heap
 /// pointer or [`NULL`]), 8-byte aligned. Ordinary objects are created with

@@ -4,7 +4,7 @@
 //! value).
 
 mod common;
-use common::{assert_output, assert_string};
+use common::{assert_output, assert_same_under_gc_stress, assert_string};
 
 /// `src` written against `JSON` in each call shape: inline, guarded (an
 /// escaping `JSON`), and through a `JSON` value.
@@ -202,5 +202,189 @@ fn replacer_and_reviver_get_the_value_past_a_small_arity() {
          const b = ['{\"a\":1,\"b\":[2]}', keep];
          console.log(JSON.stringify(JSON.parse(...b)));",
         "{\"x\":1,\"y\":[true]}\n{\"a\":1,\"b\":[2]}\n",
+    );
+}
+
+/// `n(f)` runs `f` and yields `ok` or the name of the error it throws.
+const NAMED: &str = "function n(f) { try { f(); return 'ok' } catch (e) { return e.name } } ";
+
+#[test]
+fn parse_rejects_raw_control_units_in_strings() {
+    // Every code unit U+0000..U+001F, raw inside a string value and inside a
+    // property name, is a SyntaxError; escaped it parses.
+    let src = format!(
+        "{NAMED} const out = []; for (let i = 0; i < 32; i++) {{ const c = String.fromCharCode(i); \
+         out.push(n(() => JSON.parse('\"' + c + '\"')) + n(() => JSON.parse('{{\"' + c + '\":1}}'))) }} \
+         const e = '\\\\u' + '0001'; \
+         out.push(JSON.parse('\"' + e + '\"').charCodeAt(0), n(() => JSON.parse('\"a' + String.fromCharCode(31) + 'b\"')), \
+           JSON.parse('\"' + String.fromCharCode(32) + '\"').length, JSON.parse('\"' + String.fromCharCode(127) + '\"').length); \
+         out.join()"
+    );
+    let mut expected = vec!["SyntaxErrorSyntaxError"; 32].join(",");
+    expected.push_str(",1,SyntaxError,1,1");
+    for shape in shapes(&src) {
+        assert_string(&shape, &expected);
+    }
+}
+
+#[test]
+fn raw_json_object_is_frozen_with_a_null_prototype() {
+    for shape in shapes(
+        "const r = JSON.rawJSON(1); const d = Object.getOwnPropertyDescriptor(r, 'rawJSON'); \
+         [Object.getPrototypeOf(r) === null, Object.isFrozen(r), Object.isExtensible(r), \
+          Object.getOwnPropertyNames(r).join(), Object.getOwnPropertySymbols(r).length, \
+          typeof r.rawJSON, r.rawJSON, d.writable, d.enumerable, d.configurable, \
+          JSON.rawJSON(null).rawJSON, JSON.rawJSON(true).rawJSON, JSON.rawJSON('\"foo\"').rawJSON, \
+          JSON.rawJSON(1.1e1).rawJSON, JSON.rawJSON(-1.5).rawJSON].join()",
+    ) {
+        assert_string(
+            &shape,
+            "true,true,false,rawJSON,0,string,1,false,true,false,null,true,\"foo\",11,-1.5",
+        );
+    }
+}
+
+#[test]
+fn raw_json_rejects_whitespace_empty_and_non_primitive_text() {
+    for shape in shapes(&format!(
+        "{NAMED} [n(() => JSON.rawJSON('')), n(() => JSON.rawJSON(' 1')), n(() => JSON.rawJSON('1 ')), \
+         n(() => JSON.rawJSON(String.fromCharCode(9) + '1')), n(() => JSON.rawJSON('1' + String.fromCharCode(10))), \
+         n(() => JSON.rawJSON(String.fromCharCode(13) + '1')), n(() => JSON.rawJSON('{{}}')), \
+         n(() => JSON.rawJSON('[]')), n(() => JSON.rawJSON('[1]')), n(() => JSON.rawJSON('1 2')), \
+         n(() => JSON.rawJSON('abc')), n(() => JSON.rawJSON('\"a')), n(() => JSON.rawJSON(undefined)), \
+         n(() => JSON.rawJSON({{}})), n(() => JSON.rawJSON([])), n(() => JSON.rawJSON(Symbol('1'))), \
+         n(() => JSON.rawJSON('1' + String.fromCharCode(32) + '2')), n(() => JSON.rawJSON('-0'))].join()"
+    )) {
+        assert_string(
+            &shape,
+            "SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,\
+             SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,\
+             SyntaxError,TypeError,SyntaxError,ok",
+        );
+    }
+}
+
+#[test]
+fn raw_json_rejects_a_raw_control_unit_in_a_string() {
+    assert_string(
+        &format!("{NAMED} n(() => JSON.rawJSON('\"' + String.fromCharCode(1) + '\"'))"),
+        "SyntaxError",
+    );
+}
+
+#[test]
+fn is_raw_json_tests_the_marker() {
+    for shape in shapes(
+        "[1, 1.1, null, false, true, '123'].map((v) => JSON.isRawJSON(v) + '/' + JSON.isRawJSON(JSON.rawJSON(v))).join() \
+         + ',' + [undefined, Symbol('1'), [], {}, { rawJSON: '1' }, \
+           Object.freeze(Object.assign(Object.create(null), { rawJSON: '1' }))].map((v) => JSON.isRawJSON(v)).join() \
+         + ',' + JSON.isRawJSON()",
+    ) {
+        assert_string(
+            &shape,
+            "false/true,false/true,false/true,false/true,false/true,false/true,false,false,false,false,false,false,false",
+        );
+    }
+}
+
+#[test]
+fn stringify_emits_raw_json_text_at_every_position() {
+    for (src, expected) in [
+        ("JSON.stringify(JSON.rawJSON(1.10))", "1.1"),
+        ("JSON.stringify(JSON.rawJSON('1e1000'))", "1e1000"),
+        ("JSON.stringify(JSON.rawJSON('\"foo\"'))", "\"foo\""),
+        ("JSON.stringify({ 42: JSON.rawJSON(37) })", "{\"42\":37}"),
+        (
+            "JSON.stringify({ x: { x: JSON.rawJSON(1), y: JSON.rawJSON(2) } })",
+            "{\"x\":{\"x\":1,\"y\":2}}",
+        ),
+        (
+            "JSON.stringify([JSON.rawJSON('\"1\"'), JSON.rawJSON(true), JSON.rawJSON(null), JSON.rawJSON(false)])",
+            "[\"1\",true,null,false]",
+        ),
+        (
+            "JSON.stringify([{ x: JSON.rawJSON(1), y: JSON.rawJSON(1) }])",
+            "[{\"x\":1,\"y\":1}]",
+        ),
+        (
+            "JSON.stringify({ a: 1, b: 2 }, (k, v) => k === 'a' ? JSON.rawJSON('99999999999999999999') : v)",
+            "{\"a\":99999999999999999999,\"b\":2}",
+        ),
+        (
+            "JSON.stringify({ a: { toJSON() { return JSON.rawJSON('7') } } })",
+            "{\"a\":7}",
+        ),
+        (
+            "JSON.stringify({ a: JSON.rawJSON(1), b: 2 }, ['a'])",
+            "{\"a\":1}",
+        ),
+        (
+            "JSON.stringify([JSON.rawJSON(1)], null, 1).split(String.fromCharCode(10)).join('|')",
+            "[| 1|]",
+        ),
+    ] {
+        for shape in shapes(src) {
+            assert_string(&shape, expected);
+        }
+    }
+}
+
+#[test]
+fn stringify_raw_json_reached_by_a_computed_key() {
+    // The raw JSON gate opens on a run-time key too.
+    assert_string(
+        "const k = 'raw' + 'JSON'; JSON.stringify([JSON[k](7), JSON['is' + 'RawJSON'](JSON[k](1))])",
+        "[7,true]",
+    );
+}
+
+#[test]
+fn stringify_converts_number_and_string_wrappers_observably() {
+    for (src, expected) in [
+        ("JSON.stringify(new Number(8.5))", "8.5"),
+        ("JSON.stringify(new String('str'))", "\"str\""),
+        (
+            "const r = (k, v) => { if (v === 'str') { const x = new Number(42); \
+             x.toString = () => { throw new Error('no') }; x.valueOf = () => 2; return x } return v }; \
+             JSON.stringify(['str'], r)",
+            "[2]",
+        ),
+        (
+            "JSON.stringify({ key: { toJSON() { const s = new String('str'); \
+             s.toString = () => 'toString'; s.valueOf = () => { throw new Error('no') }; return s } } })",
+            "{\"key\":\"toString\"}",
+        ),
+        (
+            "const n = new Number(1); n.valueOf = () => 5; const s = new String('a'); s.toString = () => 'b'; \
+             JSON.stringify({ n, s, l: [n, s] })",
+            "{\"n\":5,\"s\":\"b\",\"l\":[5,\"b\"]}",
+        ),
+        (
+            "let r = 'none'; try { const n = new Number(1); n.valueOf = () => { throw new RangeError('v') }; \
+             JSON.stringify([n]) } catch (e) { r = e.name + ' ' + e.message } r",
+            "RangeError v",
+        ),
+        (
+            "let r = 'none'; try { const s = new String('a'); s.toString = () => { throw new RangeError('s') }; \
+             JSON.stringify({ s }) } catch (e) { r = e.name + ' ' + e.message } r",
+            "RangeError s",
+        ),
+        (
+            "JSON.stringify([new Boolean(false), Object(true)])",
+            "[false,true]",
+        ),
+    ] {
+        for shape in shapes(src) {
+            assert_string(&shape, expected);
+        }
+    }
+}
+
+#[test]
+fn raw_json_under_gc_stress() {
+    assert_same_under_gc_stress(
+        "const a = []; for (let i = 0; i < 50; i++) a.push(JSON.rawJSON(String(i))); \
+         console.log(JSON.stringify(a).length, JSON.isRawJSON(a[49]), a[49].rawJSON)",
+        "141 true 49\n",
     );
 }

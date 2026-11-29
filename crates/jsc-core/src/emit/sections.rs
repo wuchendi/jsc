@@ -126,6 +126,7 @@ pub(super) fn build_type_and_function_sections<'a>(
             || program_has_regexp(program)
             || (has_binary && program_has_bigint(program)),
         dirty_tracking: program_tests_dirty_bits(program),
+        raw_json_gate: raw_json_gate(program),
         binary: if has_binary {
             BinaryData::Reachable
         } else {
@@ -135,11 +136,7 @@ pub(super) fn build_type_and_function_sections<'a>(
         reflect_gate: reflect_gate(program),
         bigint_gate: bigint_gate(program),
         regexp_gate: regexp_gate(program),
-        disposal_gate: if program_has_disposal(program) {
-            DisposalGate::Open
-        } else {
-            DisposalGate::Closed
-        },
+        disposal_gate: disposal_gate(program),
         unicode: layout.unicode,
         fn_info: layout.info,
     };
@@ -1714,7 +1711,10 @@ fn program_has_accessors(program: &IrProgram) -> bool {
         .chain(&BINARY_NAMES)
         .any(|name| s == name)
             // A set method reads `size` (the `%Set.prototype%` / `%Map.prototype%`
-            // getter, a user getter) off its argument (DESIGN.md §6.4).
+            // getter, a user getter) off its argument (DESIGN.md §6.4). The
+            // `Iterator` statics (`concat`, `zip`, `zipKeyed`) need no name:
+            // they are reachable only through `%Iterator%`, which the
+            // `Iterator` arms above already gate on.
             || realm::SetMethodOp::ALL.iter().any(|op| s == op.name())
         }
         IrNode::Index { index: key, .. }
@@ -1725,6 +1725,46 @@ fn program_has_accessors(program: &IrProgram) -> bool {
         | IrNode::MethodCallUser { key, .. } => computed(key),
         _ => false,
     })
+}
+
+/// Whether the program can call `JSON.rawJSON`, the only maker of a raw JSON
+/// object (DESIGN.md §6.4 "Raw JSON gate"): it names `rawJSON` as a member
+/// or property key or a string literal, can create a proxy (whose traps can
+/// list the non-enumerable `JSON.rawJSON` to a `JSON.stringify` replacer), or
+/// meets a condition that leaves the module whole ([`shake::dynamic_key`],
+/// [`shake::runtime_key`], [`holds_global`]) other than a `JSON.stringify`
+/// itself: without a proxy, its property list and replacer only see
+/// enumerable properties, which no builtin is.
+fn program_has_raw_json(program: &IrProgram) -> bool {
+    let (reflect, proxies) = (program_has_reflect(program), program_has_proxies(program));
+    proxies
+        || program_any(program, |n| match n {
+            IrNode::Str(s) => {
+                s == "rawJSON" || (s != "stringify" && shake::runtime_key(n, reflect, proxies))
+            }
+            IrNode::JsonStringify { .. } => false,
+            n => {
+                shake::dynamic_key(n) || shake::runtime_key(n, reflect, proxies) || holds_global(n)
+            }
+        })
+}
+
+/// The [`DisposalGate`] of `program` ([`program_has_disposal`]).
+fn disposal_gate(program: &IrProgram) -> DisposalGate {
+    if program_has_disposal(program) {
+        DisposalGate::Open
+    } else {
+        DisposalGate::Closed
+    }
+}
+
+/// The [`RawJsonGate`] of `program` ([`program_has_raw_json`]).
+fn raw_json_gate(program: &IrProgram) -> RawJsonGate {
+    if program_has_raw_json(program) {
+        RawJsonGate::Open
+    } else {
+        RawJsonGate::Closed
+    }
 }
 
 /// The globals of the binary-data constructors (DESIGN.md §6.4).

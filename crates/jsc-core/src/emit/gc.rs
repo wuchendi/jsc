@@ -1289,8 +1289,10 @@ const ITER_ITERATED_OFFSET: u32 = abi::OBJ_PREFIX_SIZE;
 const ITER_KIND_OFFSET: u32 = abi::OBJ_PREFIX_SIZE + 12;
 /// The first `kind` with the wrapped record `[[Iterator]]` @32 /
 /// `[[NextMethod]]` @40: the `Iterator.from` wrapper (`16`), the lazy
-/// helpers (`17..=21`, `emit/builtins/iterator.rs`) and the async-from-sync
-/// iterator (`32`, `emit/builtins/async_iter.rs`); the `RegExp` String
+/// helpers (`17..=21`, `emit/builtins/iterator.rs`), the concat and zip
+/// helpers (`23`, `24`, `emit/builtins/iterator_zip.rs`, whose references
+/// are all at `@16` / `@32` / `@40`) and the async-from-sync iterator (`32`,
+/// `emit/builtins/async_iter.rs`); the `RegExp` String
 /// Iterator (`22`, `emit/builtins/regexp_symbols.rs`) keeps
 /// `[[IteratingRegExp]]` @16, `[[IteratedString]]` @32 and `undefined` @40
 /// under the same rule.
