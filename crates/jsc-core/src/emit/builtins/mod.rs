@@ -50,6 +50,7 @@ mod string;
 mod symbol;
 mod typed_array;
 mod typed_array_methods;
+mod uri;
 mod weak;
 
 use crate::emit::realm::{ArrayCopyOp, DateBodyOp, DateSetOp, TypedArrayOp};
@@ -373,6 +374,7 @@ pub(super) fn strings(binary: bool, bigints: bool) -> impl Iterator<Item = &'sta
         .chain(proxy_strings())
         .chain(bigints.then_some(bigint::STRINGS).into_iter().flatten())
         .chain(base64)
+        .chain(uri::strings())
         .chain([TYPE_ERROR_STACK_PREFIX])
 }
 
@@ -535,7 +537,7 @@ fn emit_builtin_body(
         | Builtin::IsArray
         | Builtin::DateNow => emit_fragment(builtin, f, frame, strings, helpers),
         // `WeakOp`, `WeakCell`, `ArrayBuffer`, `DataView`, `TypedArray`, `Proxy`,
-        // `Reflect`, `Base64`.
+        // `Reflect`, `Base64`, `Uri`.
         _ => emit_handle_family(builtin, f, frame, strings, helpers),
     }
 }
@@ -563,6 +565,7 @@ fn emit_handle_family(
         Builtin::Reflect(op) => reflect::emit(op, f, frame, strings, helpers),
         Builtin::Base64(op) => base64::emit(op, f, frame, strings, helpers),
         Builtin::RegExp(op) => regexp::emit(op, f, frame, strings, helpers),
+        Builtin::Uri(op) => uri::emit(op, f, frame, strings, helpers),
         _ => weak::emit(builtin, f, frame, strings, helpers),
     }
 }
