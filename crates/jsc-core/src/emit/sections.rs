@@ -521,7 +521,11 @@ pub(super) fn collect_strings(program: &IrProgram) -> (StrOffsets, i32) {
         ))
         .chain(
             program_has_regexp(program)
-                .then(|| regexp::strings().chain(builtins::regexp_strings()))
+                .then(|| {
+                    regexp::strings()
+                        .chain(builtins::regexp_strings())
+                        .chain([builtins::TAG_REGEXP])
+                })
                 .into_iter()
                 .flatten(),
         );
