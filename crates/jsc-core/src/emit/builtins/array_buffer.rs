@@ -389,8 +389,7 @@ pub(super) fn emit(
             emit_transfer(op, false, f, frame, strings, helpers);
         }
         Builtin::ArrayBuffer(op) => emit_getter(op, f, frame, strings, helpers),
-        // Only the variants `emit_builtin` routes here reach this match.
-        _ => {}
+        _ => misrouted(f),
     }
 }
 
