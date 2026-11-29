@@ -57,8 +57,15 @@ fn flags_bits_and_validation() {
     }
     err("a", "gg", S::InvalidFlags);
     err("(", "x", S::InvalidFlags);
-    err("a", "d", S::UnsupportedHasIndices);
-    err("a", "dg", S::UnsupportedHasIndices);
+    ok("a", "d");
+    ok("(?<x>a)", "dg");
+    assert_eq!(
+        run("(a)", "d"),
+        Ok(PatternInfo {
+            flags: FLAG_D,
+            captures: 1,
+        })
+    );
     err("(", "d", S::UnterminatedGroup);
     ok("a", "gimsy");
 }
@@ -515,8 +522,9 @@ fn regular_expression_modifiers() {
         "(?i:a)+",
         "(?i:(?-i:a))",
     ] {
-        err(p, "", S::UnsupportedModifiers);
-        err(p, "u", S::UnsupportedModifiers);
+        ok(p, "");
+        ok(p, "u");
+        ok(p, "dgimsuy");
         err(p, "v", S::UnsupportedUnicodeSets);
     }
     for p in ["(?ii:a)", "(?imi:a)", "(?-ii:a)", "(?-imsi:a)", "(?ii-:a)"] {
@@ -709,7 +717,7 @@ fn reason_table_is_stable() {
         "Invalid flags supplied to RegExp constructor 'gg'"
     );
     assert_eq!(
-        S::UnsupportedModifiers.render("(?i:a)", ""),
-        "regular expression /(?i:a)/: modifiers are not supported yet"
+        S::UnsupportedUnicodeSets.render("a", "v"),
+        "regular expression /a/v: the v flag (unicodeSets) is not supported yet"
     );
 }

@@ -1610,47 +1610,47 @@ duplicate-group-name	v	(?<a>x)(?=(?<a>y))
 duplicate-group-name		(?<a>x)(?<b>y)(?<a>z)
 duplicate-group-name	u	(?<a>x)(?<b>y)(?<a>z)
 duplicate-group-name	v	(?<a>x)(?<b>y)(?<a>z)
-unsupported-modifiers		(?i:a)
-unsupported-modifiers	u	(?i:a)
+ok		(?i:a)
+ok	u	(?i:a)
 unsupported-flag-v	v	(?i:a)
-unsupported-modifiers		(?m:a)
-unsupported-modifiers	u	(?m:a)
+ok		(?m:a)
+ok	u	(?m:a)
 unsupported-flag-v	v	(?m:a)
-unsupported-modifiers		(?s:a)
-unsupported-modifiers	u	(?s:a)
+ok		(?s:a)
+ok	u	(?s:a)
 unsupported-flag-v	v	(?s:a)
-unsupported-modifiers		(?ims:a)
-unsupported-modifiers	u	(?ims:a)
+ok		(?ims:a)
+ok	u	(?ims:a)
 unsupported-flag-v	v	(?ims:a)
-unsupported-modifiers		(?i-m:a)
-unsupported-modifiers	u	(?i-m:a)
+ok		(?i-m:a)
+ok	u	(?i-m:a)
 unsupported-flag-v	v	(?i-m:a)
-unsupported-modifiers		(?-i:a)
-unsupported-modifiers	u	(?-i:a)
+ok		(?-i:a)
+ok	u	(?-i:a)
 unsupported-flag-v	v	(?-i:a)
-unsupported-modifiers		(?-ims:a)
-unsupported-modifiers	u	(?-ims:a)
+ok		(?-ims:a)
+ok	u	(?-ims:a)
 unsupported-flag-v	v	(?-ims:a)
-unsupported-modifiers		(?im-s:a)
-unsupported-modifiers	u	(?im-s:a)
+ok		(?im-s:a)
+ok	u	(?im-s:a)
 unsupported-flag-v	v	(?im-s:a)
-unsupported-modifiers		(?i-:a)
-unsupported-modifiers	u	(?i-:a)
+ok		(?i-:a)
+ok	u	(?i-:a)
 unsupported-flag-v	v	(?i-:a)
-unsupported-modifiers		(?i:a)+
-unsupported-modifiers	u	(?i:a)+
+ok		(?i:a)+
+ok	u	(?i:a)+
 unsupported-flag-v	v	(?i:a)+
-unsupported-modifiers		(?i:(?-i:a))
-unsupported-modifiers	u	(?i:(?-i:a))
+ok		(?i:(?-i:a))
+ok	u	(?i:(?-i:a))
 unsupported-flag-v	v	(?i:(?-i:a))
-unsupported-modifiers		(?sm:a)
-unsupported-modifiers	u	(?sm:a)
+ok		(?sm:a)
+ok	u	(?sm:a)
 unsupported-flag-v	v	(?sm:a)
-unsupported-modifiers		(?m-is:a)
-unsupported-modifiers	u	(?m-is:a)
+ok		(?m-is:a)
+ok	u	(?m-is:a)
 unsupported-flag-v	v	(?m-is:a)
-unsupported-modifiers		(?-s:a)|b
-unsupported-modifiers	u	(?-s:a)|b
+ok		(?-s:a)|b
+ok	u	(?-s:a)|b
 unsupported-flag-v	v	(?-s:a)|b
 modifiers-repeated-flag		(?ii:a)
 modifiers-repeated-flag	u	(?ii:a)
@@ -1915,13 +1915,13 @@ ok	gimsy	a
 ok	gu	\u{61}
 ok	iu	a
 ok	yu	a
-unsupported-flag-d	d	a
-unsupported-flag-d	dg	a
-unsupported-flag-d	du	a
-unsupported-flag-d	d	(?<a>x)
+ok	d	a
+ok	dg	a
+ok	du	a
+ok	d	(?<a>x)
 unterminated-group	d	(
 unsupported-flag-v	gv	a
-unsupported-flag-d	dv	a
+unsupported-flag-v	dv	a
 invalid-flags	gg	a
 invalid-flags	uv	a
 invalid-flags	x	a
@@ -1936,4 +1936,4 @@ lone-bracket	gm	]
 invalid-escape	iu	\a
 ok	gi	(?<a>x)
 ok	ms	(?<=a)
-unsupported-modifiers	g	(?i:a)
+ok	g	(?i:a)

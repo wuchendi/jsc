@@ -13,6 +13,11 @@
 //! [`F_TERM`] frame per term so they pop right to left, a group's end
 //! `SAVE` before its start, and its reading instructions marked with
 //! [`OP_BACKWARD`]. A lookahead inside it compiles forward again.
+//!
+//! A frame also carries the `i` / `m` / `s` bits it compiles under
+//! (design §5.10): a modifiers group emits `MOD` with its bits at entry and
+//! `MOD` with the enclosing bits at exit, and its body's characters and
+//! classes are canonicalized (and `.` compiled) for its own bits.
 
 use wasm_encoder::{BlockType, Function, Instruction};
 
@@ -23,19 +28,20 @@ use super::super::{
 };
 use super::data::{FOLD_RECORD, fold_runs};
 use super::parse::{
-    self, B, C, FLAGS, LOOK_BEHIND, LOOK_NEGATIVE, N_ANY, N_BACKREF, N_BOL, N_CHAR, N_CLASS, N_EOL,
-    N_GROUP, N_LOOK, N_NCGROUP, N_NWORDB, N_WORDB, NEXT, NODE_DATA, node, node_get, node_kind,
+    self, B, C, FLAGS, LOOK_BEHIND, LOOK_NEGATIVE, MOD_I, MOD_M, MOD_REMOVE_SHIFT, MOD_S, N_ANY,
+    N_BACKREF, N_BOL, N_CHAR, N_CLASS, N_EOL, N_GROUP, N_LOOK, N_NCGROUP, N_NWORDB, N_WORDB, NEXT,
+    NODE_DATA, node, node_get, node_kind,
 };
 use super::validate::VALIDATE_PENDING;
 use super::{
     Asm, BIT_IGNORE_CASE_UNICODE, BIT_UNICODE_MODE, COLON, COPY, ErrorLocals, FLAG_D, FLAG_G,
     FLAG_I, FLAG_M, FLAG_S, FLAG_U, FLAG_V, FLAG_Y, FLAGS_PREFIX, FLAGS_SUFFIX,
     NOT_SUPPORTED_PREFIX, OP_ANY, OP_ANY_ALL, OP_BACKREF, OP_BACKWARD, OP_BOL, OP_CHAR, OP_CLASS,
-    OP_CLEAR, OP_EOL, OP_JMP, OP_LOOK, OP_LOOK_END, OP_MATCH, OP_NCLASS, OP_NWORDB, OP_POS_SET,
-    OP_PROGRESS, OP_REG_SET, OP_REPEAT, OP_REPEAT_LAZY, OP_SAVE, OP_SPLIT, OP_STAR, OP_STAR_LAZY,
-    OP_WORDB, PROG_BITS, PROG_CLASSES, PROG_CODE, PROG_CODE_LEN, PROG_DATA, PROG_NAMES, PROG_NCAP,
-    PROG_NREGS, PROG_STRINGS, PROGRAM_FLAGS, RAW_DATA, SLASH, SYNTAX_PREFIX, alloc_raw, m8, m32,
-    m64, raise,
+    OP_CLEAR, OP_EOL, OP_JMP, OP_LOOK, OP_LOOK_END, OP_MATCH, OP_MOD, OP_NCLASS, OP_NWORDB,
+    OP_POS_SET, OP_PROGRESS, OP_REG_SET, OP_REPEAT, OP_REPEAT_LAZY, OP_SAVE, OP_SPLIT, OP_STAR,
+    OP_STAR_LAZY, OP_WORDB, PROG_BITS, PROG_CLASSES, PROG_CODE, PROG_CODE_LEN, PROG_DATA,
+    PROG_NAMES, PROG_NCAP, PROG_NREGS, PROG_STRINGS, PROGRAM_FLAGS, RAW_DATA, SLASH, SYNTAX_PREFIX,
+    alloc_raw, m8, m32, m64, raise,
 };
 use crate::ir::ErrorKind;
 
@@ -61,8 +67,22 @@ const F_LOOK_END: i32 = 4;
 const F_QUANT_END: i32 = 5;
 /// Frame: compile the term `x1` alone (a backward sequence, right to left).
 const F_TERM: i32 = 6;
+/// Frame: emit `MOD` with the frame's own (the enclosing) bits.
+const F_MOD_END: i32 = 7;
 /// The shift of a frame's direction (`1` backward) in its kind word.
 const FRAME_DIR_SHIFT: i32 = 8;
+/// The shift of a frame's `i` / `m` / `s` bits ([`FLAG_I`] ..) in its kind
+/// word.
+const FRAME_MODE_SHIFT: i32 = 12;
+/// The modifier bits ([`MOD_I`] ..) shifted by this are the flag bits.
+const MOD_FLAG_SHIFT: i32 = 2;
+const _: () = assert!(
+    MOD_I << MOD_FLAG_SHIFT == FLAG_I
+        && MOD_M << MOD_FLAG_SHIFT == FLAG_M
+        && MOD_S << MOD_FLAG_SHIFT == FLAG_S
+);
+/// The flags a modifiers group may change.
+const MODE_FLAGS: i32 = FLAG_I | FLAG_M | FLAG_S;
 /// Bytes of a frame.
 const FRAME_SIZE: i32 = 24;
 
@@ -114,7 +134,7 @@ locals! {
     r: RAW_I32, rec: RAW_I32, start: RAW_I32, rlen: RAW_I32, stride: RAW_I32, delta: RAW_I32,
     cpv: RAW_I32, tbl: RAW_I32, nrun: RAW_I32, gap: RAW_I32, pb: RAW_I32, out: RAW_I32,
     blo: RAW_I32, bhi: RAW_I32, reason: RAW_I32, ekind: RAW_I32, dir: RAW_I32, opc: RAW_I32,
-    nrec: RAW_I32, nfin: RAW_I32, nlen: RAW_I32,
+    nrec: RAW_I32, nfin: RAW_I32, nlen: RAW_I32, md: RAW_I32,
 }
 
 /// What every piece of `__rx_compile` needs: the locals, the error and
@@ -182,7 +202,7 @@ fn flags_phase(a: &mut Asm<'_>, cx: &Ctx<'_>) {
     );
     emit_str_two_byte(a, l.src);
     // The compile-time parser's verdict (design §3.6): a `SyntaxError`, or
-    // a later stage's construct (the `d` / `v` flags first).
+    // a later stage's construct (the `v` flag first).
     wasm!(a;
         LocalSet(l.w),
         LocalGet(l.src), LocalGet(l.bits), Call(cx.helpers.rx_validate()), LocalTee(l.reason),
@@ -238,12 +258,13 @@ fn mark_dir(a: &mut Asm<'_>, l: &Locals, at: u32) {
     );
 }
 
-/// Push a frame of `kind` in the current direction with the operands
-/// `args` push.
+/// Push a frame of `kind` in the current direction and bits with the
+/// operands `args` push.
 fn push_frame(a: &mut Asm<'_>, l: &Locals, kind: i32, args: &[&dyn Fn(&mut Asm<'_>)]) {
     wasm!(a;
         LocalGet(l.cs), LocalGet(l.csp), I32Const(FRAME_SIZE), I32Mul, I32Add, LocalTee(l.t),
         LocalGet(l.dir), I32Const(FRAME_DIR_SHIFT), I32Shl, I32Const(kind), I32Or,
+        LocalGet(l.md), I32Const(FRAME_MODE_SHIFT), I32Shl, I32Or,
         I32Store(m32(8)),
     );
     for (offset, arg) in (12u32..).step_by(4).zip(args) {
@@ -259,9 +280,9 @@ fn alloc(a: &mut Asm<'_>, cx: &Ctx<'_>, local: u32, size: impl Fn(&mut Asm<'_>))
     alloc_raw(a, cx.helpers, local, size, cx.oom);
 }
 
-/// Compile the node buffer into the code block `cb` (`pc` words) and the
-/// class pool `pl` (`plused` bytes).
-fn compile_phase(a: &mut Asm<'_>, cx: &Ctx<'_>) {
+/// The compile phase's blocks: the code `cb`, the frame stack `cs`, the
+/// class pool `pl` and the class scratch `cl`.
+fn alloc_buffers(a: &mut Asm<'_>, cx: &Ctx<'_>) {
     let l = &cx.l;
     alloc(a, cx, l.cb, |a| {
         parse::clamped(a, |a| {
@@ -287,9 +308,17 @@ fn compile_phase(a: &mut Asm<'_>, cx: &Ctx<'_>) {
         l.cl,
         |a| wasm!(a; LocalGet(l.clcap), I32Const(3), I32Shl),
     );
+}
+
+/// Compile the node buffer into the code block `cb` (`pc` words) and the
+/// class pool `pl` (`plused` bytes).
+fn compile_phase(a: &mut Asm<'_>, cx: &Ctx<'_>) {
+    let l = &cx.l;
+    alloc_buffers(a, cx);
     wasm!(a;
         I32Const(0), LocalSet(l.pc), I32Const(0), LocalSet(l.csp), I32Const(0), LocalSet(l.plused),
         I32Const(0), LocalSet(l.nregs), I32Const(0), LocalSet(l.dir),
+        LocalGet(l.bits), I32Const(MODE_FLAGS), I32And, LocalSet(l.md),
     );
     word_const(a, l, OP_SAVE);
     word_const(a, l, 0);
@@ -301,7 +330,8 @@ fn compile_phase(a: &mut Asm<'_>, cx: &Ctx<'_>) {
     wasm!(a;
         LocalGet(l.csp), I32Const(1), I32Sub, LocalTee(l.csp), I32Const(FRAME_SIZE), I32Mul,
         LocalGet(l.cs), I32Add, LocalTee(l.t), I32Load(m32(8)), LocalTee(l.fk),
-        I32Const(FRAME_DIR_SHIFT), I32ShrU, LocalSet(l.dir),
+        I32Const(FRAME_DIR_SHIFT), I32ShrU, I32Const(1), I32And, LocalSet(l.dir),
+        LocalGet(l.fk), I32Const(FRAME_MODE_SHIFT), I32ShrU, LocalSet(l.md),
         LocalGet(l.fk), I32Const(0xFF), I32And, LocalSet(l.fk),
         LocalGet(l.t), I32Load(m32(12)), LocalSet(l.f1),
         LocalGet(l.t), I32Load(m32(16)), LocalSet(l.f2),
@@ -309,6 +339,7 @@ fn compile_phase(a: &mut Asm<'_>, cx: &Ctx<'_>) {
         LocalGet(l.t), I32Load(m32(24)), LocalSet(l.x),
         LocalGet(l.t), I32Load(m32(28)), LocalSet(l.y),
     );
+    set_mode(a, l);
     let is = |a: &mut Asm<'_>, kind: i32| {
         wasm!(a; LocalGet(l.fk), I32Const(kind), I32Eq, If(BlockType::Empty));
     };
@@ -348,6 +379,11 @@ fn compile_phase(a: &mut Asm<'_>, cx: &Ctx<'_>) {
     is(a, F_LOOK_END);
     word_const(a, l, OP_LOOK_END);
     patch(a, l, l.f1);
+    a.br(again);
+    wasm!(a; End);
+    is(a, F_MOD_END);
+    word_const(a, l, OP_MOD);
+    word(a, l, |a| mode_word(a, l));
     a.br(again);
     wasm!(a; End);
     // F_QUANT_END
@@ -474,6 +510,10 @@ fn term(a: &mut Asm<'_>, cx: &Ctx<'_>) {
     a.br(done);
     wasm!(a; End);
     is(a, N_NCGROUP);
+    node(a, cx, l.f1);
+    wasm!(a; I32Load8U(m8(NODE_DATA + FLAGS)), LocalTee(l.z), If(BlockType::Empty));
+    modifiers_group(a, cx);
+    wasm!(a; End);
     push_frame(a, l, F_DISJ, &[&|a| node_get(a, cx, l.f1, B)]);
     a.br(done);
     wasm!(a; End);
@@ -509,6 +549,48 @@ fn term(a: &mut Asm<'_>, cx: &Ctx<'_>) {
     wasm!(a; End);
 }
 
+/// `icase` and `wext` for the current bits `md`.
+fn set_mode(a: &mut Asm<'_>, l: &Locals) {
+    wasm!(a;
+        LocalGet(l.md), I32Const(FLAG_I), I32And, I32Const(0), I32Ne, LocalTee(l.icase),
+        LocalGet(l.umode), I32And, LocalSet(l.wext),
+    );
+}
+
+/// Push the `MOD` operand of the current bits `md`: the `i` / `m` / `s`
+/// flag bits, plus [`BIT_IGNORE_CASE_UNICODE`] for `i` in `u` mode.
+fn mode_word(a: &mut Asm<'_>, l: &Locals) {
+    wasm!(a;
+        LocalGet(l.md),
+        I32Const(BIT_IGNORE_CASE_UNICODE), I32Const(0),
+        LocalGet(l.md), I32Const(FLAG_I), I32And, I32Const(0), I32Ne, LocalGet(l.umode), I32And,
+        Select, I32Or,
+    );
+}
+
+/// The entry of a modifiers group (`z` its node's `flags`): `MOD` with its
+/// bits; the exit's `MOD` with the enclosing bits is queued after its body,
+/// which compiles under the group's bits (`i` in `u` mode loads the fold
+/// table, design §3.8).
+fn modifiers_group(a: &mut Asm<'_>, cx: &Ctx<'_>) {
+    let l = &cx.l;
+    push_frame(a, l, F_MOD_END, &[]);
+    wasm!(a;
+        LocalGet(l.md),
+        LocalGet(l.z), I32Const(MOD_I | MOD_M | MOD_S), I32And, I32Const(MOD_FLAG_SHIFT), I32Shl,
+        I32Or,
+        LocalGet(l.z), I32Const(MOD_REMOVE_SHIFT), I32ShrU, I32Const(MOD_FLAG_SHIFT), I32Shl,
+        I32Const(-1), I32Xor, I32And,
+        LocalSet(l.md),
+    );
+    set_mode(a, l);
+    word_const(a, l, OP_MOD);
+    word(a, l, |a| mode_word(a, l));
+    wasm!(a; LocalGet(l.wext), If(BlockType::Empty), Call(cx.helpers.rx_load_fold()), I32Eqz);
+    a.br_if(cx.oom);
+    wasm!(a; End);
+}
+
 /// Append the two words of the single-character atom node `index` (i32
 /// local): `CHAR c`, `ANY 0` / `ANY_ALL 0`, `CLASS k` / `NCLASS k`.
 fn atom(a: &mut Asm<'_>, cx: &Ctx<'_>, index: u32) {
@@ -528,7 +610,7 @@ fn atom(a: &mut Asm<'_>, cx: &Ctx<'_>, index: u32) {
     word(a, l, |a| {
         wasm!(a;
             I32Const(OP_ANY_ALL), I32Const(OP_ANY),
-            LocalGet(l.bits), I32Const(FLAG_S), I32And, Select,
+            LocalGet(l.md), I32Const(FLAG_S), I32And, Select,
         );
     });
     word_const(a, l, 0);
@@ -971,7 +1053,9 @@ fn assemble(a: &mut Asm<'_>, cx: &Ctx<'_>) {
         wasm!(a;
             LocalGet(l.bits), I32Const(PROGRAM_FLAGS), I32And,
             I32Const(BIT_UNICODE_MODE), I32Const(0), LocalGet(l.umode), Select, I32Or,
-            I32Const(BIT_IGNORE_CASE_UNICODE), I32Const(0), LocalGet(l.wext), Select, I32Or,
+            I32Const(BIT_IGNORE_CASE_UNICODE), I32Const(0),
+            LocalGet(l.bits), I32Const(FLAG_I), I32And, I32Const(0), I32Ne, LocalGet(l.umode), I32And,
+            Select, I32Or,
         );
     });
     field(

@@ -198,7 +198,7 @@ fn literal_error_is_spanned() {
     for (literal, issue) in [
         ("/a{2,1}/g", SyntaxIssue::QuantifierOutOfOrder),
         ("/[z-a]/u", SyntaxIssue::ClassRangeOutOfOrder),
-        ("/(?i:a)b/", SyntaxIssue::UnsupportedModifiers),
+        ("/(?i:a)b/v", SyntaxIssue::UnsupportedUnicodeSets),
     ] {
         let src = format!("let x = 1;\nlet r = {literal};\n");
         let err = common::compile(&src, false).expect_err("the literal is rejected");
