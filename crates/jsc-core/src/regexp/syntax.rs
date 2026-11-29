@@ -1,6 +1,5 @@
 //! The one reason table of regular expression syntax issues (design/regexp.md
-//! §3.6): every early error of a pattern or its flags, and every construct of
-//! a later stage that the interim engine refuses, with a stable textual id
+//! §3.6): every early error of a pattern or its flags, with a stable textual id
 //! (used by `tests/regexp_syntax_corpus.txt`) and a static message. The Rust
 //! parser ([`super::parse`]) and the guest parser take their message strings
 //! from this table, so the two cannot drift.
@@ -85,9 +84,8 @@ issues! {
     ModifiersAddAndRemove = "modifiers-add-and-remove" => "Flag both added and removed in modifiers",
     /// `(?-:…)`.
     ModifiersEmpty = "modifiers-empty" => "Modifiers group needs at least one flag",
-    /// A malformed `\p{…}` / `\P{…}`, or a property name other than
-    /// `General_Category`, `Script`, `Script_Extensions` and their aliases in
-    /// `name=value` form.
+    /// A malformed `\p{…}` / `\P{…}`, or a property name or value the
+    /// Unicode property tables do not list (exact names and aliases only).
     InvalidPropertyName = "invalid-property-name" => "Invalid property name",
     /// A property of strings outside `v` mode.
     PropertyOfStringsWithoutV = "property-of-strings-without-v" => "Properties of strings require the v flag",
@@ -102,11 +100,6 @@ issues! {
     /// A `ClassSetSyntaxCharacter` or `ClassSetReservedDoublePunctuator` that
     /// must be escaped in a `v`-mode class.
     InvalidClassSetCharacter = "invalid-class-set-character" => "Invalid set character in character class",
-
-    /// The `v` flag (stage X4).
-    UnsupportedUnicodeSets = "unsupported-flag-v" => "the v flag (unicodeSets) is not supported yet",
-    /// `\p{…}` / `\P{…}` (stage X4).
-    UnsupportedPropertyEscape = "unsupported-property-escape" => "Unicode property escapes are not supported yet",
 }
 
 impl SyntaxIssue {
@@ -115,23 +108,12 @@ impl SyntaxIssue {
         Self::ALL.iter().copied().find(|issue| issue.id() == id)
     }
 
-    /// Whether this is a construct of a later stage (a valid pattern the
-    /// interim engine refuses), not a `SyntaxError`.
-    pub const fn is_not_supported(self) -> bool {
-        matches!(
-            self,
-            Self::UnsupportedUnicodeSets | Self::UnsupportedPropertyEscape
-        )
-    }
-
     /// The full diagnostic for pattern `source` with `flags`: the
     /// `SyntaxError` message of `new RegExp(source, flags)` and the literal's
     /// compile error (§4.3, §4.4).
     pub fn render(self, source: &str, flags: &str) -> String {
         if self == Self::InvalidFlags {
             format!("Invalid flags supplied to RegExp constructor '{flags}'")
-        } else if self.is_not_supported() {
-            format!("regular expression /{source}/{flags}: {}", self.message())
         } else {
             format!(
                 "Invalid regular expression: /{source}/{flags}: {}",

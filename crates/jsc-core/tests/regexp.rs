@@ -640,7 +640,7 @@ fn prototype_accessors_on_instances() {
         "gi true true x true (?:) \n",
     );
     assert_output(
-        r#"for (const f of ["", "g", "i", "m", "s", "u", "y", "gimsuy"]) {
+        r#"for (const f of ["", "g", "i", "m", "s", "u", "y", "gimsuy", "v", "dgimsvy"]) {
              const re = new RegExp("a", f);
              console.log([re.flags, re.global, re.ignoreCase, re.multiline, re.dotAll,
                re.unicode, re.sticky, re.hasIndices, re.unicodeSets].join());
@@ -652,7 +652,9 @@ fn prototype_accessors_on_instances() {
          s,false,false,false,true,false,false,false,false\n\
          u,false,false,false,false,true,false,false,false\n\
          y,false,false,false,false,false,true,false,false\n\
-         gimsuy,true,true,true,true,true,true,false,false\n",
+         gimsuy,true,true,true,true,true,true,false,false\n\
+         v,false,false,false,false,false,false,false,true\n\
+         dgimsvy,true,true,true,true,false,true,true,true\n",
     );
 }
 

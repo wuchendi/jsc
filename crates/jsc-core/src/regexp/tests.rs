@@ -26,13 +26,12 @@ fn err(pattern: &str, flags: &str, issue: S) {
     assert_eq!(run(pattern, flags).err(), Some(issue), "/{pattern}/{flags}");
 }
 
-/// Accepted in non-unicode and `u` mode (and refused only for the `v` flag
-/// itself in `v` mode).
+/// Accepted in all three modes.
 #[track_caller]
 fn ok_all(pattern: &str) {
     ok(pattern, "");
     ok(pattern, "u");
-    err(pattern, "v", S::UnsupportedUnicodeSets);
+    ok(pattern, "v");
 }
 
 /// The same issue in all three modes.
@@ -128,7 +127,7 @@ fn assertions() {
         ok(p, "");
         ok(p, "u");
     }
-    err("(?<=a)", "v", S::UnsupportedUnicodeSets);
+    ok("(?<=a)", "v");
     ok("(?<=(?<x>a))", "");
     ok("(?<=(?<x>a))\\k<x>", "u");
     err("(?<=a)*", "", S::NothingToRepeat);
@@ -309,8 +308,8 @@ fn character_class_escape() {
         "\\p{ASCII}",
         "\\p{L}+",
     ] {
-        err(p, "u", S::UnsupportedPropertyEscape);
-        err(p, "v", S::UnsupportedUnicodeSets);
+        ok(p, "u");
+        ok(p, "v");
     }
     for p in [
         "\\p",
@@ -324,9 +323,49 @@ fn character_class_escape() {
         "\\p{gc1=L}",
         "\\p{^L}",
         "\\p{gc=L=Lu}",
+        // Resolution: exact names and aliases only, no loose matching.
+        "\\p{UnknownName}",
+        "\\p{lu}",
+        "\\p{L_}",
+        "\\p{ L}",
+        "\\p{Uppercase Letter}",
+        "\\p{General_Category=Latin}",
+        "\\p{Script=Lu}",
+        "\\p{scx=Unknown_Script}",
+        "\\p{sc=latin}",
+        "\\p{WSpace}",
+        "\\p{ascii}",
+        "\\p{Alphabetic=Y}",
+        "\\p{Latin}",
+        "\\p{Block=Basic_Latin}",
+        "\\P{Any=Yes}",
+        "[\\p{InvalidProperty}]",
+        "\\p{RGI_Emoji=Yes}",
     ] {
         err(p, "u", S::InvalidPropertyName);
         err(p, "v", S::InvalidPropertyName);
+    }
+    for p in [
+        "\\p{Lu}",
+        "\\p{Uppercase_Letter}",
+        "\\p{LC}",
+        "\\p{Cased_Letter}",
+        "\\p{punct}",
+        "\\p{digit}",
+        "\\p{gc=Cn}",
+        "\\p{Script=Zyyy}",
+        "\\p{sc=Unknown}",
+        "\\p{scx=Hira}",
+        "\\p{Any}",
+        "\\p{Assigned}",
+        "\\p{White_Space}",
+        "\\p{space}",
+        "\\p{Extended_Pictographic}",
+        "\\P{Alpha}",
+        "[\\P{Lu}a-z]",
+    ] {
+        ok(p, "u");
+        ok(p, "v");
     }
 }
 
@@ -343,7 +382,7 @@ fn properties_of_strings() {
     ] {
         let p = format!("\\p{{{name}}}");
         err(&p, "u", S::PropertyOfStringsWithoutV);
-        err(&p, "v", S::UnsupportedUnicodeSets);
+        ok(&p, "v");
         err(&format!("\\P{{{name}}}"), "v", S::NegatedMayContainStrings);
         err(&format!("[^{p}]"), "v", S::NegatedMayContainStrings);
         err(&format!("[{p}]"), "u", S::PropertyOfStringsWithoutV);
@@ -426,7 +465,7 @@ fn group_specifier_and_regexp_identifier_name() {
     ] {
         ok(p, "");
         ok(p, "u");
-        err(p, "v", S::UnsupportedUnicodeSets);
+        ok(p, "v");
     }
     // A literal surrogate pair names a group in non-unicode mode too.
     let mut pair = units("(?<");
@@ -525,7 +564,7 @@ fn regular_expression_modifiers() {
         ok(p, "");
         ok(p, "u");
         ok(p, "dgimsuy");
-        err(p, "v", S::UnsupportedUnicodeSets);
+        ok(p, "v");
     }
     for p in ["(?ii:a)", "(?imi:a)", "(?-ii:a)", "(?-imsi:a)", "(?ii-:a)"] {
         err_all(p, S::ModifiersRepeatedFlag);
@@ -582,7 +621,7 @@ fn class_set_expression_operators() {
         "[\\u{1F600}-\\u{1F602}]",
         "[😀-😂]",
     ] {
-        err(p, "v", S::UnsupportedUnicodeSets);
+        ok(p, "v");
     }
     for p in [
         "[a&&b--c]",
@@ -632,7 +671,7 @@ fn class_set_character() {
         "[\\`]", "[\\~]", "[\\$]", "[\\*]", "[\\+]", "[\\.]", "[\\?]", "[\\^]", "[\\b]", "[a!]",
         "[^^]", "[&]",
     ] {
-        err(p, "v", S::UnsupportedUnicodeSets);
+        ok(p, "v");
     }
     for p in ["[\\q]", "[\\a]", "[\\k]", "[\\B]"] {
         err(p, "v", S::InvalidEscape);
@@ -656,7 +695,7 @@ fn class_string_disjunction_and_may_contain_strings() {
         "[\\p{RGI_Emoji}--\\q{x}]",
         "\\p{RGI_Emoji}",
     ] {
-        err(p, "v", S::UnsupportedUnicodeSets);
+        ok(p, "v");
     }
     for p in [
         "[^\\q{ab}]",
@@ -685,7 +724,7 @@ fn deep_nesting_does_not_recurse() {
     let open = "(?:".repeat(depth);
     err(&open, "u", S::UnterminatedGroup);
     let classes = format!("{}a{}", "[".repeat(depth), "]".repeat(depth));
-    err(&classes, "v", S::UnsupportedUnicodeSets);
+    ok(&classes, "v");
     err(&"[".repeat(depth), "v", S::UnterminatedClass);
     let named = format!("{}x{}", "(?<a>".repeat(2), ")".repeat(2));
     err(&named, "", S::DuplicateGroupName);
@@ -700,12 +739,7 @@ fn reason_table_is_stable() {
     for &issue in S::ALL {
         assert_eq!(S::from_id(issue.id()), Some(issue));
         assert_ne!(issue.message(), "");
-        assert_eq!(
-            issue.is_not_supported(),
-            issue.id().starts_with("unsupported-"),
-            "{}",
-            issue.id()
-        );
+        assert!(!issue.id().starts_with("unsupported-"), "{}", issue.id());
     }
     assert_eq!(S::from_id("ok"), None);
     assert_eq!(
@@ -715,9 +749,5 @@ fn reason_table_is_stable() {
     assert_eq!(
         S::InvalidFlags.render("a", "gg"),
         "Invalid flags supplied to RegExp constructor 'gg'"
-    );
-    assert_eq!(
-        S::UnsupportedUnicodeSets.render("a", "v"),
-        "regular expression /a/v: the v flag (unicodeSets) is not supported yet"
     );
 }

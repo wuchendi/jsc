@@ -22,6 +22,13 @@
 //! The `i` / `m` / `s`-dependent state (`icase`, `multi`, `wext`) starts
 //! from the program's bits; [`OP_MOD`] replaces it and pushes a [`MODE`]
 //! entry with the previous bits, undone like an [`UNDO`] entry.
+//!
+//! [`OP_CLASS_STR`] (design §5.9) tries the entries of its string set in
+//! order from `resume` (`0`: the first): a string compares code point by
+//! code point (canonicalized under `i`; backward ending at `pos` inside a
+//! lookbehind), the `n = 1` entry is its class. The first that matches
+//! wins, with a [`CLASS_STR`] entry to resume at the next one on
+//! backtracking, which sets `resume` and reruns the instruction.
 
 use wasm_encoder::{BlockType, Function, Instruction, ValType};
 
@@ -30,12 +37,12 @@ use super::super::{emit_str_two_byte, helper_builder};
 use super::data::{FOLD_RECORD, fold_runs};
 use super::{
     Asm, BACKREF_LIST, BIT_IGNORE_CASE_UNICODE, BIT_UNICODE_MODE, COPY, ENTRY_SIZE, FLAG_I, FLAG_M,
-    Input, OP_ANY, OP_ANY_ALL, OP_BACKREF, OP_BACKWARD, OP_BOL, OP_CHAR, OP_CLASS, OP_CLEAR,
-    OP_COUNT, OP_EOL, OP_JMP, OP_LOOK, OP_LOOK_END, OP_MASK, OP_MATCH, OP_MOD, OP_NCLASS,
+    Input, OP_ANY, OP_ANY_ALL, OP_BACKREF, OP_BACKWARD, OP_BOL, OP_CHAR, OP_CLASS, OP_CLASS_STR,
+    OP_CLEAR, OP_COUNT, OP_EOL, OP_JMP, OP_LOOK, OP_LOOK_END, OP_MASK, OP_MATCH, OP_MOD, OP_NCLASS,
     OP_NWORDB, OP_POS_SET, OP_PROGRESS, OP_REG_SET, OP_REPEAT, OP_REPEAT_LAZY, OP_SAVE, OP_SPLIT,
     OP_SPLIT_LAZY, OP_STAR, OP_STAR_LAZY, OP_WORDB, PROG_BITS, PROG_CODE, PROG_NCAP, PROG_NREGS,
-    RAW_DATA, REGEXP_STACK_INITIAL, REGEXP_STACK_LIMIT, case_simple, is_line_terminator, m8, m32,
-    m64, read_char, read_char_back, unicode_find, unit,
+    PROG_STRINGS, RAW_DATA, REGEXP_STACK_INITIAL, REGEXP_STACK_LIMIT, case_simple,
+    is_line_terminator, m8, m32, m64, read_char, read_char_back, unicode_find, unit,
 };
 
 /// Entry kind: resume at `pc` with position `pos`.
@@ -53,6 +60,9 @@ const LOOK_POS: i32 = 4;
 const LOOK_NEG: i32 = 5;
 /// Entry kind: restore the [`OP_MOD`] bits to `pos`.
 const MODE: i32 = 6;
+/// Entry kind: rerun the [`OP_CLASS_STR`] at `pc` from position `pos`
+/// with its string-set entry at pool offset `aux`.
+const CLASS_STR: i32 = 7;
 
 /// The `pc` / slot bits of an entry's first word.
 const PC_MASK: i32 = 0x0FFF_FFFF;
@@ -92,6 +102,11 @@ struct Vm {
     c2: u32,
     nxt: u32,
     md: u32,
+    resume: u32,
+    so: u32,
+    se: u32,
+    sl: u32,
+    sq: u32,
 }
 
 impl Vm {
@@ -124,10 +139,11 @@ enum Handler {
     Progress,
     Star,
     Mod,
+    ClassStr,
 }
 
 impl Handler {
-    const ALL: [Handler; 17] = [
+    const ALL: [Handler; 18] = [
         Self::Match,
         Self::Step,
         Self::Bol,
@@ -145,6 +161,7 @@ impl Handler {
         Self::Progress,
         Self::Star,
         Self::Mod,
+        Self::ClassStr,
     ];
 
     /// The handler of opcode `op`.
@@ -167,6 +184,7 @@ impl Handler {
             OP_PROGRESS => Self::Progress,
             OP_STAR | OP_STAR_LAZY => Self::Star,
             OP_MOD => Self::Mod,
+            OP_CLASS_STR => Self::ClassStr,
             _ => return None,
         })
     }
@@ -218,6 +236,11 @@ pub(super) fn emit_match(helpers: Helpers<'_>, leaves: &LeafSet) -> Function {
         c2: raw(),
         nxt: raw(),
         md: raw(),
+        resume: raw(),
+        so: raw(),
+        se: raw(),
+        sl: raw(),
+        sq: raw(),
     };
     let mut a = Asm::new(f);
     init(&mut a, v);
@@ -535,6 +558,7 @@ fn emit_handler(a: &mut Asm<'_>, v: Vm, handler: Handler, labels: Labels, helper
         Handler::Repeat => emit_repeat(a, v, labels),
         Handler::Progress => emit_progress(a, v, labels),
         Handler::Star => emit_star(a, v, labels, helpers),
+        Handler::ClassStr => emit_class_str(a, v, labels, helpers),
         Handler::Mod => {
             push(
                 a,
@@ -890,6 +914,90 @@ fn emit_star(a: &mut Asm<'_>, v: Vm, labels: Labels, helpers: Helpers<'_>) {
     advance(a, v, 5, labels);
 }
 
+/// `CLASS_STR class set` (design §5.9): from entry `resume` (`0`: the
+/// first) of string set `set`, the first entry that matches at `pos`.
+fn emit_class_str(a: &mut Asm<'_>, v: Vm, labels: Labels, helpers: Helpers<'_>) {
+    // `sq` = the pool base, `so` / `se` = the entry / set end (pool offsets).
+    word(a, v, 2);
+    wasm!(a;
+        LocalSet(v.so),
+        LocalGet(v.prog), LocalGet(v.prog), I32Load(m32(PROG_STRINGS)), I32Add, LocalTee(v.sq),
+        LocalGet(v.so), I32Add, I32Load(m32(0)), LocalSet(v.se),
+        LocalGet(v.resume), LocalGet(v.so), I32Const(4), I32Add, LocalGet(v.resume), Select,
+        LocalSet(v.so),
+        I32Const(0), LocalSet(v.resume),
+        I32Const(OP_CLASS), LocalSet(v.y),
+    );
+    word(a, v, 1);
+    wasm!(a; LocalSet(v.z), Block(BlockType::Empty), Loop(BlockType::Empty));
+    let (matched, next) = (a.label() - 1, a.label());
+    wasm!(a; LocalGet(v.so), LocalGet(v.se), I32GeU);
+    a.br_if(labels.fail);
+    wasm!(a;
+        LocalGet(v.sq), LocalGet(v.so), I32Add, I32Load(m32(0)), LocalTee(v.sl),
+        I32Const(1), I32Eq, If(BlockType::Empty),
+        LocalGet(v.so), I32Const(4), I32Add, LocalSet(v.so),
+    );
+    step(a, v, v.y, v.z, helpers);
+    a.br_if(matched);
+    a.br(next);
+    wasm!(a; End);
+    // A string: `t` walks the input, `k` the code points (backward from
+    // the last one inside a lookbehind).
+    wasm!(a;
+        LocalGet(v.pos), LocalSet(v.t),
+        LocalGet(v.so), I32Const(4), I32Add, LocalGet(v.sl), I32Const(2), I32Shl, I32Add,
+        LocalGet(v.so), I32Const(4), I32Add, LocalGet(v.dir), Select, LocalSet(v.k),
+        LocalGet(v.so), I32Const(4), I32Add, LocalGet(v.sl), I32Const(2), I32Shl, I32Add,
+        LocalSet(v.so),
+        LocalGet(v.sl), LocalSet(v.n),
+        Block(BlockType::Empty), Loop(BlockType::Empty),
+    );
+    let (compared, compare) = (a.label() - 1, a.label());
+    wasm!(a; LocalGet(v.n), I32Eqz);
+    a.br_if(compared);
+    wasm!(a; LocalGet(v.dir), If(BlockType::Empty), LocalGet(v.t), I32Eqz);
+    a.br_if(next);
+    read_char_back(a, v.input(), v.t, |a| wasm!(a; I32Const(0)), v.ch, v.nxt);
+    wasm!(a;
+        LocalGet(v.k), I32Const(4), I32Sub, LocalSet(v.k),
+        Else,
+        LocalGet(v.t), LocalGet(v.len), I32GeU,
+    );
+    a.br_if(next);
+    read_char(a, v.input(), v.t, v.len, v.ch, v.nxt);
+    wasm!(a;
+        End,
+        LocalGet(v.icase), If(BlockType::Empty),
+        LocalGet(v.ch), LocalGet(v.umode), Call(helpers.rx_canon()), LocalSet(v.ch),
+        End,
+        LocalGet(v.ch), LocalGet(v.sq), LocalGet(v.k), I32Add, I32Load(m32(0)), I32Ne,
+    );
+    a.br_if(next);
+    wasm!(a;
+        LocalGet(v.dir), I32Eqz, If(BlockType::Empty),
+        LocalGet(v.k), I32Const(4), I32Add, LocalSet(v.k),
+        End,
+        LocalGet(v.nxt), LocalSet(v.t),
+        LocalGet(v.n), I32Const(1), I32Sub, LocalSet(v.n),
+    );
+    a.br(compare);
+    wasm!(a; End, End, LocalGet(v.t), LocalSet(v.nxt));
+    a.br(matched);
+    wasm!(a; End, End);
+    // `nxt` = the position after the match; a later entry stays a choice.
+    wasm!(a; LocalGet(v.so), LocalGet(v.se), I32LtU, If(BlockType::Empty));
+    push(
+        a,
+        v,
+        first_word(CLASS_STR, |a| wasm!(a; LocalGet(v.pc))),
+        |a| wasm!(a; LocalGet(v.pos)),
+        |a| wasm!(a; LocalGet(v.so)),
+    );
+    wasm!(a; End, LocalGet(v.nxt), LocalSet(v.pos));
+    advance(a, v, 3, labels);
+}
+
 /// The failure path: pop entries until one resumes the match.
 fn backtrack(a: &mut Asm<'_>, v: Vm, run: u32, helpers: Helpers<'_>) {
     wasm!(a; Loop(BlockType::Empty));
@@ -901,10 +1009,12 @@ fn backtrack(a: &mut Asm<'_>, v: Vm, run: u32, helpers: Helpers<'_>) {
     wasm!(a;
         LocalGet(v.e), I32Load(m32(8)), LocalTee(v.x), I32Const(KIND_SHIFT), I32ShrU, LocalSet(v.k),
         LocalGet(v.x), I32Const(PC_MASK), I32And, LocalSet(v.x),
-        // CHOICE, LOOK_NEG: resume.
+        // CHOICE, LOOK_NEG: resume; CLASS_STR: rerun from its next entry.
         LocalGet(v.k), I32Const(CHOICE), I32Eq, LocalGet(v.k), I32Const(LOOK_NEG), I32Eq, I32Or,
+        LocalGet(v.k), I32Const(CLASS_STR), I32Eq, I32Or,
         If(BlockType::Empty),
         LocalGet(v.e), I32Load(m32(12)), LocalSet(v.pos), LocalGet(v.x), LocalSet(v.pc),
+        LocalGet(v.e), I32Load(m32(16)), LocalSet(v.resume),
     );
     a.br(run);
     wasm!(a; End);
@@ -1638,20 +1748,22 @@ mod regexp_vm {
     }
 
     #[test]
-    fn interim_construct_type_error() {
-        // `SyntaxIssue::render` byte for byte: `regular expression /…/…: …`.
-        let not_supported = |pattern: &str, flags: &str, issue: SyntaxIssue| {
-            assert_threw(
-                &exec(pattern, flags, "a", 2),
-                "TypeError",
-                &issue.render(pattern, flags),
-            );
-        };
-        not_supported("\\p{L}", "u", SyntaxIssue::UnsupportedPropertyEscape);
-        not_supported("(?i:a)", "dv", SyntaxIssue::UnsupportedUnicodeSets);
-        not_supported("a", "v", SyntaxIssue::UnsupportedUnicodeSets);
-        // Invalid patterns stay SyntaxErrors, whatever later-stage construct
-        // they also hold, and whatever flag.
+    fn syntax_errors_and_property_resolution() {
+        // Properties and the `v` flag run; unknown names are SyntaxErrors.
+        assert_eq!(exec("\\p{Lu}", "u", "aB", 2), matched(&[1, 2]));
+        assert_eq!(exec("\\P{Lu}+", "u", "Ab1", 2), matched(&[1, 3]));
+        assert_eq!(exec("(?i:a)", "dv", "A", 2), matched(&[0, 1]));
+        assert_eq!(exec("a", "v", "ba", 2), matched(&[1, 2]));
+        for pattern in ["\\p{UnknownName}", "\\p{lu}", "\\p{gc=Latin}", "\\p{Latin}"] {
+            for flags in ["u", "v"] {
+                assert_threw(
+                    &exec(pattern, flags, "a", 2),
+                    "SyntaxError",
+                    &SyntaxIssue::InvalidPropertyName.render(pattern, flags),
+                );
+            }
+        }
+        // Invalid patterns are SyntaxErrors, whatever the flags.
         let invalid = |pattern: &str, flags: &str, issue: SyntaxIssue| {
             assert_threw(
                 &exec(pattern, flags, "a", 2),
@@ -1690,6 +1802,34 @@ mod regexp_vm {
         assert_eq!(exec("[\\d-z]", "", "y", 2), Outcome::NoMatch);
         // A non-ASCII identity escape outside `u`: valid unless `ID_Continue`.
         assert_eq!(exec("\\\u{20ac}", "", "\u{20ac}", 2), matched(&[0, 1]));
+    }
+
+    /// `CLASS_STR` (design §5.9): the strings longest first, then the
+    /// single code points, then the empty string; each a choice on
+    /// backtracking; backward inside a lookbehind; folded under `i`.
+    #[test]
+    fn class_str_longest_first_and_backtracking() {
+        assert_eq!(exec("[\\q{a|abc|ab}]", "v", "abcd", 2), matched(&[0, 3]));
+        assert_eq!(
+            exec("[\\q{a|abc|ab}]c", "v", "abd abc", 2),
+            matched(&[4, 7])
+        );
+        assert_eq!(exec("[\\q{abc|ab}d]", "v", "xd", 2), matched(&[1, 2]));
+        assert_eq!(exec("^[\\q{ab|}c]a", "v", "ab", 2), matched(&[0, 1]));
+        assert_eq!(exec("^[\\q{ab|}]ab", "v", "ab", 2), matched(&[0, 2]));
+        assert_eq!(exec("[\\q{ab|cd}]+", "v", "xabcdab", 2), matched(&[1, 7]));
+        assert_eq!(exec("(?<=[\\q{ab|b}])c", "v", "abc", 2), matched(&[2, 3]));
+        assert_eq!(exec("(?<=^[\\q{ab|b}])c", "v", "abc", 2), matched(&[2, 3]));
+        assert_eq!(exec("[\\q{AB}]", "iv", "xab", 2), matched(&[1, 3]));
+        assert_eq!(
+            exec("[\\q{\u{1F600}\u{1F601}}]", "v", "\u{1F600}\u{1F601}", 2),
+            matched(&[0, 4])
+        );
+        assert_eq!(exec("[\\q{ab}--\\q{ab}]", "v", "ab", 2), Outcome::NoMatch);
+        assert_eq!(
+            exec("[[\\q{ab|cd}]&&\\q{cd}]", "v", "abcd", 2),
+            matched(&[2, 4])
+        );
     }
 
     /// The `{n,m}` order is decided on the exact decimal values; matching

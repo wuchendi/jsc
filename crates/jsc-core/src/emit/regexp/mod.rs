@@ -10,8 +10,9 @@
 //!   block (the §3.3 layout below).
 //! - [`vm`]: `__rx_match`, `__rx_canon`, `__rx_class_has` (design §3.4).
 //! - [`data`]: the passive data segments (fold and identifiers, properties,
-//!   properties of strings, names) and their loaders `__rx_load_fold`,
-//!   `__rx_load_props`, `__rx_load_strings`, `__rx_load_names` (§3.8).
+//!   properties of strings, names), their loaders `__rx_load_fold`,
+//!   `__rx_load_props`, `__rx_load_strings`, `__rx_load_names` (§3.8), and
+//!   `__rx_name`, the property-name lookup both parsers share (§5.8).
 //! - the object helpers `__rx_alloc`, `__rx_init`, `__rx_exec`,
 //!   `__rx_exec_generic`, `__rx_literal` and `__rx_escape` (§3.2) close the
 //!   group; their bodies live with the `RegExp` builtins in
@@ -31,23 +32,29 @@
 //! | 20 | `names`: offset of the group-name table, `0` without named groups |
 //! | 24, 28 | `code` (offset from the block base), `code_len` (u32 words) |
 //! | 32 | `classes`: offset of the class pool: per class `count: u32`, then sorted, merged `(lo, hi)` u32 pairs, canonicalized under `i` |
-//! | 36 | `strings`: `0` (no `v`-mode string sets before X4) |
-//! | 40 | the name table, the class pool, then the code |
+//! | 36 | `strings`: offset of the string-set pool of the `v`-mode classes with strings (design §5.9), `0` without any |
+//! | 40 | the name table, the class pool, the string-set pool, then the code |
 //!
 //! The name table (design §3.3, §5.4) is `count: u32`, then per distinct name
 //! in first-appearance order: `len: u32` (UTF-16 units), `ngroups: u32`, the
 //! `ngroups` group numbers ascending (several for a duplicate name), then the
 //! name's units as u16, padded to 4 bytes. A class operand is the class's
-//! offset from the program base. The block holds no heap reference: it is a
-//! plain collector leaf.
+//! offset from the program base. A string set of the pool (operand: its
+//! offset from the pool) is `end: u32` (the pool offset after it), then
+//! entries `(n: u32, n code points as u32)` by length, longest first: the
+//! strings of two or more code points, then one entry with `n = 1` (no
+//! code point stored: the class's single code points), then the empty
+//! string when the set holds it; under `i` the code points are
+//! canonicalized. The block holds no heap reference: it is a plain
+//! collector leaf.
 //!
 //! # Instructions
 //!
 //! One opcode word, operands in the following words; positions (`alt`,
 //! `to`, `end`, `exit`, `loop`) are word indices into the code. The opcode
 //! word's [`OP_BACKWARD`] bit is the `dir` bit (design §3.3): set on `CHAR`,
-//! `ANY`, `ANY_ALL`, `CLASS`, `NCLASS`, `BACKREF`, `STAR` and `STAR_LAZY`
-//! inside a lookbehind body, it reads the character ending at the position
+//! `ANY`, `ANY_ALL`, `CLASS`, `NCLASS`, `CLASS_STR`, `BACKREF`, `STAR` and
+//! `STAR_LAZY` inside a lookbehind body, it reads the character ending at the position
 //! (under `u` a surrogate pair ending there) and moves left; a backward
 //! `BACKREF` compares the capture from its end. The other instructions
 //! have no direction.
@@ -58,6 +65,7 @@
 //! | [`OP_CHAR`] | `c` | one character equal to `c` (canonicalized under the current `i`) |
 //! | [`OP_ANY`] / [`OP_ANY_ALL`] | `0` | any character but a line terminator / any character (`s`) |
 //! | [`OP_CLASS`] / [`OP_NCLASS`] | `class` | class membership / its negation |
+//! | [`OP_CLASS_STR`] | `class`, `set` | a `v`-mode class with strings (design §5.9): each entry of string set `set` in order (the `n = 1` entry is class `class`), a choice entry resuming at the next one |
 //! | [`OP_BOL`] / [`OP_EOL`] | — | `^` / `$` (with `m`: also after / before a line terminator) |
 //! | [`OP_WORDB`] / [`OP_NWORDB`] | — | `\b` / `\B` |
 //! | [`OP_SPLIT`] / [`OP_SPLIT_LAZY`] | `alt` | push a choice for `alt` and continue / push the next instruction and go to `alt` |
@@ -172,8 +180,9 @@ pub(super) const OP_PROGRESS: i32 = 22;
 pub(super) const OP_STAR: i32 = 23;
 pub(super) const OP_STAR_LAZY: i32 = 24;
 pub(super) const OP_MOD: i32 = 25;
+pub(super) const OP_CLASS_STR: i32 = 26;
 /// The number of opcodes.
-const OP_COUNT: u32 = 26;
+const OP_COUNT: u32 = 27;
 /// The `dir` bit of an opcode word: the instruction reads backward.
 pub(super) const OP_BACKWARD: i32 = 0x100;
 /// The opcode bits of an opcode word.
@@ -193,9 +202,6 @@ const ENTRY_SIZE: i32 = 12;
 /// `SyntaxError: Invalid regular expression: /<source>/<flags>: <message>`
 /// (`SyntaxIssue::render`, `crate::regexp::syntax`).
 pub(super) const SYNTAX_PREFIX: &str = "Invalid regular expression: /";
-/// `TypeError: regular expression /<source>/<flags>: <message>` for a
-/// construct of a later stage (`SyntaxIssue::render`).
-pub(super) const NOT_SUPPORTED_PREFIX: &str = "regular expression /";
 /// See [`SYNTAX_PREFIX`].
 const SLASH: &str = "/";
 /// See [`SYNTAX_PREFIX`].
@@ -207,28 +213,24 @@ pub(super) const FLAGS_PREFIX: &str = "Invalid flags supplied to RegExp construc
 pub(super) const FLAGS_SUFFIX: &str = "'";
 /// The `.stack` prefix of a `SyntaxError`.
 const SYNTAX_STACK: &str = "SyntaxError: ";
-/// The `.stack` prefix of a `TypeError`.
-const TYPE_STACK: &str = "TypeError: ";
 
 /// Every static string the engine looks up, interned only in a program that
 /// can create a `RegExp` (`Helpers::regexp`, design/regexp.md §3.8).
 pub(super) fn strings() -> impl Iterator<Item = &'static str> {
     [
         SYNTAX_PREFIX,
-        NOT_SUPPORTED_PREFIX,
         SLASH,
         COLON,
         FLAGS_PREFIX,
         FLAGS_SUFFIX,
         SYNTAX_STACK,
-        TYPE_STACK,
     ]
     .into_iter()
     .chain(validate::strings())
 }
 
 /// The wasm signatures of the engine's helpers, in [`emit_helpers`] order.
-pub(super) const TYPES: [(&[ValType], &[ValType]); 16] = {
+pub(super) const TYPES: [(&[ValType], &[ValType]); 17] = {
     use ValType::{I32, I64};
     [
         (&[I32, I32], &[I32]),           // __rx_compile(src, flags) -> prog | 0
@@ -247,14 +249,15 @@ pub(super) const TYPES: [(&[ValType], &[ValType]); 16] = {
         (&[], &[I32]),                   // __rx_load_props() -> base | 0
         (&[], &[I32]),                   // __rx_load_strings() -> base | 0
         (&[], &[I32]),                   // __rx_load_names() -> base | 0
+        (&[I32, I32, I32, I32], &[I32]), // __rx_name(src, start, end, space) -> id | -1
     ]
 };
 
 impl Helpers<'_> {
     /// `__rx_compile(src, flags) -> prog | 0` (design §3.2): parse,
     /// validate and compile the pattern string `src` under the flags string
-    /// `flags`; `0` leaves the `SyntaxError` (or the `TypeError` of a
-    /// later-stage construct, or the out-of-memory `RangeError`) pending.
+    /// `flags`; `0` leaves the `SyntaxError` (or the out-of-memory
+    /// `RangeError`) pending.
     pub(super) fn rx_compile(self) -> u32 {
         self.group(Group::Regexp)
     }
@@ -347,6 +350,13 @@ impl Helpers<'_> {
     pub(super) fn rx_load_names(self) -> u32 {
         self.rx_compile() + 15
     }
+    /// `__rx_name(src, start, end, space) -> id | -1` (design §5.8): the id
+    /// of the name spelled by units `start .. end` of the pattern string
+    /// `src` in `NAMES` namespace `space` (layout in [`data`]); the caller
+    /// has loaded `NAMES` (`__rx_load_names`). A non-allocating leaf.
+    pub(super) fn rx_name(self) -> u32 {
+        self.rx_compile() + 16
+    }
 }
 
 /// Every helper body, in [`TYPES`] order.
@@ -372,6 +382,7 @@ pub(super) fn emit_helpers(
         data::emit_load(helpers, leaves, data::Segment::Props),
         data::emit_load(helpers, leaves, data::Segment::Strings),
         data::emit_load(helpers, leaves, data::Segment::Names),
+        data::emit_name(leaves),
     ]
 }
 
@@ -394,6 +405,7 @@ pub(super) fn helper_graph(helpers: Helpers<'_>) -> Vec<(u32, Vec<u32>)> {
         (helpers.rx_load_strings(), vec![helpers.alloc]),
         (helpers.rx_load_names(), vec![helpers.alloc]),
         (helpers.rx_flags(), vec![]),
+        (helpers.rx_name(), vec![]),
         (
             helpers.rx_canon(),
             vec![unicode_find(helpers), case_simple(helpers)],
@@ -688,31 +700,24 @@ struct ErrorLocals {
     scratch: u32,
 }
 
-/// Leave the error `kind` pending whose message is in `locals.text`.
-fn raise(
-    a: &mut Asm<'_>,
-    kind: ErrorKind,
-    locals: ErrorLocals,
-    strings: &StrOffsets,
-    helpers: Helpers<'_>,
-) {
+/// Leave the `SyntaxError` pending whose message is in `locals.text`.
+fn raise(a: &mut Asm<'_>, locals: ErrorLocals, strings: &StrOffsets, helpers: Helpers<'_>) {
     let ErrorLocals {
         text,
         msg,
         stack,
         scratch,
     } = locals;
-    let prefix = if kind == ErrorKind::SyntaxError {
-        SYNTAX_STACK
-    } else {
-        TYPE_STACK
-    };
     wasm!(a;
         LocalGet(text), I64ExtendI32U, I64Const(HEAP_BITS), I64Or, LocalSet(msg),
-        I32Const(static_key(strings, prefix)), LocalGet(text), Call(helpers.concat),
+        I32Const(static_key(strings, SYNTAX_STACK)), LocalGet(text), Call(helpers.concat),
         I64ExtendI32U, I64Const(HEAP_BITS), I64Or, LocalSet(stack),
     );
-    let error = IrNode::error_object(kind, Some(IrNode::Local(msg)), IrNode::Local(stack));
+    let error = IrNode::error_object(
+        ErrorKind::SyntaxError,
+        Some(IrNode::Local(msg)),
+        IrNode::Local(stack),
+    );
     emit_node(&error, a, scratch, strings, helpers);
     emit_set_exc_value(a, helpers);
     wasm!(a;

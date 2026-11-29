@@ -2,10 +2,9 @@
 //! parser (`crate::regexp`, design/regexp.md §3.6, §4), so `new RegExp(p, f)`
 //! and a literal reject exactly the same patterns with exactly the same
 //! [`SyntaxIssue`]. It mirrors `Parser` routine by routine (same order of
-//! checks, so the same issue wins): a real syntax error anywhere in the
-//! pattern wins over a construct of a later stage, and of those the first
-//! (the `v` flag, then pattern order) is reported. It builds
-//! nothing; [`super::parse`] builds the nodes of a pattern it accepted.
+//! checks, so the same issue wins), and resolves property names through
+//! `__rx_name` over the same `NAMES` table. It builds nothing;
+//! [`super::parse`] builds the nodes of a pattern it accepted.
 //!
 //! Its state lives in one scratch `TYPE_RAW` block: the alternatives (for
 //! `MightBothParticipate`), the open groups, the group names and `\k`
@@ -13,9 +12,8 @@
 //! levels, all sized by the pattern length. Nothing recurses.
 //!
 //! Result: `0` valid; a message key (a static string offset) for a
-//! `SyntaxError`; a message key with bit 31 set for a later-stage
-//! construct; [`VALIDATE_PENDING`] when out of memory left a `RangeError`
-//! pending.
+//! `SyntaxError`; [`VALIDATE_PENDING`] when out of memory left a
+//! `RangeError` pending.
 
 use wasm_encoder::{BlockType, Function, Instruction, ValType};
 
@@ -23,6 +21,7 @@ use super::super::{
     FnBuilder, Helpers, LeafSet, RAW_I32, RAW_I64, ROOT_BASE, StrOffsets, abi, emit_str_two_byte,
     static_key,
 };
+use super::data::{NS_BINARY, NS_GENERAL_CATEGORY, NS_PROPERTY, NS_SCRIPT, NS_STRINGS};
 use super::data::{id_continue, id_start};
 use super::parse::clamped;
 use super::{Asm, FLAG_U, FLAG_V, Input, RAW_DATA, alloc_raw, m32, read_char, unicode_in, unit};
@@ -31,30 +30,6 @@ use crate::regexp::SyntaxIssue;
 /// The result of `__rx_validate` when an exception (out of memory) is
 /// pending: no static string lives at offset 1.
 pub(super) const VALIDATE_PENDING: i32 = 1;
-
-/// The bit of a later-stage construct's result.
-pub(super) const NOT_SUPPORTED: i32 = i32::MIN;
-
-/// The seven binary properties of strings (`crate::regexp`).
-const STRING_PROPERTIES: [&str; 7] = [
-    "Basic_Emoji",
-    "Emoji_Keycap_Sequence",
-    "RGI_Emoji_Modifier_Sequence",
-    "RGI_Emoji_Flag_Sequence",
-    "RGI_Emoji_Tag_Sequence",
-    "RGI_Emoji_ZWJ_Sequence",
-    "RGI_Emoji",
-];
-
-/// The property names of the `name=value` form (`crate::regexp`).
-const NON_BINARY_PROPERTIES: [&str; 6] = [
-    "General_Category",
-    "gc",
-    "Script",
-    "sc",
-    "Script_Extensions",
-    "scx",
-];
 
 /// Scratch bytes per pattern unit: an alternative (12), an open group (8), a
 /// name (12), a reference (8), a code point (4), a class level (16).
@@ -98,7 +73,7 @@ locals! {
     sb: ROOT_BASE, maxbr: RAW_I64, num: RAW_I64,
     len: RAW_I32, w: RAW_I32, umode: RAW_I32, sets: RAW_I32, pos: RAW_I32, c: RAW_I32,
     nxt: RAW_I32, t: RAW_I32, et: RAW_I32, ht: RAW_I32, x: RAW_I32, y: RAW_I32, z: RAW_I32,
-    res: RAW_I32, unsup: RAW_I32, quant: RAW_I32, alt: RAW_I32, ndisj: RAW_I32, nalts: RAW_I32,
+    res: RAW_I32, quant: RAW_I32, alt: RAW_I32, ndisj: RAW_I32, nalts: RAW_I32,
     ngs: RAW_I32, captures: RAW_I32, nnames: RAW_I32, nrefs: RAW_I32, npool: RAW_I32,
     nsets: RAW_I32, aoff: RAW_I32, goff: RAW_I32, noff: RAW_I32, roff: RAW_I32, poff: RAW_I32,
     soff: RAW_I32, nstart: RAW_I32, val: RAW_I32, uflag: RAW_I32, digits: RAW_I32, gq: RAW_I32,
@@ -113,6 +88,7 @@ locals! {
 struct Vx<'a> {
     l: Locals,
     err: u32,
+    pending: u32,
     strings: &'a StrOffsets,
     helpers: Helpers<'a>,
 }
@@ -136,7 +112,7 @@ pub(super) fn strings() -> impl Iterator<Item = &'static str> {
     SyntaxIssue::ALL.iter().map(|issue| issue.message())
 }
 
-/// `__rx_validate(src, bits) -> 0 | key | key | NOT_SUPPORTED | 1`.
+/// `__rx_validate(src, bits) -> 0 | key | 1`.
 pub(super) fn emit_validate(
     strings: &StrOffsets,
     helpers: Helpers<'_>,
@@ -152,19 +128,20 @@ pub(super) fn emit_validate(
     let v = Vx {
         l,
         err,
+        pending,
         strings,
         helpers,
     };
-    setup(&mut a, &v, pending);
+    setup(&mut a, &v);
     pattern(&mut a, &v);
-    wasm!(a; LocalGet(l.unsup), Return, End, LocalGet(l.res), Return, End);
+    wasm!(a; I32Const(0), Return, End, LocalGet(l.res), Return, End);
     wasm!(a; I32Const(VALIDATE_PENDING), End);
     a.finish()
 }
 
-/// Mode, tables, scratch, and the `v` flag (recorded first).
-fn setup(a: &mut Asm<'_>, v: &Vx<'_>, pending: u32) {
-    let l = &v.l;
+/// Mode, tables, scratch.
+fn setup(a: &mut Asm<'_>, v: &Vx<'_>) {
+    let (l, pending) = (&v.l, v.pending);
     wasm!(a;
         LocalGet(l.bits), I32Const(FLAG_U | FLAG_V), I32And, I32Const(0), I32Ne, LocalSet(l.umode),
         LocalGet(l.bits), I32Const(FLAG_V), I32And, I32Const(0), I32Ne, LocalSet(l.sets),
@@ -207,14 +184,11 @@ fn setup(a: &mut Asm<'_>, v: &Vx<'_>, pending: u32) {
         );
     }
     wasm!(a;
-        I32Const(0), LocalSet(l.unsup), I32Const(0), LocalSet(l.pos), I32Const(0), LocalSet(l.nalts),
+        I32Const(0), LocalSet(l.pos), I32Const(0), LocalSet(l.nalts),
         I32Const(0), LocalSet(l.ngs), I32Const(0), LocalSet(l.captures), I32Const(0), LocalSet(l.nnames),
         I32Const(0), LocalSet(l.nrefs), I32Const(0), LocalSet(l.npool), I32Const(0), LocalSet(l.nsets),
         I32Const(0), LocalSet(l.ndisj), I64Const(0), LocalSet(l.maxbr),
     );
-    wasm!(a; LocalGet(l.bits), I32Const(FLAG_V), I32And, If(BlockType::Empty));
-    not_supported(a, v, SyntaxIssue::UnsupportedUnicodeSets);
-    wasm!(a; End);
 }
 
 /// Return the `SyntaxError` `issue`.
@@ -228,16 +202,6 @@ fn raise_if(a: &mut Asm<'_>, v: &Vx<'_>, issue: SyntaxIssue) {
     wasm!(a; If(BlockType::Empty));
     raise(a, v, issue);
     wasm!(a; End);
-}
-
-/// Record the later-stage construct `issue` unless one is recorded.
-fn not_supported(a: &mut Asm<'_>, v: &Vx<'_>, issue: SyntaxIssue) {
-    let l = &v.l;
-    wasm!(a;
-        LocalGet(l.unsup), I32Eqz, If(BlockType::Empty),
-        I32Const(v.key(issue) | NOT_SUPPORTED), LocalSet(l.unsup),
-        End,
-    );
 }
 
 /// Push unit `pos + offset`, `-1` past the end.
@@ -961,25 +925,6 @@ fn decimal_escape(a: &mut Asm<'_>, v: &Vx<'_>) {
     );
 }
 
-/// Push whether the source units `[start, end)` spell one of `words`.
-fn spells(a: &mut Asm<'_>, v: &Vx<'_>, start: u32, end: u32, words: &[&str]) {
-    let l = &v.l;
-    wasm!(a; I32Const(0));
-    for word in words {
-        let n = i32::try_from(word.len()).unwrap_or(0);
-        wasm!(a;
-            LocalGet(end), LocalGet(start), I32Sub, I32Const(n), I32Eq,
-            If(BlockType::Result(ValType::I32)), I32Const(1),
-        );
-        for (offset, byte) in (0..).zip(word.bytes()) {
-            wasm!(a; LocalGet(start), I32Const(offset), I32Add, LocalSet(l.t));
-            unit(a, l.src, l.t, l.w);
-            wasm!(a; I32Const(i32::from(byte)), I32Eq, I32And);
-        }
-        wasm!(a; Else, I32Const(0), End, I32Or);
-    }
-}
-
 /// `UnicodePropertyValueCharacters` from `pos` into `[start, end)`.
 fn property_characters(a: &mut Asm<'_>, v: &Vx<'_>, start: u32, end: u32) {
     let l = &v.l;
@@ -1024,14 +969,39 @@ fn property(a: &mut Asm<'_>, v: &Vx<'_>) {
     eat(a, v, b'}');
     wasm!(a; I32Eqz);
     raise_if(a, v, SyntaxIssue::InvalidPropertyName);
-    not_supported(a, v, SyntaxIssue::UnsupportedPropertyEscape);
+    // Resolution (`crate::regexp`): `name=value` takes a gc, sc or scx
+    // value; a lone name is a gc value, a binary property, or (`v` only, not
+    // negated) a property of strings.
+    wasm!(a; Call(v.helpers.rx_load_names()), I32Eqz);
+    a.br_if(v.pending);
+    let name = |a: &mut Asm<'_>, start: u32, end: u32, space: &dyn Fn(&mut Asm<'_>)| {
+        wasm!(a; LocalGet(l.src), LocalGet(start), LocalGet(end));
+        space(a);
+        wasm!(a; Call(v.helpers.rx_name()));
+    };
+    let space = |n: usize| move |a: &mut Asm<'_>| wasm!(a; I32Const(i32::try_from(n).unwrap_or(0)));
     wasm!(a; I32Const(0), LocalSet(l.pstr), LocalGet(l.hasv), If(BlockType::Empty));
-    spells(a, v, l.ps, l.pe, &NON_BINARY_PROPERTIES);
-    wasm!(a; I32Eqz);
+    name(a, l.ps, l.pe, &space(NS_PROPERTY));
+    wasm!(a; LocalTee(l.q), I32Const(0), I32LtS);
+    raise_if(a, v, SyntaxIssue::InvalidPropertyName);
+    name(a, l.vs, l.ve, &|a| {
+        wasm!(a;
+            I32Const(i32::try_from(NS_GENERAL_CATEGORY).unwrap_or(0)),
+            I32Const(i32::try_from(NS_SCRIPT).unwrap_or(0)),
+            LocalGet(l.q), I32Eqz, Select,
+        );
+    });
+    wasm!(a; I32Const(0), I32LtS);
     raise_if(a, v, SyntaxIssue::InvalidPropertyName);
     wasm!(a; Else);
-    spells(a, v, l.ps, l.pe, &STRING_PROPERTIES);
-    wasm!(a; If(BlockType::Empty), LocalGet(l.sets), I32Eqz);
+    name(a, l.ps, l.pe, &space(NS_GENERAL_CATEGORY));
+    wasm!(a; I32Const(0), I32LtS);
+    name(a, l.ps, l.pe, &space(NS_BINARY));
+    wasm!(a; I32Const(0), I32LtS, I32And, If(BlockType::Empty));
+    name(a, l.ps, l.pe, &space(NS_STRINGS));
+    wasm!(a; I32Const(0), I32LtS);
+    raise_if(a, v, SyntaxIssue::InvalidPropertyName);
+    wasm!(a; LocalGet(l.sets), I32Eqz);
     raise_if(a, v, SyntaxIssue::PropertyOfStringsWithoutV);
     wasm!(a; LocalGet(l.neg));
     raise_if(a, v, SyntaxIssue::NegatedMayContainStrings);
