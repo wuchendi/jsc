@@ -137,6 +137,7 @@ pub(super) fn build_type_and_function_sections<'a>(
         bigint_gate: bigint_gate(program),
         regexp_gate: regexp_gate(program),
         disposal_gate: disposal_gate(program),
+        name_gates: name_gates(program),
         unicode: layout.unicode,
         fn_info: layout.info,
     };
@@ -500,11 +501,14 @@ pub(super) fn collect_strings(program: &IrProgram) -> (StrOffsets, i32) {
     // and kernels are stubs and every BigInt arm of the always-present
     // helpers is left out, so no BigInt-only string is looked up.
     let bigints = program_has_bigint(program);
+    // A closed name gate's builtins are stubs that look up no strings
+    // (DESIGN.md §6.4).
+    let gates = name_gates(program);
     let fragments: Vec<IrNode> = Builtin::ALL
         .into_iter()
         .filter(|b| binary || !b.is_binary())
         .filter_map(|b| builtins::fragment(b, program.arity))
-        .chain(builtins::fragments(program.arity, binary))
+        .chain(builtins::fragments(program.arity, binary, gates))
         .collect();
     // `"length"` is always interned: the property helpers compare a key against
     // it to resolve a string's or array's exotic `length`.
@@ -514,7 +518,7 @@ pub(super) fn collect_strings(program: &IrProgram) -> (StrOffsets, i32) {
     // `stack` key, a function object's materialized keys and every function's
     // `name`.
     let realm_strs = realm::strings()
-        .chain(builtins::strings(binary, bigints))
+        .chain(builtins::strings(binary, bigints, gates))
         .chain(convert::strings())
         .chain(bigints.then(bigint::strings).into_iter().flatten())
         .chain(bigints.then(bigint::op_strings).into_iter().flatten())
@@ -1574,6 +1578,35 @@ fn program_has_disposal(program: &IrProgram) -> bool {
                 }
                 n => holds_global(n),
             }
+    })
+}
+
+/// The open name gates of `program` (DESIGN.md §6.4): every gate when the
+/// program meets a condition that leaves the module whole
+/// ([`shake::dynamic_key`], [`shake::runtime_key`], [`holds_global`]), under
+/// which a builtin is reachable by a name no body mentions; otherwise the
+/// gates one of whose names the program mentions as a global, a member or
+/// property key or a string literal.
+fn name_gates(program: &IrProgram) -> realm::NameGates {
+    let (reflect, proxies) = (program_has_reflect(program), program_has_proxies(program));
+    let whole = program_any(program, |n| {
+        shake::dynamic_key(n) || shake::runtime_key(n, reflect, proxies) || holds_global(n)
+    });
+    if whole {
+        return realm::NameGates::ALL;
+    }
+    realm::NameGates::from_fn(|gate| {
+        let names = gate.names();
+        program_any(program, |n| match n {
+            IrNode::Str(s) => names.iter().any(|&k| s == k),
+            IrNode::ProtoGuard { key, .. } | IrNode::ProtoMethod { key, .. } => {
+                names.contains(&key.as_str())
+            }
+            IrNode::GlobalGet { global, .. } | IrNode::GlobalSet { global, .. } => {
+                names.contains(&global.name.as_str())
+            }
+            _ => false,
+        })
     })
 }
 

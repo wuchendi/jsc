@@ -16,8 +16,9 @@
 use super::iter::guarded;
 use super::iterator::{
     Abrupt, CHUNKS_KIND, COMPLETED, EAGER_NOT_OBJECT, HELPER_CALLBACK_OFFSET,
-    HELPER_COUNTER_OFFSET, Helper, MAX_SAFE_INTEGER, WRAP_ITERATED_OFFSET, call_protocol,
-    close_pending, done_result, finish, m64, raise_type, set_state, step, step_value, yield_value,
+    HELPER_COUNTER_OFFSET, HELPER_NOT_OBJECT, Helper, MAX_SAFE_INTEGER, WRAP_ITERATED_OFFSET,
+    call_protocol, close_pending, done_result, finish, m64, raise_type, set_state, step,
+    step_value, yield_value,
 };
 use super::iterator_zip::{array_len, load_elem, push};
 #[allow(clippy::wildcard_imports)]
@@ -60,29 +61,51 @@ const ONLY_FULL: &str = "only-full";
 /// See [`ONLY_FULL`].
 const ALLOW_PARTIAL: &str = "allow-partial";
 
-/// Every static string the bodies reference.
-pub(super) const STRINGS: [&str; 16] = [
+/// The static strings of `chunks` / `windows`, interned only behind their
+/// name gate (DESIGN.md §6.4).
+pub(super) const CHUNK_STRINGS: [&str; 12] = [
+    HELPER_NOT_OBJECT[5][0],
+    HELPER_NOT_OBJECT[5][1],
+    HELPER_NOT_OBJECT[6][0],
+    HELPER_NOT_OBJECT[6][1],
     SIZE_NOT_INTEGRAL[0],
     SIZE_NOT_INTEGRAL[1],
     SIZE_RANGE[0],
     SIZE_RANGE[1],
     BAD_UNDERSIZED[0],
     BAD_UNDERSIZED[1],
+    ONLY_FULL,
+    ALLOW_PARTIAL,
+];
+
+/// The static strings of `includes` / `join`, interned only behind their
+/// name gate (DESIGN.md §6.4).
+pub(super) const SEARCH_STRINGS: [&str; 8] = [
+    EAGER_NOT_OBJECT[6][0],
+    EAGER_NOT_OBJECT[6][1],
+    EAGER_NOT_OBJECT[7][0],
+    EAGER_NOT_OBJECT[7][1],
     SKIP_NOT_INTEGRAL[0],
     SKIP_NOT_INTEGRAL[1],
     SKIP_RANGE[0],
     SKIP_RANGE[1],
-    ONLY_FULL,
-    ALLOW_PARTIAL,
-    "",
-    ",",
-    "next",
-    "value",
 ];
 
-/// The IR fragments the bodies emit, for the static-string scan.
-pub(super) fn fragments() -> Vec<IrNode> {
-    vec![range_error(SIZE_RANGE), range_error(SKIP_RANGE)]
+/// The keys the bodies look up, interned with or without the gates (other
+/// families share them).
+pub(super) const KEYS: [&str; 4] = ["", ",", "next", "value"];
+
+/// The IR fragments the bodies emit, for the static-string scan: each only
+/// behind its name gate.
+pub(super) fn fragments(gates: NameGates) -> Vec<IrNode> {
+    [
+        (NameGate::IteratorChunks, SIZE_RANGE),
+        (NameGate::IteratorSearch, SKIP_RANGE),
+    ]
+    .into_iter()
+    .filter(|&(gate, _)| gates.open(gate))
+    .map(|(_, text)| range_error(text))
+    .collect()
 }
 
 /// The `RangeError` of `text`.

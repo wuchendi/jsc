@@ -171,7 +171,7 @@ const SETTER_HOME: CalleeErrorText<'static> = [
 ];
 
 /// A lazy helper called on a non-object, by [`HelperKind`] order.
-const HELPER_NOT_OBJECT: [CalleeErrorText<'static>; 7] = [
+pub(super) const HELPER_NOT_OBJECT: [CalleeErrorText<'static>; 7] = [
     [
         "Iterator.prototype.map called on non-object",
         "TypeError: Iterator.prototype.map called on non-object",
@@ -269,8 +269,11 @@ const REDUCE_EMPTY: CalleeErrorText<'static> = [
     "TypeError: Reduce of empty iterator with no initial value",
 ];
 
-/// Every static string the bodies reference.
-pub(super) const STRINGS: [&str; 60] = [
+/// Every static string the bodies reference but the `chunks` / `windows`
+/// and `includes` / `join` texts, which are interned behind their name gates
+/// ([`super::iterator_chunks::CHUNK_STRINGS`] /
+/// [`super::iterator_chunks::SEARCH_STRINGS`], DESIGN.md §6.4).
+pub(super) const STRINGS: [&str; 52] = [
     FROM_PRIMITIVE[0],
     FROM_PRIMITIVE[1],
     FROM_NOT_CALLABLE[0],
@@ -301,10 +304,6 @@ pub(super) const STRINGS: [&str; 60] = [
     HELPER_NOT_OBJECT[3][1],
     HELPER_NOT_OBJECT[4][0],
     HELPER_NOT_OBJECT[4][1],
-    HELPER_NOT_OBJECT[5][0],
-    HELPER_NOT_OBJECT[5][1],
-    HELPER_NOT_OBJECT[6][0],
-    HELPER_NOT_OBJECT[6][1],
     CALLBACK_NOT_CALLABLE[0],
     CALLBACK_NOT_CALLABLE[1],
     LIMIT_RANGE[0],
@@ -325,10 +324,6 @@ pub(super) const STRINGS: [&str; 60] = [
     EAGER_NOT_OBJECT[4][1],
     EAGER_NOT_OBJECT[5][0],
     EAGER_NOT_OBJECT[5][1],
-    EAGER_NOT_OBJECT[6][0],
-    EAGER_NOT_OBJECT[6][1],
-    EAGER_NOT_OBJECT[7][0],
-    EAGER_NOT_OBJECT[7][1],
     REDUCE_EMPTY[0],
     REDUCE_EMPTY[1],
 ];
@@ -1015,17 +1010,25 @@ fn emit_helper_next(
         }
         wasm!(function; End);
     }
-    wasm!(function; LocalGet(kind), I32Const(CONCAT_KIND), I32Eq, If(BlockType::Empty));
-    iterator_zip::next_concat(function, n, frame, strings, helpers);
-    wasm!(function; End, LocalGet(kind), I32Const(ZIP_KIND), I32Eq, If(BlockType::Empty));
-    iterator_zip::next_zip(function, n, frame, strings, helpers);
+    // The concat / zip and chunking arms exist only behind their name gates
+    // (DESIGN.md §6.4): without one no helper object of those kinds exists.
+    if helpers.name_gate(NameGate::IteratorZip) {
+        wasm!(function; LocalGet(kind), I32Const(CONCAT_KIND), I32Eq, If(BlockType::Empty));
+        iterator_zip::next_concat(function, n, frame, strings, helpers);
+        wasm!(function; End, LocalGet(kind), I32Const(ZIP_KIND), I32Eq, If(BlockType::Empty));
+        iterator_zip::next_zip(function, n, frame, strings, helpers);
+        wasm!(function; End);
+    }
     // The chunking kinds come last: the arms above always return, so the
     // helpers before them execute exactly as without these.
-    wasm!(function; End, LocalGet(kind), I32Const(CHUNKS_KIND), I32Eq, If(BlockType::Empty));
-    iterator_chunks::next_chunks(function, n, frame, strings, helpers);
-    wasm!(function; End, LocalGet(kind), I32Const(WINDOWS_KIND), I32Eq, If(BlockType::Empty));
-    iterator_chunks::next_windows(function, n, frame, strings, helpers);
-    wasm!(function; End, I64Const(UNDEFINED_BITS));
+    if helpers.name_gate(NameGate::IteratorChunks) {
+        wasm!(function; LocalGet(kind), I32Const(CHUNKS_KIND), I32Eq, If(BlockType::Empty));
+        iterator_chunks::next_chunks(function, n, frame, strings, helpers);
+        wasm!(function; End, LocalGet(kind), I32Const(WINDOWS_KIND), I32Eq, If(BlockType::Empty));
+        iterator_chunks::next_windows(function, n, frame, strings, helpers);
+        wasm!(function; End);
+    }
+    wasm!(function; I64Const(UNDEFINED_BITS));
 }
 
 /// `map`: the mapped value of the next underlying value.
@@ -1194,22 +1197,27 @@ fn emit_helper_return(
     helper_receiver(function, n, state, frame, strings, helpers);
     wasm!(function;
         LocalGet(n.h), I32Load8U(MemArg { offset: WRAP_KIND_OFFSET, align: 0, memory_index: 0 }),
-        LocalTee(kind), I32Const(CONCAT_KIND), I32Eq, If(BlockType::Empty),
     );
-    iterator_zip::return_concat(function, n, state, frame, strings, helpers);
-    wasm!(function; End, LocalGet(kind), I32Const(ZIP_KIND), I32Eq, If(BlockType::Empty));
-    iterator_zip::return_zip(function, n, state, frame, strings, helpers);
-    wasm!(function;
-        End,
-        LocalGet(state), I32Const(SUSPENDED_START), I32Eq, If(BlockType::Empty),
-    );
+    // Behind the name gates, as in [`emit_helper_next`].
+    if helpers.name_gate(NameGate::IteratorZip) {
+        wasm!(function; LocalTee(kind), I32Const(CONCAT_KIND), I32Eq, If(BlockType::Empty));
+        iterator_zip::return_concat(function, n, state, frame, strings, helpers);
+        wasm!(function; End, LocalGet(kind), I32Const(ZIP_KIND), I32Eq, If(BlockType::Empty));
+        iterator_zip::return_zip(function, n, state, frame, strings, helpers);
+        wasm!(function; End);
+    } else {
+        wasm!(function; LocalSet(kind));
+    }
+    wasm!(function; LocalGet(state), I32Const(SUSPENDED_START), I32Eq, If(BlockType::Empty));
     set_state(function, n, COMPLETED);
     call_protocol(function, ProtocolOp::Close, n.it, None, helpers);
     wasm!(function; Drop);
     return_if_pending(function);
     emit_node(&done_result(), function, frame.scratch(), strings, helpers);
     wasm!(function; Return, End);
-    iterator_chunks::return_exhausted(function, n, kind, frame, strings, helpers);
+    if helpers.name_gate(NameGate::IteratorChunks) {
+        iterator_chunks::return_exhausted(function, n, kind, frame, strings, helpers);
+    }
     set_state(function, n, RUNNING);
     wasm!(function;
         LocalGet(n.h), I64Load(m64(HELPER_INNER_OFFSET)), LocalTee(n.m),

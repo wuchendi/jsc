@@ -229,3 +229,22 @@ fn raw_json_upsert_group_by_modules_validate() {
         validate(src, true, 1);
     }
 }
+
+/// Programs that keep `%IteratorHelperPrototype%`'s `next` / `return` with
+/// the concat / zip and chunking name gates closed (DESIGN.md §6.4), whose
+/// arms are then left out, and with only one of the two open.
+const HELPER_ARM_PROGRAMS: [&str; 3] = [
+    "const it = [1, 2, 3].values().map((x) => x * 2).flatMap((x) => [x]).drop(1).take(1); \
+     console.log(it.next().value, it.return().done, it.next().done)",
+    "const it = Iterator.zip([[1, 2]]).map((x) => x[0]); console.log(it.next().value, it.return().done)",
+    "const it = [1, 2, 3].values().chunks(2).filter(() => true); console.log(it.next().value, it.return().done)",
+];
+
+#[test]
+fn iterator_helper_arm_modules_validate() {
+    for src in HELPER_ARM_PROGRAMS {
+        validate(src, false, 0);
+        validate(src, true, 0);
+        validate(src, true, 1);
+    }
+}

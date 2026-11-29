@@ -38,12 +38,20 @@ const GROUP_BY_NOT_CALLABLE: [CalleeErrorText<'static>; 2] = [
     ],
 ];
 
+/// The static strings of `Object.groupBy` / `Map.groupBy`, interned only
+/// behind their name gate (DESIGN.md §6.4).
+pub(super) const GROUP_BY_STRINGS: [&str; 4] = [
+    GROUP_BY_NOT_CALLABLE[0][0],
+    GROUP_BY_NOT_CALLABLE[0][1],
+    GROUP_BY_NOT_CALLABLE[1][0],
+    GROUP_BY_NOT_CALLABLE[1][1],
+];
+
 /// The static strings of this family.
 pub(super) fn strings() -> impl Iterator<Item = &'static str> {
     DEFINE_PROPERTY_NON_OBJECT
         .into_iter()
         .chain(DEFINE_PROPERTIES_NON_OBJECT)
-        .chain(GROUP_BY_NOT_CALLABLE.into_iter().flatten())
         .chain(descriptor_strings())
 }
 

@@ -58,6 +58,7 @@ mod uri;
 mod weak;
 
 use crate::emit::realm::{ArrayCopyOp, DateBodyOp, DateSetOp, TypedArrayOp};
+pub(super) use crate::emit::realm::{NameGate, NameGates};
 pub(super) use array::{CallArg, call_spilling, emit_array_search};
 pub(super) use async_iter::{
     emit_async_iterator_complete, emit_async_iterator_next, emit_async_iterator_return,
@@ -113,11 +114,13 @@ fn arg_at(function: &mut FnBuilder<'_>, frame: Frame, i: u32, spread: u32, out: 
 /// The IR fragments the hand-written bodies emit with `K = k`, for the
 /// static-string scan; the binary-data ones only when `binary` (otherwise
 /// their bodies are stubs, [`gated_off`]).
-pub(super) fn fragments(k: u32, binary: bool) -> Vec<IrNode> {
+pub(super) fn fragments(k: u32, binary: bool, gates: NameGates) -> Vec<IrNode> {
     let mut nodes = array::fragments(k);
     nodes.extend(function::fragments(k));
     nodes.extend(map_set::fragments(k));
-    nodes.extend(set_methods::fragments());
+    if gates.open(NameGate::SetMethods) {
+        nodes.extend(set_methods::fragments());
+    }
     nodes.extend(promise::fragments(k));
     nodes.extend(generator::fragments(k));
     nodes.extend(generator::async_fragments(k));
@@ -126,7 +129,7 @@ pub(super) fn fragments(k: u32, binary: bool) -> Vec<IrNode> {
     nodes.extend(iter::fragments(k));
     nodes.extend(async_iter::fragments(k));
     nodes.extend(iterator::fragments());
-    nodes.extend(iterator_chunks::fragments());
+    nodes.extend(iterator_chunks::fragments(gates));
     if binary {
         nodes.extend(array_buffer::fragments(k));
         nodes.extend(typed_array::fragments(k));
@@ -346,7 +349,14 @@ fn declare_error_scratch(b: &mut FnBuilder<'_>) {
 /// when `binary` (DESIGN.md §4.2), and the `BigInt` builtins' only when
 /// `bigints` (DESIGN.md §6.10.9): their bodies are otherwise stubs
 /// ([`gated_off`]) that look up none.
-pub(super) fn strings(binary: bool, bigints: bool) -> impl Iterator<Item = &'static str> {
+pub(super) fn strings(
+    binary: bool,
+    bigints: bool,
+    gates: NameGates,
+) -> impl Iterator<Item = &'static str> {
+    // A closed name gate's builtins are stubs ([`gated_off`]) and its helper
+    // arms are left out, so its strings are not interned (DESIGN.md §6.4).
+    let open = |gate| gates.open(gate);
     let binary_families = binary
         .then(|| {
             array_buffer::strings()
@@ -360,6 +370,9 @@ pub(super) fn strings(binary: bool, bigints: bool) -> impl Iterator<Item = &'sta
     object::STRINGS
         .into_iter()
         .chain(object_static::strings())
+        .chain(gated(open(NameGate::GroupBy), || {
+            object_static::GROUP_BY_STRINGS
+        }))
         .chain(function::STRINGS)
         .chain(error::STRINGS)
         .chain(array::strings())
@@ -368,9 +381,15 @@ pub(super) fn strings(binary: bool, bigints: bool) -> impl Iterator<Item = &'sta
         .chain(number::STRINGS)
         .chain(number::SUM_STRINGS)
         .chain(map_set::strings())
-        .chain(set_methods::strings())
+        .chain(gated(open(NameGate::SetMethods), || set_methods::STRINGS))
+        .chain(set_methods::KEYS)
         .chain(weak::strings())
+        .chain(gated(open(NameGate::Upsert), map_set::upsert_strings))
+        .chain(gated(open(NameGate::Upsert), weak::upsert_strings))
         .chain(promise::strings())
+        .chain(gated(open(NameGate::PromiseKeyed), || {
+            promise::KEYED_STRINGS
+        }))
         .chain(generator::strings())
         .chain(generator::async_strings())
         .chain(json::strings())
@@ -378,14 +397,29 @@ pub(super) fn strings(binary: bool, bigints: bool) -> impl Iterator<Item = &'sta
         .chain(iter::strings())
         .chain(async_iter::strings())
         .chain(iterator::STRINGS)
-        .chain(iterator_zip::STRINGS)
-        .chain(iterator_chunks::STRINGS)
+        .chain(gated(open(NameGate::IteratorZip), || iterator_zip::STRINGS))
+        .chain(iterator_zip::KEYS)
+        .chain(gated(open(NameGate::IteratorChunks), || {
+            iterator_chunks::CHUNK_STRINGS
+        }))
+        .chain(gated(open(NameGate::IteratorSearch), || {
+            iterator_chunks::SEARCH_STRINGS
+        }))
+        .chain(iterator_chunks::KEYS)
         .chain(binary_families)
         .chain(proxy_strings())
         .chain(bigints.then_some(bigint::STRINGS).into_iter().flatten())
         .chain(base64)
-        .chain(uri::strings())
+        .chain(gated(open(NameGate::Uri), || uri::STRINGS))
         .chain([TYPE_ERROR_STACK_PREFIX])
+}
+
+/// `strings()` when `open`, else nothing.
+fn gated<I: IntoIterator<Item = &'static str>>(
+    open: bool,
+    strings: impl FnOnce() -> I,
+) -> impl Iterator<Item = &'static str> {
+    open.then(strings).into_iter().flatten()
 }
 
 /// The static strings only the `Proxy` builtins (with `proxies` open) and the
@@ -426,7 +460,8 @@ pub(super) fn emit_builtin(
 /// `matchAll` / `search` (which `RegExpCreate`) while the `RegExp` gate is
 /// closed (design/regexp.md §3.8), a disposal builtin
 /// ([`Builtin::is_disposal`]) while the disposal gate is closed (DESIGN.md
-/// §7.10.5). Its body is then an `unreachable` stub
+/// §7.10.5), a builtin of a closed name gate ([`Builtin::name_gate`],
+/// DESIGN.md §6.4). Its body is then an `unreachable` stub
 /// that records no shake uses, so a name-only registry match (`"get"`,
 /// `"set"`, `"apply"`, ...) keeps nothing behind it.
 fn gated_off(builtin: Builtin, helpers: Helpers<'_>) -> bool {
@@ -436,6 +471,12 @@ fn gated_off(builtin: Builtin, helpers: Helpers<'_>) -> bool {
         _ if builtin.is_bigint() => !helpers.bigints(),
         _ if builtin.is_regexp() => !helpers.regexp(),
         _ if builtin.is_disposal() => !helpers.disposal(),
+        _ if builtin
+            .name_gate()
+            .is_some_and(|gate| !helpers.name_gate(gate)) =>
+        {
+            true
+        }
         Builtin::StringMethod(StringOp::Match | StringOp::MatchAll | StringOp::Search) => {
             !helpers.regexp()
         }
