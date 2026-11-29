@@ -1900,7 +1900,10 @@ that hands out a property chosen by a run-time key (`shake.rs::runtime_key`,
 an IR mirror of every `note_runtime_key` / `note_listed_values` site: it
 names `defineProperty`, `defineProperties`, `create`,
 `getOwnPropertyDescriptor(s)`, `__lookupGetter__` / `__lookupSetter__` or
-`stringify`; `get` while `%Reflect%` can be held; `parse` or `assign`, an
+`stringify`; `get` while `%Reflect%` can be held, also as the method of a
+guarded builtin call whose key argument is not a constant (`Reflect.get(o,
+k)` lowers to an `IrNode::ProtoGuard` for `get`'s `Map` fast path and holds
+`get` as text, not as an `IrNode::Str`); `parse` or `assign`, an
 inline `Object.values` / `entries`, `JSON.parse` or an object spread / rest
 while a proxy can be held);
 `replace` / `replaceAll` / `split` never create a `RegExp` and leave it

@@ -198,17 +198,24 @@ const LISTED_VALUES_NAMES: [&str; 2] = ["parse", "assign"];
 /// or a string; a builtin of those reachable no other way, as no runtime
 /// body names one), or lowers to such code (`JSON.stringify`'s
 /// `__json_rep`; with proxies, the inline `Object.values` / `entries`,
-/// `CopyDataProperties`'s `__copy_data`, the inline `JSON.parse`). `reflect`
-/// and `proxies` are the program's `Reflect` and `Proxy` gates. A sound
-/// superset of the shaker's record: it ignores the constant-key-callee and
-/// unkept-builtin exemptions (design/regexp.md §3.8).
+/// `CopyDataProperties`'s `__copy_data`, the inline `JSON.parse`). A guarded
+/// builtin call ([`IrNode::ProtoGuard`], e.g. `Reflect.get(o, k)`, which
+/// lowers so for `get`'s `Map` fast path) holds its method name as text, not
+/// as an [`IrNode::Str`]: it names its key unless it is a
+/// [`constant_key_call`]. `reflect` and `proxies` are the program's
+/// `Reflect` and `Proxy` gates. A sound superset of the shaker's record: it
+/// ignores the unkept-builtin exemption, and the constant-key-callee one
+/// outside a guarded call (design/regexp.md §3.8).
 pub(super) fn runtime_key(node: &IrNode, reflect: bool, proxies: bool) -> bool {
-    let named = |names: &[&str], s: &crate::ir::JsStr| names.iter().any(|name| s == *name);
+    let named = |is: &dyn Fn(&str) -> bool| {
+        RUNTIME_KEY_NAMES.iter().any(|name| is(name))
+            || (reflect && REFLECT_RUNTIME_KEY_NAMES.iter().any(|name| is(name)))
+            || (proxies && LISTED_VALUES_NAMES.iter().any(|name| is(name)))
+    };
     match node {
-        IrNode::Str(s) => {
-            named(&RUNTIME_KEY_NAMES, s)
-                || (reflect && named(&REFLECT_RUNTIME_KEY_NAMES, s))
-                || (proxies && named(&LISTED_VALUES_NAMES, s))
+        IrNode::Str(s) => named(&|name| s == name),
+        IrNode::ProtoGuard { key, args, .. } => {
+            !constant_key_call(key.as_str(), args) && named(&|name| key == name)
         }
         IrNode::JsonStringify { .. } => true,
         IrNode::ObjectBuiltin {
