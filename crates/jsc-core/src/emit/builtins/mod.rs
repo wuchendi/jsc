@@ -46,6 +46,7 @@ mod proxy;
 mod reflect;
 mod regexp;
 mod regexp_symbols;
+mod set_methods;
 mod string;
 mod symbol;
 mod typed_array;
@@ -111,6 +112,7 @@ pub(super) fn fragments(k: u32, binary: bool) -> Vec<IrNode> {
     let mut nodes = array::fragments(k);
     nodes.extend(function::fragments(k));
     nodes.extend(map_set::fragments(k));
+    nodes.extend(set_methods::fragments());
     nodes.extend(promise::fragments(k));
     nodes.extend(generator::fragments(k));
     nodes.extend(generator::async_fragments(k));
@@ -360,6 +362,7 @@ pub(super) fn strings(binary: bool, bigints: bool) -> impl Iterator<Item = &'sta
         .chain(number::STRINGS)
         .chain(number::SUM_STRINGS)
         .chain(map_set::strings())
+        .chain(set_methods::strings())
         .chain(weak::strings())
         .chain(promise::strings())
         .chain(generator::strings())
@@ -535,7 +538,7 @@ fn emit_builtin_body(
         | Builtin::IsArray
         | Builtin::DateNow => emit_fragment(builtin, f, frame, strings, helpers),
         // `WeakOp`, `WeakCell`, `ArrayBuffer`, `DataView`, `TypedArray`, `Proxy`,
-        // `Reflect`, `Base64`.
+        // `Reflect`, `Base64`, `SetMethod`.
         _ => emit_handle_family(builtin, f, frame, strings, helpers),
     }
 }
@@ -697,6 +700,7 @@ fn emit_object_family(
             map_set::emit_for_each(set, f, frame, strings, helpers);
         }
         Builtin::CollectionSize { set } => map_set::emit_size(set, f, frame, strings, helpers),
+        Builtin::SetMethod(op) => set_methods::emit(op, f, frame, strings, helpers),
         Builtin::Ctor(BuiltinCtor::Map) => map_set::emit_ctor(false, f, frame, strings, helpers),
         Builtin::Ctor(BuiltinCtor::Set) => map_set::emit_ctor(true, f, frame, strings, helpers),
         Builtin::Ctor(BuiltinCtor::Symbol) => symbol::emit_ctor(f, frame, strings, helpers),
