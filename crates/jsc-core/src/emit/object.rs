@@ -197,6 +197,9 @@ fn emit_define_entry(
             emit_node(expr, function, scratch, strings, helpers);
             function.instruction(&Instruction::I32Const(1));
             function.instruction(&Instruction::Call(helpers.to_key));
+            // A converted key may be a fresh string: the value below can
+            // allocate, so the stacked key is rooted until `__define` takes it.
+            function.root_temp(TempClass::Base);
         }
     }
     if let IrNode::MakeAccessor { getter, setter } = value {

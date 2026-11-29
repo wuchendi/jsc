@@ -81,6 +81,18 @@ fn gc_keeps_partially_built_literals() {
     );
 }
 
+/// A computed or numeric object-literal key converted to a fresh string
+/// survives the allocations of its value (and of an accessor half).
+#[test]
+fn gc_keeps_computed_literal_keys() {
+    same_under_stress(
+        "const k = 'k' + 1;
+         let o = { 42: 'v' + 1, [k + 2]: 'w' + 2, [3.5]: String(7), get [k + 'g']() { return 'g' + 1 } };
+         console.log(Object.keys(o).join(), o[42], o.k12, o['3.5'], o.k1g);",
+        "42,k12,3.5,k1g v1 w2 7 g1\n",
+    );
+}
+
 /// A suspended generator's frame (its `env` cells) survives collections
 /// between resumptions.
 #[test]
