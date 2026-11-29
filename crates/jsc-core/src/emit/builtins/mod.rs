@@ -456,7 +456,6 @@ fn emit_builtin_body(
         | Builtin::BoundCall
         | Builtin::ThrowTypeError
         | Builtin::MethodCall => emit_function_family(builtin, f, frame, strings, helpers),
-        Builtin::ErrorToString => error::emit_to_string(f, frame, strings, helpers),
         Builtin::ArrayPush
         | Builtin::ArrayPop
         | Builtin::ArrayHof(_)
@@ -537,7 +536,7 @@ fn emit_builtin_body(
         | Builtin::IsArray
         | Builtin::DateNow => emit_fragment(builtin, f, frame, strings, helpers),
         // `WeakOp`, `WeakCell`, `ArrayBuffer`, `DataView`, `TypedArray`, `Proxy`,
-        // `Reflect`, `Base64`, `Uri`.
+        // `Reflect`, `Base64`, `Uri`, `Error.prototype.toString`, `Error.isError`.
         _ => emit_handle_family(builtin, f, frame, strings, helpers),
     }
 }
@@ -545,8 +544,8 @@ fn emit_builtin_body(
 /// Emit the body of a weak-collection ([`weak::emit`]), `ArrayBuffer`
 /// ([`array_buffer::emit`]), `DataView` ([`data_view::emit`]), typed-array
 /// ([`typed_array::emit`]) or `Proxy` ([`proxy::emit`]) builtin into `f`
-/// (the families with a type byte of their own), or a `Reflect` function
-/// ([`reflect::emit`]).
+/// (the families with a type byte of their own), a `Reflect` function
+/// ([`reflect::emit`]), or an `Error` method ([`error::emit`]).
 fn emit_handle_family(
     builtin: Builtin,
     f: &mut FnBuilder<'_>,
@@ -555,6 +554,9 @@ fn emit_handle_family(
     helpers: Helpers<'_>,
 ) {
     match builtin {
+        Builtin::ErrorToString | Builtin::ErrorIsError => {
+            error::emit(builtin, f, frame, strings, helpers);
+        }
         Builtin::ArrayBuffer(_) => array_buffer::emit(builtin, f, frame, strings, helpers),
         Builtin::DataView(_) => data_view::emit(builtin, f, frame, strings, helpers),
         Builtin::TypedArray(op) if TypedArrayOp::METHODS.contains(&op) => {

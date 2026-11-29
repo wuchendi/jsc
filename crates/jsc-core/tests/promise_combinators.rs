@@ -1,10 +1,13 @@
 //! Integration tests: the `Promise` combinators `all` / `allSettled` / `any`
 //! / `race` over the iteration protocol, `Promise.resolve` / `reject` with
-//! `this` as the constructor, and `Math.sumPrecise`
-//! (DESIGN.md §6.7, Y3-T4).
+//! `this` as the constructor, the keyed combinators `allKeyed` /
+//! `allSettledKeyed`, `Promise.try`, and `Math.sumPrecise` (DESIGN.md §6.7).
 
 mod common;
-use common::{assert_bool, assert_nan, assert_number, assert_output, assert_string};
+use common::{
+    assert_bool, assert_nan, assert_number, assert_output, assert_same_under_gc_stress,
+    assert_string,
+};
 
 // --- Promise.all ------------------------------------------------------------------
 
@@ -385,5 +388,228 @@ fn sum_precise_rejects_non_numbers_and_closes() {
     assert_bool(
         "try { Math.sumPrecise(5); false } catch (e) { e instanceof TypeError }",
         true,
+    );
+}
+
+// --- Promise.try --------------------------------------------------------------------
+
+#[test]
+fn try_resolves_with_the_callback_result_and_passes_the_arguments() {
+    assert_output(
+        "Promise.try((a, b, c, d) => [a, b, c, d].join(','), 1, 2, 3, 4)
+           .then((v) => console.log(v))",
+        "1,2,3,4\n",
+    );
+    assert_output(
+        "Promise.try(function () { return arguments.length; }).then((v) => console.log(v))",
+        "0\n",
+    );
+}
+
+#[test]
+fn try_turns_a_sync_throw_into_a_rejection() {
+    assert_output(
+        "const p = Promise.try(() => { throw new Error('boom'); });
+         console.log(p instanceof Promise);
+         p.then(() => console.log('no'), (e) => console.log(e.message));",
+        "true\nboom\n",
+    );
+    assert_output(
+        "Promise.try(42).then(() => console.log('no'), (e) => console.log(e instanceof TypeError))",
+        "true\n",
+    );
+}
+
+#[test]
+fn try_returns_a_promise_of_the_receiver_unwrapped() {
+    assert_bool(
+        "const p = Promise.resolve(1); Promise.try(() => p) === p",
+        true,
+    );
+    assert_bool(
+        "class Sub extends Promise {}
+         const p = Sub.try(() => 1);
+         p instanceof Sub && p.constructor === Sub",
+        true,
+    );
+    assert_bool(
+        "class Sub extends Promise {}
+         const p = Sub.resolve(1);
+         Sub.try(() => p) === p && Promise.try(() => p) !== p",
+        true,
+    );
+}
+
+#[test]
+fn try_requires_an_object_constructor_receiver() {
+    assert_bool(
+        "let ok = true;
+         for (const c of [undefined, null, 1, 's', true, Symbol()]) {
+           try { Promise.try.call(c, () => 1); ok = false; } catch (e) { ok = ok && e instanceof TypeError; }
+         }
+         try { Promise.try.call({}, () => 1); ok = false; } catch (e) { ok = ok && e instanceof TypeError; }
+         ok",
+        true,
+    );
+    assert_bool(
+        "function C() { throw new RangeError('x'); }
+         try { Promise.try.call(C, () => 1); false } catch (e) { e instanceof RangeError }",
+        true,
+    );
+}
+
+#[test]
+fn try_descriptor_length_name_not_constructor() {
+    assert_string(
+        "const d = Object.getOwnPropertyDescriptor(Promise, 'try');
+         [d.writable, d.enumerable, d.configurable, Promise.try.length, Promise.try.name].join(',')",
+        "true,false,true,1,try",
+    );
+    assert_bool(
+        "try { new Promise.try(() => 1); false } catch (e) { e instanceof TypeError }",
+        true,
+    );
+}
+
+// --- Promise.allKeyed / allSettledKeyed ---------------------------------------------
+
+#[test]
+fn all_keyed_resolves_a_null_prototype_object_in_key_order() {
+    assert_output(
+        "let r1; const p1 = new Promise((r) => { r1 = r; });
+         Promise.allKeyed({ b: p1, a: 2, c: Promise.resolve(3) }).then((v) => {
+           console.log(Object.getPrototypeOf(v) === null);
+           console.log(Reflect.ownKeys(v).join(','));
+           console.log(v.a + v.b + v.c);
+           const d = Object.getOwnPropertyDescriptor(v, 'b');
+           console.log([d.writable, d.enumerable, d.configurable].join(','));
+         });
+         Promise.resolve().then(() => r1(1));",
+        "true\nb,a,c\n6\ntrue,true,true\n",
+    );
+    assert_output(
+        "Promise.allKeyed({}).then((v) => console.log(Reflect.ownKeys(v).length))",
+        "0\n",
+    );
+}
+
+#[test]
+fn all_keyed_includes_symbol_keys_and_skips_non_enumerable_and_inherited() {
+    assert_output(
+        "const s = Symbol('s');
+         const o = Object.create({ inherited: 1 });
+         o.x = 'x'; o[s] = Promise.resolve('sym');
+         Object.defineProperty(o, 'hidden', { value: 3, enumerable: false });
+         Promise.allKeyed(o).then((v) => {
+           console.log(Object.keys(v).join(','));
+           console.log(v[s]);
+           console.log('hidden' in v, 'inherited' in v);
+         });",
+        "x\nsym\nfalse false\n",
+    );
+    assert_output(
+        "function fn() {} fn.key = Promise.resolve('val');
+         Promise.allKeyed(fn).then((v) => console.log(Reflect.ownKeys(v).join(',') + ' ' + v.key))",
+        "key val\n",
+    );
+}
+
+#[test]
+fn all_keyed_rejects_with_the_first_rejection_and_for_a_non_object() {
+    assert_output(
+        "Promise.allKeyed({ a: 1, b: Promise.reject('e1'), c: Promise.reject('e2') })
+           .then(() => console.log('no'), (e) => console.log(e))",
+        "e1\n",
+    );
+    assert_output(
+        "Promise.all([undefined, null, 1, 's'].map((v) =>
+           Promise.allKeyed(v).then(() => 'no', (e) => e instanceof TypeError)))
+           .then((r) => console.log(r.join(',')))",
+        "true,true,true,true\n",
+    );
+    assert_output(
+        "const o = { get a() { throw 'getter'; } };
+         Promise.allKeyed(o).then(() => console.log('no'), (e) => console.log(e))",
+        "getter\n",
+    );
+}
+
+#[test]
+fn all_keyed_reads_resolve_once_and_calls_it_per_enumerable_key() {
+    assert_output(
+        "const orig = Promise.resolve; let gets = 0, calls = 0;
+         Object.defineProperty(Promise, 'resolve', { configurable: true, get() {
+           gets++; return function (v) { calls++; return orig.call(Promise, v); };
+         } });
+         const o = { a: 1, b: 2 };
+         Object.defineProperty(o, 'h', { value: 3, enumerable: false });
+         Promise.allKeyed(o);
+         console.log(gets + ' ' + calls);",
+        "1 2\n",
+    );
+    assert_output(
+        "delete Promise.resolve;
+         Promise.allKeyed({ a: 1 }).then(() => console.log('no'), (e) => console.log(e instanceof TypeError))",
+        "true\n",
+    );
+}
+
+#[test]
+fn all_settled_keyed_reports_every_outcome() {
+    assert_output(
+        "Promise.allSettledKeyed({ a: 1, b: Promise.reject(2), c: Promise.resolve(3) })
+           .then((r) => {
+             console.log(Object.getPrototypeOf(r) === null);
+             console.log(JSON.stringify(r));
+           })",
+        "true\n{\"a\":{\"status\":\"fulfilled\",\"value\":1},\"b\":{\"status\":\"rejected\",\"reason\":2},\"c\":{\"status\":\"fulfilled\",\"value\":3}}\n",
+    );
+}
+
+#[test]
+fn keyed_combinators_with_a_proxy_argument() {
+    assert_output(
+        "const p = new Proxy({ a: 1, b: 2 }, { ownKeys() { return ['b', 'a']; } });
+         Promise.allKeyed(p).then((v) => console.log(Object.keys(v).join(',')))",
+        "b,a\n",
+    );
+    assert_output(
+        "const p = new Proxy({ k: 1 }, { getOwnPropertyDescriptor() { throw 'gopd'; } });
+         Promise.allKeyed(p).then(() => console.log('no'), (e) => console.log(e))",
+        "gopd\n",
+    );
+    assert_output(
+        "const p = new Proxy({}, { ownKeys() { throw 'keys'; } });
+         Promise.allSettledKeyed(p).then(() => console.log('no'), (e) => console.log(e))",
+        "keys\n",
+    );
+}
+
+#[test]
+fn keyed_descriptors_length_name() {
+    assert_string(
+        "['allKeyed', 'allSettledKeyed'].map((k) => {
+           const d = Object.getOwnPropertyDescriptor(Promise, k);
+           return [d.writable, d.enumerable, d.configurable, Promise[k].length, Promise[k].name].join(',');
+         }).join(' ')",
+        "true,false,true,1,allKeyed true,false,true,1,allSettledKeyed",
+    );
+    assert_bool(
+        "try { new Promise.allKeyed({}); false } catch (e) { e instanceof TypeError }",
+        true,
+    );
+}
+
+#[test]
+fn all_keyed_over_many_keys_under_gc_stress() {
+    assert_same_under_gc_stress(
+        "const o = {};
+         for (let i = 0; i < 300; i++) o['k' + i] = i % 3 ? Promise.resolve(i) : i;
+         Promise.allKeyed(o).then((v) => {
+           let sum = 0; for (const k of Object.keys(v)) sum += v[k];
+           console.log(Object.keys(v).length + ' ' + sum + ' ' + Object.keys(v)[299]);
+         });
+         Promise.allSettledKeyed(o).then((v) => console.log(v.k7.status + ' ' + v.k7.value));",
+        "300 44850 k299\nfulfilled 7\n",
     );
 }

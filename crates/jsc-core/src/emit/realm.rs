@@ -548,6 +548,8 @@ pub(super) enum Builtin {
     BoundCall,
     /// `Error.prototype.toString`.
     ErrorToString,
+    /// `Error.isError`.
+    ErrorIsError,
     /// A `Math` method (`Math.floor`, `Math.max`, ..).
     Math(MathOp),
     /// `JSON.stringify`.
@@ -1667,13 +1669,16 @@ impl IteratorOp {
 }
 
 /// The `Promise` statics, in installation order.
-const PROMISE_STATICS: [Builtin; 6] = [
+const PROMISE_STATICS: [Builtin; 9] = [
     Builtin::PromiseStatic(PromiseStaticOp::Combinator(CombinatorOp::All)),
+    Builtin::PromiseStatic(PromiseStaticOp::Combinator(CombinatorOp::AllKeyed)),
     Builtin::PromiseStatic(PromiseStaticOp::Combinator(CombinatorOp::AllSettled)),
+    Builtin::PromiseStatic(PromiseStaticOp::Combinator(CombinatorOp::AllSettledKeyed)),
     Builtin::PromiseStatic(PromiseStaticOp::Combinator(CombinatorOp::Any)),
     Builtin::PromiseStatic(PromiseStaticOp::Combinator(CombinatorOp::Race)),
     Builtin::PromiseStatic(PromiseStaticOp::Resolve),
     Builtin::PromiseStatic(PromiseStaticOp::Reject),
+    Builtin::PromiseStatic(PromiseStaticOp::Try),
 ];
 
 /// The `Promise` statics.
@@ -1683,7 +1688,10 @@ pub(super) enum PromiseStaticOp {
     Resolve,
     /// `Promise.reject`.
     Reject,
-    /// `Promise.all` / `allSettled` / `any` / `race`.
+    /// `Promise.try`.
+    Try,
+    /// `Promise.all` / `allSettled` / `any` / `race` / `allKeyed` /
+    /// `allSettledKeyed`.
     Combinator(CombinatorOp),
 }
 
@@ -1693,13 +1701,14 @@ impl PromiseStaticOp {
         match self {
             Self::Resolve => "resolve",
             Self::Reject => "reject",
+            Self::Try => "try",
             Self::Combinator(op) => op.name(),
         }
     }
 }
 
-/// The `Promise` combinators over an iterable (DESIGN.md
-/// §6.7).
+/// The `Promise` combinators over an iterable, and the keyed ones over the
+/// own enumerable properties of an object (DESIGN.md §6.7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CombinatorOp {
     /// `Promise.all`.
@@ -1710,11 +1719,22 @@ pub(super) enum CombinatorOp {
     Any,
     /// `Promise.race`.
     Race,
+    /// `Promise.allKeyed`.
+    AllKeyed,
+    /// `Promise.allSettledKeyed`.
+    AllSettledKeyed,
 }
 
 impl CombinatorOp {
     /// Every op, in [`Builtin::ALL`] order.
-    const ALL: [CombinatorOp; 4] = [Self::All, Self::AllSettled, Self::Any, Self::Race];
+    const ALL: [CombinatorOp; 6] = [
+        Self::All,
+        Self::AllSettled,
+        Self::Any,
+        Self::Race,
+        Self::AllKeyed,
+        Self::AllSettledKeyed,
+    ];
 
     /// The builtin's `name`.
     pub(super) fn name(self) -> &'static str {
@@ -1723,7 +1743,20 @@ impl CombinatorOp {
             Self::AllSettled => "allSettled",
             Self::Any => "any",
             Self::Race => "race",
+            Self::AllKeyed => "allKeyed",
+            Self::AllSettledKeyed => "allSettledKeyed",
         }
+    }
+
+    /// Whether the combinator walks the own enumerable properties of an
+    /// object rather than an iterable.
+    pub(super) fn keyed(self) -> bool {
+        matches!(self, Self::AllKeyed | Self::AllSettledKeyed)
+    }
+
+    /// Whether the combinator records `{ status, value | reason }` objects.
+    pub(super) fn settled(self) -> bool {
+        matches!(self, Self::AllSettled | Self::AllSettledKeyed)
     }
 }
 
@@ -1762,9 +1795,11 @@ pub(super) enum SpeciesOp {
     /// A resolve / reject element function of a `Promise` combinator: `env`
     /// is `[state, index, alreadyCalled]`, `state` the combinator's shared
     /// `[values, remainingElements, settle]` (`settle` the capability's
-    /// `resolve`, or its `reject` for `any`).
+    /// `resolve`, or its `reject` for `any`; a keyed combinator appends its
+    /// `keys`).
     Element {
-        /// The combinator (`all`, `allSettled` or `any`).
+        /// The combinator (`all`, `allSettled`, `any`, `allKeyed` or
+        /// `allSettledKeyed`).
         combinator: CombinatorOp,
         /// The rejection element (`allSettled`'s `onRejected`, `any`'s
         /// reject element) rather than the fulfillment one.
@@ -1774,7 +1809,7 @@ pub(super) enum SpeciesOp {
 
 impl SpeciesOp {
     /// Every op, in [`Builtin::ALL`] order.
-    const ALL: [SpeciesOp; 15] = [
+    const ALL: [SpeciesOp; 18] = [
         Self::Getter(BuiltinCtor::Array),
         Self::Getter(BuiltinCtor::Map),
         Self::Getter(BuiltinCtor::Set),
@@ -1800,6 +1835,18 @@ impl SpeciesOp {
         },
         Self::Element {
             combinator: CombinatorOp::Any,
+            reject: true,
+        },
+        Self::Element {
+            combinator: CombinatorOp::AllKeyed,
+            reject: false,
+        },
+        Self::Element {
+            combinator: CombinatorOp::AllSettledKeyed,
+            reject: false,
+        },
+        Self::Element {
+            combinator: CombinatorOp::AllSettledKeyed,
             reject: true,
         },
     ];
@@ -2585,7 +2632,7 @@ impl StringOp {
 
 impl Builtin {
     /// Every builtin, in funcref-table (and `__fn_info`) order.
-    pub(super) const ALL: [Builtin; 510] = [
+    pub(super) const ALL: [Builtin; 517] = [
         Self::FunctionPrototype,
         Self::HasOwnProperty,
         Self::ObjectToString,
@@ -3192,6 +3239,13 @@ impl Builtin {
         Self::RegExp(RegExpOp::ALL[19]),
         Self::RegExp(RegExpOp::ALL[20]),
         Self::RegExp(RegExpOp::ALL[21]),
+        Self::PromiseStatic(PromiseStaticOp::Try),
+        Self::PromiseStatic(PromiseStaticOp::Combinator(CombinatorOp::ALL[4])),
+        Self::PromiseStatic(PromiseStaticOp::Combinator(CombinatorOp::ALL[5])),
+        Self::Species(SpeciesOp::ALL[15]),
+        Self::Species(SpeciesOp::ALL[16]),
+        Self::Species(SpeciesOp::ALL[17]),
+        Self::ErrorIsError,
     ];
 
     /// The function's `name`.
@@ -3284,6 +3338,7 @@ impl Builtin {
             Self::ObjectStatic(ObjectBuiltinOp::Entries) => "entries",
             Self::ObjectReflect(op) => op.name(),
             Self::IsArray => "isArray",
+            Self::ErrorIsError => "isError",
             Self::ArrayOf => "of",
             Self::ArrayFrom => "from",
             Self::PromiseStatic(op) => op.name(),
@@ -4041,6 +4096,45 @@ pub(super) fn registry() -> Vec<Entry> {
     entries
 }
 
+/// The static methods installed on the constructor `ctor`.
+fn ctor_statics(ctor: BuiltinCtor) -> &'static [Builtin] {
+    match ctor {
+        BuiltinCtor::Object => &OBJECT_STATICS,
+        BuiltinCtor::Array => &[
+            Builtin::IsArray,
+            Builtin::ArrayOf,
+            Builtin::ArrayFrom,
+            Builtin::Iter(IterOp::Async(AsyncIterOp::FromAsync(FromAsyncOp::Entry))),
+        ],
+        BuiltinCtor::String => &[
+            Builtin::StringFromCharCode,
+            Builtin::StringFromCodePoint,
+            Builtin::StringRaw,
+        ],
+        BuiltinCtor::Promise => &PROMISE_STATICS,
+        BuiltinCtor::Error(ErrorKind::Error) => &[Builtin::ErrorIsError],
+        BuiltinCtor::Date => &[
+            Builtin::DateNow,
+            Builtin::DateBody(DateBodyOp::Utc),
+            Builtin::DateBody(DateBodyOp::Parse),
+        ],
+        BuiltinCtor::Iterator => &[Builtin::Iterator(IteratorOp::From)],
+        BuiltinCtor::Symbol => &[
+            Builtin::Symbol(SymbolOp::For),
+            Builtin::Symbol(SymbolOp::KeyFor),
+        ],
+        BuiltinCtor::Number => &[
+            Builtin::NumberIs(NumberTest::Integer),
+            Builtin::NumberIs(NumberTest::SafeInteger),
+            Builtin::NumberIs(NumberTest::Finite),
+            Builtin::NumberIs(NumberTest::NaN),
+            Builtin::ParseFloat,
+            Builtin::ParseInt,
+        ],
+        _ => &[],
+    }
+}
+
 /// The constructors' own properties (`length`, `name`, the non-writable
 /// `prototype`, statics), each prototype's `constructor` back-link, and the
 /// prototype methods ([`Builtin::prototype`]).
@@ -4072,40 +4166,7 @@ fn constructor_entries(entries: &mut Vec<Entry>) {
             CONST_ATTRS,
             Value::Intrinsic(prototype),
         ));
-        let statics: &[Builtin] = match ctor {
-            BuiltinCtor::Object => &OBJECT_STATICS,
-            BuiltinCtor::Array => &[
-                Builtin::IsArray,
-                Builtin::ArrayOf,
-                Builtin::ArrayFrom,
-                Builtin::Iter(IterOp::Async(AsyncIterOp::FromAsync(FromAsyncOp::Entry))),
-            ],
-            BuiltinCtor::String => &[
-                Builtin::StringFromCharCode,
-                Builtin::StringFromCodePoint,
-                Builtin::StringRaw,
-            ],
-            BuiltinCtor::Promise => &PROMISE_STATICS,
-            BuiltinCtor::Date => &[
-                Builtin::DateNow,
-                Builtin::DateBody(DateBodyOp::Utc),
-                Builtin::DateBody(DateBodyOp::Parse),
-            ],
-            BuiltinCtor::Iterator => &[Builtin::Iterator(IteratorOp::From)],
-            BuiltinCtor::Symbol => &[
-                Builtin::Symbol(SymbolOp::For),
-                Builtin::Symbol(SymbolOp::KeyFor),
-            ],
-            BuiltinCtor::Number => &[
-                Builtin::NumberIs(NumberTest::Integer),
-                Builtin::NumberIs(NumberTest::SafeInteger),
-                Builtin::NumberIs(NumberTest::Finite),
-                Builtin::NumberIs(NumberTest::NaN),
-                Builtin::ParseFloat,
-                Builtin::ParseInt,
-            ],
-            _ => &[],
-        };
+        let statics = ctor_statics(ctor);
         for &builtin in statics {
             let method = Value::Method(builtin);
             entries.push(entry(intrinsic, builtin.name(), METHOD_ATTRS, method));
