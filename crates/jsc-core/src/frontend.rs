@@ -6,7 +6,11 @@
 //! stripped here, so later compiler passes only ever see plain ECMAScript.
 
 use swc_common::{BytePos, FileName, GLOBALS, Globals, Mark, SourceMap, Span, Spanned, sync::Lrc};
-use swc_ecma_ast::{ClassMethod, MethodProp, Program};
+use swc_ecma_ast::{
+    AutoAccessor, ClassMethod, ClassProp, ForStmt, GetterProp, Ident, IdentName, MethodProp,
+    ModuleExportName, PrivateMethod, PrivateName, PrivateProp, Program, SetterProp, Str, TaggedTpl,
+    Tpl,
+};
 use swc_ecma_parser::{EsSyntax, Parser, StringInput, Syntax, TsSyntax, lexer::Lexer};
 use swc_ecma_transforms_base::resolver;
 use swc_ecma_transforms_typescript::strip;
@@ -62,6 +66,7 @@ pub fn parse(src: &str, dialect: Dialect) -> anyhow::Result<Program> {
         return Err(to_compile_error(e).into());
     }
     check_async_methods(&program, src, fm.start_pos)?;
+    check_source_text(&program, src, fm.start_pos)?;
     if dialect == Dialect::Ts {
         GLOBALS.set(&Globals::new(), || {
             let unresolved_mark = Mark::new();
@@ -134,4 +139,335 @@ fn line_break_after_async(head: &str) -> bool {
         }
     }
     broke && rest.ends_with("async")
+}
+
+/// Reject the early errors only visible in the source text, which swc's
+/// lexer lets through (all code is strict):
+///
+/// - an identifier spelled with a `\u` escape whose name is a reserved word
+///   (`var \u{62}reak`), whose first character is not an `IdentifierStart`
+///   (`var \u200D`), or whose `\u{…}` escape holds a `_` (an
+///   `IdentifierName` is checked for the last two only);
+/// - an escape in a modifier before a member name (`g\u0065t m(){}`,
+///   `st\u0061tic m(){}`);
+/// - in a string literal or an untagged template, a `\8` / `\9`, a `\0`
+///   followed by a decimal digit, a legacy octal escape, or a `_` in a
+///   `\u{…}` escape;
+/// - a missing `;` after a `for` statement's condition (`for (a; b\n)`: ASI
+///   never inserts a `;` in a `for` head).
+fn check_source_text(program: &Program, src: &str, start: BytePos) -> anyhow::Result<()> {
+    let mut scan = SourceScan {
+        src,
+        start,
+        module: matches!(program, Program::Module(_)),
+        error: None,
+    };
+    program.visit_with(&mut scan);
+    scan.error.map_or(Ok(()), |e| Err(e.into()))
+}
+
+/// The visitor of [`check_source_text`].
+struct SourceScan<'a> {
+    src: &'a str,
+    start: BytePos,
+    /// Whether the program is a module (`await` is reserved).
+    module: bool,
+    /// The first error found.
+    error: Option<CompileError>,
+}
+
+impl SourceScan<'_> {
+    fn fail(&mut self, span: Span, msg: String) {
+        if self.error.is_none() {
+            self.error = Some(CompileError::spanned(span, msg));
+        }
+    }
+
+    /// The byte offset of `pos` in the source.
+    fn offset(&self, pos: BytePos) -> usize {
+        usize::try_from((pos - self.start).0).unwrap_or(usize::MAX)
+    }
+
+    /// The source text from `lo` to `hi` (empty for a synthesized span).
+    fn text(&self, lo: BytePos, hi: BytePos) -> &str {
+        if lo < self.start {
+            return "";
+        }
+        self.src
+            .get(self.offset(lo)..self.offset(hi))
+            .unwrap_or_default()
+    }
+
+    /// Check an identifier spelled at `span` naming `sym`; `reference` for an
+    /// `Identifier` (a reference, binding or label), which must not be a
+    /// reserved word.
+    fn name(&mut self, span: Span, sym: &str, reference: bool) {
+        let text = self.text(span.lo, span.hi);
+        if !text.contains('\\') {
+            return;
+        }
+        if unicode_escape_has_separator(text) {
+            self.fail(span, "Invalid unicode escape".to_owned());
+        } else if !sym.chars().next().is_some_and(Ident::is_valid_start) {
+            self.fail(span, format!("invalid identifier start in `{text}`"));
+        } else if reference && (is_reserved_word(sym) || (self.module && sym == "await")) {
+            self.fail(
+                span,
+                format!("Unexpected escape sequence in reserved word: {sym}"),
+            );
+        }
+    }
+
+    /// Reject an escape in the modifiers (`get`, `set`, `static`, `async`,
+    /// `accessor`) between a member's start `lo` and its name `key`.
+    fn modifiers(&mut self, lo: BytePos, key: Span) {
+        if lo >= key.lo {
+            return;
+        }
+        let mut rest = self.text(lo, key.lo);
+        loop {
+            let mut chars = skip_trivia(rest).chars();
+            match chars.next() {
+                None => return,
+                Some('\\') => {
+                    self.fail(
+                        Span::new(lo, key.lo),
+                        "Unexpected escape sequence in keyword".to_owned(),
+                    );
+                    return;
+                }
+                Some(_) => rest = chars.as_str(),
+            }
+        }
+    }
+}
+
+impl Visit for SourceScan<'_> {
+    fn visit_ident(&mut self, node: &Ident) {
+        self.name(node.span, &node.sym, true);
+    }
+
+    fn visit_ident_name(&mut self, node: &IdentName) {
+        self.name(node.span, &node.sym, false);
+    }
+
+    fn visit_module_export_name(&mut self, node: &ModuleExportName) {
+        // An exported / imported name is an `IdentifierName`
+        // (`export { a as default }`).
+        if let ModuleExportName::Ident(ident) = node {
+            self.name(ident.span, &ident.sym, false);
+        }
+    }
+
+    fn visit_private_name(&mut self, node: &PrivateName) {
+        if unicode_escape_has_separator(self.text(node.span.lo, node.span.hi)) {
+            self.fail(node.span, "Invalid unicode escape".to_owned());
+        }
+    }
+
+    fn visit_getter_prop(&mut self, node: &GetterProp) {
+        self.modifiers(node.span.lo, node.key.span());
+        node.visit_children_with(self);
+    }
+
+    fn visit_setter_prop(&mut self, node: &SetterProp) {
+        self.modifiers(node.span.lo, node.key.span());
+        node.visit_children_with(self);
+    }
+
+    fn visit_method_prop(&mut self, node: &MethodProp) {
+        self.modifiers(node.function.span.lo, node.key.span());
+        node.visit_children_with(self);
+    }
+
+    fn visit_class_method(&mut self, node: &ClassMethod) {
+        self.modifiers(node.span.lo, node.key.span());
+        node.visit_children_with(self);
+    }
+
+    fn visit_private_method(&mut self, node: &PrivateMethod) {
+        self.modifiers(node.span.lo, node.key.span);
+        node.visit_children_with(self);
+    }
+
+    fn visit_class_prop(&mut self, node: &ClassProp) {
+        self.modifiers(node.span.lo, node.key.span());
+        node.visit_children_with(self);
+    }
+
+    fn visit_private_prop(&mut self, node: &PrivateProp) {
+        self.modifiers(node.span.lo, node.key.span);
+        node.visit_children_with(self);
+    }
+
+    fn visit_auto_accessor(&mut self, node: &AutoAccessor) {
+        self.modifiers(node.span.lo, node.key.span());
+        node.visit_children_with(self);
+    }
+
+    fn visit_str(&mut self, node: &Str) {
+        let Some(raw) = &node.raw else { return };
+        match escape_error(raw) {
+            Some(Escape::NonOctalDecimal) => self.fail(
+                node.span,
+                "`\\8` and `\\9` escapes are not allowed in strict mode".to_owned(),
+            ),
+            Some(Escape::LegacyOctal) => self.fail(
+                node.span,
+                "Legacy octal escape is not permitted in strict mode".to_owned(),
+            ),
+            Some(Escape::Separator) => self.fail(node.span, "Invalid unicode escape".to_owned()),
+            None => {}
+        }
+    }
+
+    fn visit_tpl(&mut self, node: &Tpl) {
+        for quasi in &node.quasis {
+            if escape_error(&quasi.raw).is_some() {
+                self.fail(
+                    quasi.span,
+                    "invalid escape sequence in a template literal".to_owned(),
+                );
+            }
+        }
+        node.exprs.visit_with(self);
+    }
+
+    fn visit_tagged_tpl(&mut self, node: &TaggedTpl) {
+        // A tagged template's invalid escapes give an `undefined` cooked
+        // string, not an error.
+        node.tag.visit_with(self);
+        node.tpl.exprs.visit_with(self);
+    }
+
+    fn visit_for_stmt(&mut self, node: &ForStmt) {
+        if let Some(test) = &node.test {
+            let hi = test.span().hi;
+            let after = self.src.get(self.offset(hi)..).unwrap_or_default();
+            if hi >= self.start && !skip_trivia(after).starts_with(';') {
+                self.fail(
+                    test.span(),
+                    "expected `;` after the condition of a `for` statement".to_owned(),
+                );
+            }
+        }
+        node.visit_children_with(self);
+    }
+}
+
+/// The reserved words of strict code (`await` aside, reserved in modules).
+fn is_reserved_word(name: &str) -> bool {
+    matches!(
+        name,
+        "break"
+            | "case"
+            | "catch"
+            | "class"
+            | "const"
+            | "continue"
+            | "debugger"
+            | "default"
+            | "delete"
+            | "do"
+            | "else"
+            | "enum"
+            | "export"
+            | "extends"
+            | "false"
+            | "finally"
+            | "for"
+            | "function"
+            | "if"
+            | "import"
+            | "in"
+            | "instanceof"
+            | "new"
+            | "null"
+            | "return"
+            | "super"
+            | "switch"
+            | "this"
+            | "throw"
+            | "true"
+            | "try"
+            | "typeof"
+            | "var"
+            | "void"
+            | "while"
+            | "with"
+            | "yield"
+            | "let"
+            | "static"
+            | "implements"
+            | "interface"
+            | "package"
+            | "private"
+            | "protected"
+            | "public"
+    )
+}
+
+/// Whether a `\u{…}` escape in `text` holds a `_` (numeric separators are
+/// not part of `CodePoint`).
+fn unicode_escape_has_separator(text: &str) -> bool {
+    text.split("\\u{")
+        .skip(1)
+        .any(|rest| rest.split('}').next().is_some_and(|hex| hex.contains('_')))
+}
+
+/// An escape that strict string literals and untagged templates reject.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Escape {
+    /// `\8` or `\9`.
+    NonOctalDecimal,
+    /// `\0` followed by a decimal digit, or `\1` .. `\7`.
+    LegacyOctal,
+    /// A `_` in a `\u{…}` escape.
+    Separator,
+}
+
+/// The first rejected escape in the raw text of a string literal or
+/// template chunk.
+fn escape_error(raw: &str) -> Option<Escape> {
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            continue;
+        }
+        match chars.next() {
+            Some('8' | '9') => return Some(Escape::NonOctalDecimal),
+            Some('0') if chars.peek().is_some_and(char::is_ascii_digit) => {
+                return Some(Escape::LegacyOctal);
+            }
+            Some('1'..='7') => return Some(Escape::LegacyOctal),
+            Some('u') if chars.peek() == Some(&'{') => {
+                for c in chars.by_ref() {
+                    match c {
+                        '}' => break,
+                        '_' => return Some(Escape::Separator),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// `text` with its leading white space, line terminators and comments
+/// removed.
+fn skip_trivia(mut text: &str) -> &str {
+    loop {
+        let trimmed = text.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}');
+        if let Some(rest) = trimmed.strip_prefix("//") {
+            text = rest
+                .find(['\n', '\r', '\u{2028}', '\u{2029}'])
+                .map_or("", |at| &rest[at..]);
+        } else if let Some(rest) = trimmed.strip_prefix("/*") {
+            text = rest.find("*/").map_or("", |at| &rest[at + 2..]);
+        } else {
+            return trimmed;
+        }
+    }
 }
