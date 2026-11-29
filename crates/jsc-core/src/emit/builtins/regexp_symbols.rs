@@ -436,8 +436,7 @@ pub(super) fn emit(
         RegExpOp::IteratorNext => emit_iterator_next(function, frame, strings, helpers),
         RegExpOp::Replace => emit_replace(function, frame, strings, helpers),
         RegExpOp::Split => emit_split(function, frame, strings, helpers),
-        // Only the variants `regexp::emit` routes here reach this match.
-        _ => {}
+        _ => misrouted(function),
     }
 }
 
