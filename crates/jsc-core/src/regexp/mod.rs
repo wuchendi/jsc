@@ -50,6 +50,10 @@ pub struct PatternInfo {
     pub flags: u8,
     /// The number of capturing groups (the whole match not counted).
     pub captures: u32,
+    /// Whether the pattern has a `\p` / `\P` escape or the `v` flag: only
+    /// then can compiling it read the property tables (design/regexp.md
+    /// §3.8; DESIGN.md §6.4).
+    pub uses_properties_or_v: bool,
 }
 
 /// `NAMES` namespace: `General_Category`, `Script`, `Script_Extensions` and
@@ -125,6 +129,7 @@ pub fn parse(pattern: &[u32], flags: &str) -> Result<PatternInfo, SyntaxIssue> {
     Ok(PatternInfo {
         flags: bits,
         captures: parser.captures,
+        uses_properties_or_v: parser.properties || bits & FLAG_V != 0,
     })
 }
 
@@ -364,6 +369,8 @@ struct Parser {
     sets: bool,
     /// Capturing groups so far.
     captures: u32,
+    /// Whether a `\p` / `\P` escape was read.
+    properties: bool,
     /// The largest decimal escape (saturated).
     max_backreference: u64,
     /// The names referenced by `\k<name>`.
@@ -382,6 +389,7 @@ impl Parser {
             unicode,
             sets,
             captures: 0,
+            properties: false,
             max_backreference: 0,
             references: Vec::new(),
             names: HashMap::new(),
@@ -763,6 +771,7 @@ impl Parser {
         &mut self,
         negated: bool,
     ) -> Result<bool, SyntaxIssue> {
+        self.properties = true;
         let (name, value) = self.parse_unicode_property_value_expression()?;
         if let Some(value) = value {
             let space = match property_name_id(NS_PROPERTY, &name) {

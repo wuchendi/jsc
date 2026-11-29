@@ -45,7 +45,7 @@ use super::{
     OP_REG_SET, OP_REPEAT, OP_REPEAT_LAZY, OP_SAVE, OP_SPLIT, OP_STAR, OP_STAR_LAZY, OP_WORDB,
     PROG_BITS, PROG_CLASSES, PROG_CODE, PROG_CODE_LEN, PROG_DATA, PROG_NAMES, PROG_NCAP,
     PROG_NREGS, PROG_STRINGS, PROGRAM_FLAGS, RAW_DATA, SLASH, SYNTAX_PREFIX, alloc_raw, m8, m32,
-    m64, raise,
+    m64, raise, tables_unreachable,
 };
 
 /// An error of the pattern: `SyntaxError: Invalid regular expression: /…/…: <reason>`.
@@ -1105,6 +1105,9 @@ fn escape_item(a: &mut Asm<'_>, cx: &Ctx<'_>) {
 /// one from the mark below it: both become their intersection or
 /// difference, ranges and strings (design §5.9).
 fn set_operation(a: &mut Asm<'_>, cx: &Ctx<'_>) {
+    if tables_unreachable(a, cx.helpers) {
+        return;
+    }
     let l = &cx.l;
     wasm!(a; LocalGet(l.mk), I32Const(1), I32Sub, LocalSet(l.mk));
     mark_at(a, l, |a| wasm!(a; LocalGet(l.mk)));
@@ -1625,6 +1628,9 @@ fn scx_pass(a: &mut Asm<'_>, cx: &Ctx<'_>) {
 /// (and, for a property of strings, its strings), decoded from the tables
 /// of `emit/regexp/data.rs`.
 fn decode_property(a: &mut Asm<'_>, cx: &Ctx<'_>) {
+    if tables_unreachable(a, cx.helpers) {
+        return;
+    }
     let l = &cx.l;
     let kind_is = |a: &mut Asm<'_>, kind: i32| {
         wasm!(a;
@@ -1791,6 +1797,9 @@ fn to_pool(a: &mut Asm<'_>, cx: &Ctx<'_>) {
 /// entry for the single code points between them and the empty string.
 /// `strs` = its pool offset.
 fn string_pool(a: &mut Asm<'_>, cx: &Ctx<'_>) {
+    if tables_unreachable(a, cx.helpers) {
+        return;
+    }
     let l = &cx.l;
     // The `n = 1` marker (one ignored code point word).
     reserve_words(a, cx, |a| wasm!(a; I32Const(2)));

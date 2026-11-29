@@ -431,6 +431,20 @@ fn case_simple(helpers: Helpers<'_>) -> u32 {
     helpers.group(Group::Unicode) + 2
 }
 
+/// Emit `unreachable` in place of a property or `v`-mode path of the guest
+/// parsers or compiler when the program's patterns cannot need it
+/// ([`Helpers::regexp_tables`] false: every compiled pattern is a literal's
+/// without `\p` / `\P` or `v`, DESIGN.md §6.4); `true` when emitted. The
+/// table loaders lose their only callers, so the shake drops them and the
+/// segments they load ([`passive_segments`]).
+fn tables_unreachable(a: &mut Asm<'_>, helpers: Helpers<'_>) -> bool {
+    if helpers.regexp_tables() {
+        return false;
+    }
+    a.instruction(&Instruction::Unreachable);
+    true
+}
+
 /// The passive data segments, in data-section order (indices `0..`): their
 /// bytes, or none when the shake dropped their loader from `bodies`
 /// (design §3.8).

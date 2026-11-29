@@ -43,7 +43,10 @@ use wasm_encoder::{BlockType, Instruction, ValType};
 use super::super::static_key;
 use super::compile::{Ctx, E_SYNTAX};
 use super::data::{NS_BINARY, NS_GENERAL_CATEGORY, NS_PROPERTY, NS_SCRIPT, NS_STRINGS};
-use super::{Asm, BACKREF_LIST, Input, PROG_DATA, alloc_raw, m8, m16, m32, read_char, unit};
+use super::{
+    Asm, BACKREF_LIST, Input, PROG_DATA, alloc_raw, m8, m16, m32, read_char, tables_unreachable,
+    unit,
+};
 use crate::regexp::SyntaxIssue;
 
 /// Bytes of a node.
@@ -1125,6 +1128,9 @@ fn property_characters(a: &mut Asm<'_>, cx: &Ctx<'_>) {
 /// through `__rx_name` exactly as [`super::validate`] resolved them; a
 /// property of strings sets `hs`.
 fn property_item(a: &mut Asm<'_>, cx: &Ctx<'_>) {
+    if tables_unreachable(a, cx.helpers) {
+        return;
+    }
     let l = &cx.l;
     let (name, rx_name) = (cx.helpers.rx_load_names(), cx.helpers.rx_name());
     peek_at(a, cx, 0);
@@ -1641,6 +1647,9 @@ fn class_set_operand(a: &mut Asm<'_>, cx: &Ctx<'_>) {
 /// items of the module docs; an [`N_CLASS_STR`] node when an operand may
 /// hold strings and the class is not negated, else an [`N_CLASS`].
 fn class_set(a: &mut Asm<'_>, cx: &Ctx<'_>) {
+    if tables_unreachable(a, cx.helpers) {
+        return;
+    }
     let l = &cx.l;
     peek_at(a, cx, 0);
     wasm!(a;

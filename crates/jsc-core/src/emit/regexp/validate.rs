@@ -24,7 +24,10 @@ use super::super::{
 use super::data::{NS_BINARY, NS_GENERAL_CATEGORY, NS_PROPERTY, NS_SCRIPT, NS_STRINGS};
 use super::data::{id_continue, id_start};
 use super::parse::clamped;
-use super::{Asm, FLAG_U, FLAG_V, Input, RAW_DATA, alloc_raw, m32, read_char, unicode_in, unit};
+use super::{
+    Asm, FLAG_U, FLAG_V, Input, RAW_DATA, alloc_raw, m32, read_char, tables_unreachable,
+    unicode_in, unit,
+};
 use crate::regexp::SyntaxIssue;
 
 /// The result of `__rx_validate` when an exception (out of memory) is
@@ -944,6 +947,9 @@ fn property_characters(a: &mut Asm<'_>, v: &Vx<'_>, start: u32, end: u32) {
 /// `\p{…}` / `\P{…}` (the letter read; `neg` for `\P`): `pstr` =
 /// `MayContainStrings`.
 fn property(a: &mut Asm<'_>, v: &Vx<'_>) {
+    if tables_unreachable(a, v.helpers) {
+        return;
+    }
     let l = &v.l;
     eat(a, v, b'{');
     wasm!(a; I32Eqz);
@@ -1304,6 +1310,9 @@ fn level_operand(a: &mut Asm<'_>, v: &Vx<'_>) {
 
 /// `ClassSetExpression` (`[` and `[^` read, `neg` set) through its `]`.
 fn class_set_expression(a: &mut Asm<'_>, v: &Vx<'_>) {
+    if tables_unreachable(a, v.helpers) {
+        return;
+    }
     let l = &v.l;
     push_level(a, v);
     wasm!(a; Block(BlockType::Empty), Loop(BlockType::Empty));
