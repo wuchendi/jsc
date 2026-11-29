@@ -78,20 +78,79 @@ impl<'a> LowerCtx<'a> {
         self.frame().scopes.push(HashMap::new());
     }
 
-    /// The locals of the innermost scope's bindings that are boxed cells in an
-    /// ordinary frame (no env or module slot), in ascending local order.
-    pub(super) fn innermost_cell_locals(&mut self) -> Vec<u32> {
-        let frame = self.frame();
-        let mut locals: Vec<u32> = frame
+    /// The per-iteration copies (`CreatePerIterationEnvironment`) of the
+    /// innermost scope's captured bindings, in ascending local order: an
+    /// ordinary frame's boxed cell local is replaced by a fresh cell holding
+    /// its current value; an `env_backed` frame's env slot of a captured
+    /// binding is re-pointed at such a cell ([`IrNode::EnvStore`]).
+    pub(super) fn per_iteration_copies(&self) -> Vec<IrStmt> {
+        let Some(frame) = self.frames.last() else {
+            return Vec::new();
+        };
+        let mut bindings: Vec<&Binding> = frame
             .scopes
             .last()
             .into_iter()
             .flat_map(|scope| scope.values())
-            .filter(|b| b.cell && b.env_slot.is_none() && b.module.is_none())
-            .map(|b| b.local)
+            .filter(|b| {
+                b.module.is_none()
+                    && match b.env_slot {
+                        Some(_) => self.shared.captured.contains(&b.id),
+                        None => b.cell,
+                    }
+            })
             .collect();
-        locals.sort_unstable();
-        locals
+        bindings.sort_unstable_by_key(|b| b.local);
+        bindings
+            .into_iter()
+            .map(|b| match b.env_slot {
+                Some(slot) => IrStmt::Expr(IrNode::EnvStore {
+                    slot,
+                    value: Box::new(IrNode::CellNew(Box::new(IrNode::CellGet(Box::new(
+                        IrNode::EnvLoad(slot),
+                    ))))),
+                }),
+                None => IrStmt::Expr(IrNode::Assign {
+                    local: b.local,
+                    value: Box::new(IrNode::CellNew(Box::new(IrNode::CellGet(Box::new(
+                        IrNode::Local(b.local),
+                    ))))),
+                }),
+            })
+            .collect()
+    }
+
+    /// Whether the binding at env slot `slot` of the current (`env_backed`)
+    /// frame takes a fresh cell where it is declared: a closure captures it
+    /// and it is declared inside a loop body of this frame, so the frame cell
+    /// pre-created by the constructor would be shared by every iteration's
+    /// closures.
+    pub(super) fn fresh_env_cell(&self, slot: u32) -> bool {
+        let Some(frame) = self.frames.last() else {
+            return false;
+        };
+        frame.loopable > 0
+            && usize::try_from(slot)
+                .ok()
+                .and_then(|i| frame.env.get(i))
+                .is_some_and(|id| self.shared.captured.contains(id))
+    }
+
+    /// The store giving the env-slot binding at `slot` its value `value` at
+    /// its declaration: a fresh cell ([`Self::fresh_env_cell`]) or the
+    /// pre-created frame cell.
+    pub(super) fn env_binding_init(&self, slot: u32, value: IrNode) -> IrNode {
+        if self.fresh_env_cell(slot) {
+            IrNode::EnvStore {
+                slot,
+                value: Box::new(IrNode::CellNew(Box::new(value))),
+            }
+        } else {
+            IrNode::CellSet {
+                cell: Box::new(IrNode::EnvLoad(slot)),
+                value: Box::new(value),
+            }
+        }
     }
 
     /// Leave the innermost lexical scope, discarding its name bindings.
