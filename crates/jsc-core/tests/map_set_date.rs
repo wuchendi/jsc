@@ -5,7 +5,8 @@
 
 mod common;
 use common::{
-    assert_bool, assert_eval, assert_number, assert_output, assert_string, assert_uncaught,
+    assert_bool, assert_eval, assert_number, assert_output, assert_same_under_gc_stress,
+    assert_string, assert_uncaught,
 };
 
 /// A prefix that makes a program not intrinsics-sealed without writing any
@@ -854,4 +855,241 @@ fn map_lookups_do_not_scan() {
     )
     .expect("runs within the fuel budget");
     assert_eq!((outcome.code, capture.stdout().trim()), (0, "199990000"));
+}
+
+// --- -0 keys ------------------------------------------------------------------
+
+#[test]
+fn a_negative_zero_key_is_stored_as_positive_zero() {
+    for src in [
+        "Object.is([...new Set([-0])][0], 0)",
+        "Object.is([...new Set().add(-0)][0], 0)",
+        "Object.is([...new Map([[-0, 1]]).keys()][0], 0)",
+        "Object.is([...new Map().set(-0, 1).keys()][0], 0)",
+        "const s = new Set(); s.add(-0); s.add(0); s.size === 1 && Object.is(s.values().next().value, 0)",
+        "const m = new Map(); m.set(-0, 'a'); m.set(0, 'b'); m.size === 1 && m.get(-0) === 'b' && Object.is([...m.keys()][0], 0)",
+        "let k; new Map([[-0, 1]]).forEach((v, key) => { k = key }); Object.is(k, 0)",
+        "const m = new Map(); Map.prototype.set.call(m, -0, 1); Object.is([...m][0][0], 0)",
+    ] {
+        both_bool(src, true);
+    }
+    // A +0 key stored first stays; other keys are untouched.
+    both_string(
+        "const m = new Map([[0, 'z'], [-1, 'n'], ['-0', 's']]); [...m.keys()].map((k) => Object.is(k, -0) + typeof k).join()",
+        "falsenumber,falsenumber,falsestring",
+    );
+}
+
+// --- getOrInsert / getOrInsertComputed -------------------------------------------
+
+#[test]
+fn map_upsert_function_values() {
+    for name in ["getOrInsert", "getOrInsertComputed"] {
+        both_string(&format!("typeof Map.prototype.{name}"), "function");
+        both_string(&format!("Map.prototype.{name}.name"), name);
+        both_number(&format!("Map.prototype.{name}.length"), 2.0);
+        both_string(
+            &format!(
+                "const d = Object.getOwnPropertyDescriptor(Map.prototype, '{name}'); [d.writable, d.enumerable, d.configurable].join()"
+            ),
+            "true,false,true",
+        );
+        both_string(
+            &format!(
+                "let r = 'ok'; try {{ new Map.prototype.{name}(1, 2) }} catch (e) {{ r = e.name }} r"
+            ),
+            "TypeError",
+        );
+    }
+}
+
+#[test]
+fn map_get_or_insert() {
+    for (src, expected) in [
+        (
+            "const m = new Map(); [m.getOrInsert('a', 1), m.getOrInsert('a', 2), m.get('a'), m.size].join()",
+            "1,1,1,1",
+        ),
+        (
+            "const m = new Map([[1, undefined]]); String(m.getOrInsert(1, 5))",
+            "undefined",
+        ),
+        (
+            "const m = new Map(); const o = {}; m.getOrInsert(o, 'x') + m.getOrInsert(o, 'y') + m.size",
+            "xx1",
+        ),
+        (
+            "const m = new Map(); m.getOrInsert(NaN, 1); [m.getOrInsert(NaN, 2), m.size].join()",
+            "1,1",
+        ),
+        (
+            "const m = new Map(); m.getOrInsert(-0, 'z'); [Object.is([...m.keys()][0], 0), m.getOrInsert(0, 'w'), m.getOrInsert(-0, 'v')].join()",
+            "true,z,z",
+        ),
+        (
+            "const m = new Map([['a', 1]]); m.getOrInsert('b', 2); [...m.keys()].join()",
+            "a,b",
+        ),
+    ] {
+        both_string(src, expected);
+    }
+}
+
+#[test]
+fn map_get_or_insert_computed() {
+    for (src, expected) in [
+        (
+            "const m = new Map(); let calls = 0; const f = (k) => { calls++; return k + 1 }; \
+             [m.getOrInsertComputed(1, f), m.getOrInsertComputed(1, f), calls].join()",
+            "2,2,1",
+        ),
+        (
+            "const m = new Map(); let seen; m.getOrInsertComputed(-0, function (...a) { seen = [this === undefined, a.length, Object.is(a[0], 0)] }); seen.join()",
+            "true,1,true",
+        ),
+        (
+            "const m = new Map(); m.getOrInsertComputed(1, () => { m.set(1, 0); return 3 }); \
+             m.getOrInsertComputed(2, () => { m.set(2, 1) }); [m.get(1), String(m.get(2)), m.size].join()",
+            "3,undefined,2",
+        ),
+        (
+            "const m = new Map(); m.getOrInsertComputed('a', () => { m.set('b', 1); return 2 }); [...m].join('|')",
+            "b,1|a,2",
+        ),
+        (
+            "const m = new Map(); m.getOrInsertComputed('a', () => { m.set('a', 1); m.delete('a'); return 2 }); [...m].join('|') + m.size",
+            "a,21",
+        ),
+        (
+            "const m = new Map([['a', 1]]); m.getOrInsertComputed('a', () => { throw new Error('no') })",
+            "1",
+        ),
+        (
+            "const m = new Map(); let r; try { m.getOrInsertComputed('a', () => { throw new RangeError('cb') }) } \
+             catch (e) { r = e.name } r + m.has('a') + m.size",
+            "RangeErrorfalse0",
+        ),
+    ] {
+        both_string(src, expected);
+    }
+}
+
+#[test]
+fn map_upsert_errors() {
+    let named = "function n(f) { try { f(); return 'ok' } catch (e) { return e.name } } ";
+    for (src, expected) in [
+        (
+            "n(() => new Map().getOrInsertComputed(1, null))",
+            "TypeError",
+        ),
+        ("n(() => new Map().getOrInsertComputed(1, {}))", "TypeError"),
+        ("n(() => new Map().getOrInsertComputed(1))", "TypeError"),
+        (
+            "n(() => Map.prototype.getOrInsert.call(new Set(), 1, 1))",
+            "TypeError",
+        ),
+        (
+            "n(() => Map.prototype.getOrInsert.call(new WeakMap(), {}, 1))",
+            "TypeError",
+        ),
+        (
+            "n(() => Map.prototype.getOrInsert.call({}, 1, 1))",
+            "TypeError",
+        ),
+        (
+            "n(() => Map.prototype.getOrInsertComputed.call(1, 1, () => 1))",
+            "TypeError",
+        ),
+        (
+            "n(() => Map.prototype.getOrInsertComputed.call(new Set(), 1, () => 1))",
+            "TypeError",
+        ),
+    ] {
+        both_string(&format!("{named}{src}"), expected);
+    }
+    // The callback check comes before the lookup: a present key still throws.
+    both_string(
+        &format!("{named}n(() => new Map([[1, 1]]).getOrInsertComputed(1, 'x'))"),
+        "TypeError",
+    );
+}
+
+// --- Map.groupBy ------------------------------------------------------------------
+
+#[test]
+fn map_group_by() {
+    for (src, expected) in [
+        (
+            "typeof Map.groupBy + Map.groupBy.name + Map.groupBy.length",
+            "functiongroupBy2",
+        ),
+        (
+            "const m = Map.groupBy([1, 2, 3, 4, 5], (i) => i % 2 === 0 ? 'even' : 'odd'); \
+             [m instanceof Map, m.size, [...m.keys()].join(), m.get('odd').join(), m.get('even').join()].join('|')",
+            "true|2|odd,even|1,3,5|2,4",
+        ),
+        (
+            "const m = Map.groupBy([-0, 0], (i) => i); [m.size, Object.is([...m.keys()][0], 0), Object.is(m.get(0)[0], -0)].join()",
+            "1,true,true",
+        ),
+        (
+            "const o = {}; const m = Map.groupBy([1, 2], () => o); m.get(o).join() + m.size",
+            "1,21",
+        ),
+        (
+            "const m = Map.groupBy(['1', 1], (v) => v); m.size + typeof [...m.keys()][1]",
+            "2number",
+        ),
+        ("Map.groupBy([], () => 1).size", "0"),
+        (
+            "const seen = []; Map.groupBy('ab', function (v, i) { seen.push(v + i + (this === undefined) + arguments.length) }); seen.join()",
+            "a0true2,b1true2",
+        ),
+        (
+            "Map.groupBy(new Set([1, 2, 3]), (v) => v > 1).get(true).join()",
+            "2,3",
+        ),
+    ] {
+        both_string(src, expected);
+    }
+}
+
+#[test]
+fn map_group_by_errors_and_iterator_close() {
+    let named = "function n(f) { try { f(); return 'ok' } catch (e) { return e.name } } ";
+    for (src, expected) in [
+        ("n(() => Map.groupBy([], null))", "TypeError"),
+        ("n(() => Map.groupBy([], {}))", "TypeError"),
+        ("n(() => Map.groupBy(null, () => 1))", "TypeError"),
+        ("n(() => Map.groupBy(undefined, () => 1))", "TypeError"),
+        ("n(() => Map.groupBy(1, () => 1))", "TypeError"),
+        (
+            "n(() => Map.groupBy({ [Symbol.iterator]: null }, () => 1))",
+            "TypeError",
+        ),
+        ("n(() => new Map.groupBy([], () => 1))", "TypeError"),
+        (
+            "let closed = 0; const it = { [Symbol.iterator]() { return { next() { return { done: false, value: 1 } }, \
+             return() { closed++; return {} } } } }; \
+             n(() => Map.groupBy(it, () => { throw new RangeError('x') })) + closed",
+            "RangeError1",
+        ),
+        (
+            "let closed = 0; const it = { [Symbol.iterator]() { return { next() { throw new RangeError('next') }, \
+             return() { closed++; return {} } } } }; n(() => Map.groupBy(it, () => 1)) + closed",
+            "RangeError0",
+        ),
+    ] {
+        both_string(&format!("{named}{src}"), expected);
+    }
+}
+
+#[test]
+fn map_group_by_under_gc_stress() {
+    assert_same_under_gc_stress(
+        "const xs = []; for (let i = 0; i < 200; i++) xs.push(i); \
+         const m = Map.groupBy(xs, (i) => i % 7); \
+         console.log(m.size, m.get(0).length, m.get(6).length, m.get(3).slice(0, 3).join())",
+        "7 29 28 3,10,17\n",
+    );
 }

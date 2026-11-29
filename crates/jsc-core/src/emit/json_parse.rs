@@ -241,7 +241,8 @@ pub(super) fn emit_json_throw(
 /// escapes `\" \\ \/ \b \f \n \r \t` and `\uXXXX` (any unit, a lone
 /// surrogate included; a pair is two escapes). The units are decoded into a
 /// two-byte block, narrowed to one-byte when every unit is `<= 0xFF`. A
-/// malformed escape or an unterminated string throws.
+/// malformed escape, a raw control unit (U+0000..U+001F) or an unterminated
+/// string throws.
 pub(super) fn emit_json_string(
     alloc_index: u32,
     helpers: Helpers<'_>,
@@ -293,6 +294,13 @@ pub(super) fn emit_json_string(
     function.instruction(&Instruction::I32Const(34));
     function.instruction(&Instruction::I32Eq);
     function.instruction(&Instruction::BrIf(1));
+    // A raw code unit U+0000..U+001F is not a JSONStringCharacter -> throw.
+    function.instruction(&Instruction::LocalGet(c));
+    function.instruction(&Instruction::I32Const(0x20));
+    function.instruction(&Instruction::I32LtU);
+    function.instruction(&Instruction::If(BlockType::Empty));
+    throw_return(&mut function, helpers);
+    function.instruction(&Instruction::End);
     // if c == '\\' (92): decode an escape into c.
     function.instruction(&Instruction::LocalGet(c));
     function.instruction(&Instruction::I32Const(92));

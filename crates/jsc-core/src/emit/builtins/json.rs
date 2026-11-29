@@ -1,10 +1,12 @@
-//! `JSON.stringify(value, replacer, space)` and `JSON.parse(text, reviver)`.
+//! `JSON.stringify(value, replacer, space)`, `JSON.parse(text, reviver)`,
+//! `JSON.rawJSON(text)` and `JSON.isRawJSON(O)`.
 //! Without a replacer function or property list the serialization is exactly
 //! the inline `JSON.stringify(v)`; both run `__json_rep`, which calls a
 //! `toJSON` method and the replacer (with the holder as `this`), keeps only
 //! the listed keys, and rejects a cyclic structure. A non-empty gap re-indents the compact text
 //! (`__json_indent`). A callable reviver walks the parsed value through
-//! `__json_revive` (`InternalizeJSONProperty`).
+//! `__json_revive` (`InternalizeJSONProperty`). A raw JSON object (the
+//! [`abi::OBJ_FLAG_RAW_JSON`] header flag) serializes as its `rawJSON` text.
 
 // The hand-written bodies name their wasm locals tersely, like `props.rs`.
 #![allow(clippy::many_single_char_names)]
@@ -24,7 +26,7 @@ const CYCLE: CalleeErrorText<'static> = [
 pub(super) fn strings() -> impl Iterator<Item = &'static str> {
     JSON_TOKEN_STRS
         .into_iter()
-        .chain(["", "toJSON"])
+        .chain(["", "toJSON", RAW_JSON_KEY])
         .chain(CYCLE)
         .chain(JSON_PARSE_ERROR_STRS)
 }
@@ -51,6 +53,27 @@ fn root_holder(value: u32) -> IrNode {
         class: abi::CLASS_ORDINARY,
         reserve: 0,
     }
+}
+
+/// The own property of a raw JSON object.
+const RAW_JSON_KEY: &str = "rawJSON";
+
+/// The header word mask and value of a raw JSON object: kind byte
+/// `TYPE_OBJECT` with [`abi::OBJ_FLAG_RAW_JSON`] set.
+const RAW_JSON_MASK: i32 = 0xFF | (abi::OBJ_FLAG_RAW_JSON as i32) << 16;
+/// See [`RAW_JSON_MASK`].
+const RAW_JSON_WORD: i32 = TYPE_OBJECT | (abi::OBJ_FLAG_RAW_JSON as i32) << 16;
+
+/// Push `1` when the jsval in `local` is a raw JSON object (`[[IsRawJSON]]`),
+/// else `0`.
+fn is_raw_json(function: &mut FnBuilder<'_>, local: u32) {
+    emit_is_pointer(function, local);
+    wasm!(function;
+        If(BlockType::Result(ValType::I32)),
+        LocalGet(local), I32WrapI64, I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }),
+        I32Const(RAW_JSON_MASK), I32And, I32Const(RAW_JSON_WORD), I32Eq,
+        Else, I32Const(0), End,
+    );
 }
 
 /// The payload offset of a string block (past the header and the length).
@@ -97,14 +120,29 @@ fn is_any_wrapper(function: &mut FnBuilder<'_>, local: u32) {
     );
 }
 
-/// Replace a wrapper object in i64 `local` by its `[[PrimitiveValue]]`.
-fn unwrap_primitive(function: &mut FnBuilder<'_>, local: u32) {
+/// Replace a wrapper object in i64 `local` by its primitive: a Number
+/// wrapper by `ToNumber`, a String wrapper by `ToString` (either may run a
+/// user `valueOf` / `toString` and return with a throw pending), a Boolean
+/// or `BigInt` wrapper by its `[[PrimitiveValue]]`.
+fn unwrap_primitive(function: &mut FnBuilder<'_>, local: u32, helpers: Helpers<'_>) {
     is_any_wrapper(function, local);
+    wasm!(function; If(BlockType::Empty));
+    emit_is_wrapper(function, local, abi::CLASS_NUMBER);
+    wasm!(function; If(BlockType::Empty), LocalGet(local), Call(helpers.to_number), LocalSet(local));
+    return_if_pending(function);
+    wasm!(function; Else);
+    emit_is_wrapper(function, local, abi::CLASS_STRING);
+    wasm!(function; If(BlockType::Empty), LocalGet(local), Call(helpers.to_str()));
+    box_heap(function);
+    wasm!(function; LocalSet(local));
+    return_if_pending(function);
     wasm!(function;
-        If(BlockType::Empty),
+        Else,
         LocalGet(local), I32WrapI64,
         I64Load(MemArg { offset: u64::from(abi::WRAPPER_VALUE_OFFSET), align: 3, memory_index: 0 }),
         LocalSet(local),
+        End,
+        End,
         End,
     );
 }
@@ -438,6 +476,81 @@ pub(super) fn emit_parse(
     );
 }
 
+/// `JSON.rawJSON(text)`: `ToString(text)`; an empty string, one whose first
+/// or last code unit is JSON whitespace (tab, LF, CR, space), or one that
+/// opens an object or array (`{` / `[`) is a `SyntaxError`, as is any other
+/// text `JSON.parse` rejects. The result is a fresh `null`-prototype object
+/// whose one own property `rawJSON` is the string, frozen (the property
+/// non-writable, non-configurable; the object not extensible) and flagged
+/// [`abi::OBJ_FLAG_RAW_JSON`] (`[[IsRawJSON]]`).
+pub(super) fn emit_raw_json(
+    function: &mut FnBuilder<'_>,
+    frame: Frame,
+    strings: &StrOffsets,
+    helpers: Helpers<'_>,
+) {
+    let text = frame.i64(0);
+    let (s, obj) = (frame.base(0), frame.base(1));
+    let (len, w, i, c) = (frame.i32(0), frame.i32(1), frame.i32(2), frame.i32(3));
+    frame.arg(function, 0);
+    wasm!(function; Call(helpers.to_str()), LocalSet(s));
+    return_if_pending(function);
+    wasm!(function; LocalGet(s));
+    box_heap(function);
+    wasm!(function;
+        LocalSet(text),
+        LocalGet(s), I32Load(STR_LEN), LocalTee(len), I32Eqz,
+        If(BlockType::Empty), Call(helpers.json_throw), Return, End,
+    );
+    emit_str_two_byte(function, s);
+    wasm!(function; LocalSet(w), I32Const(0), LocalSet(i));
+    // The first unit may be neither whitespace nor `{` / `[`; the last not
+    // whitespace.
+    for (index, opens) in [(None, true), (Some(len), false)] {
+        if let Some(len) = index {
+            wasm!(function; LocalGet(len), I32Const(1), I32Sub, LocalSet(i));
+        }
+        emit_str_unit(function, s, i, w);
+        wasm!(function; LocalSet(c));
+        let mut units = vec![b'\t', b'\n', b'\r', b' '];
+        if opens {
+            units.extend(*b"{[");
+        }
+        wasm!(function; I32Const(0));
+        for unit in units {
+            wasm!(function; LocalGet(c), I32Const(i32::from(unit)), I32Eq, I32Or);
+        }
+        wasm!(function; If(BlockType::Empty), Call(helpers.json_throw), Return, End);
+    }
+    let node = IrNode::JsonParse {
+        arg: Box::new(IrNode::Local(text)),
+    };
+    emit_node(&node, function, frame.scratch(), strings, helpers);
+    wasm!(function; Drop);
+    return_if_pending(function);
+    emit_alloc_const(function, helpers, abi::OBJ_PREFIX_SIZE.cast_signed());
+    wasm!(function; LocalSet(obj));
+    emit_object_prefix(function, obj, TYPE_OBJECT, NULL_BITS);
+    wasm!(function;
+        LocalGet(obj), I32Const(static_key(strings, RAW_JSON_KEY)), LocalGet(text),
+        I32Const(abi::ATTR_ENUMERABLE.cast_signed()), Call(helpers.define),
+        LocalGet(obj),
+        I32Const(i32::from(abi::OBJ_FLAG_NOT_EXTENSIBLE | abi::OBJ_FLAG_RAW_JSON)),
+        I32Store8(MemArg { offset: u64::from(abi::HEADER_FLAGS_OFFSET), align: 0, memory_index: 0 }),
+        LocalGet(obj),
+    );
+    box_heap(function);
+}
+
+/// `JSON.isRawJSON(O)`: whether `O` is a raw JSON object.
+pub(super) fn emit_is_raw_json(function: &mut FnBuilder<'_>, frame: Frame) {
+    let value = frame.i64(0);
+    frame.arg(function, 0);
+    wasm!(function; LocalSet(value));
+    is_raw_json(function, value);
+    wasm!(function; I64ExtendI32U, I64Const(FALSE_BITS), I64Or);
+}
+
 /// `__json_rep(holder, key, value, replacer, list, stack) -> i64`:
 /// `SerializeJSONProperty` — the JSON text of `value` (the property `key` of
 /// `holder`) as a string jsval, or `undefined` when it is not serializable
@@ -445,8 +558,11 @@ pub(super) fn emit_parse(
 /// An object's callable `toJSON` maps `value` first, called with `this =
 /// value` and the key; then the replacer function (when not `undefined`),
 /// called with `this = holder`. `key` is a string jsval, or an array index
-/// as a number jsval (converted only when a callee receives it). A wrapper
-/// serializes as its primitive; an object serializes the keys of the
+/// as a number jsval (converted only when a callee receives it). A raw JSON
+/// object (only under [`Helpers::raw_json`]) serializes as its `rawJSON`
+/// text; a Number wrapper as `ToNumber`, a String wrapper as `ToString` (a
+/// user `valueOf` / `toString` runs), a Boolean / `BigInt` wrapper as its
+/// primitive; an object serializes the keys of the
 /// property-list array `list` (when not `undefined`) or its own enumerable
 /// keys. Primitives are `__json_str`. `stack` (an array handle) holds the
 /// arrays and objects being serialized: meeting one again throws a
@@ -520,7 +636,23 @@ pub(in crate::emit) fn emit_json_rep(
     wasm!(f; LocalSet(value));
     return_if_pending(&mut f);
     wasm!(f; End);
-    unwrap_primitive(&mut f, value);
+    if helpers.raw_json() {
+        // A raw JSON object's text: the value of its table entry 0, `rawJSON`.
+        is_raw_json(&mut f, value);
+        wasm!(f;
+            If(BlockType::Empty),
+            LocalGet(value), I32WrapI64,
+            I32Load(MemArg { offset: u64::from(abi::OBJ_PROPS_OFFSET), align: 2, memory_index: 0 }),
+            I64Load(MemArg {
+                offset: u64::from(abi::PROPS_HEADER_SIZE + abi::PROP_VALUE_OFFSET),
+                align: 3,
+                memory_index: 0,
+            }),
+            Return,
+            End,
+        );
+    }
+    unwrap_primitive(&mut f, value, helpers);
     // A BigInt left after `toJSON` and the replacer cannot be serialized.
     if helpers.bigints() {
         bigint::emit_is_bigint(&mut f, value);
