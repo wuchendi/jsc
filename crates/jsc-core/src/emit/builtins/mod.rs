@@ -548,8 +548,8 @@ fn emit_builtin_body(
 /// Emit the body of a weak-collection ([`weak::emit`]), `ArrayBuffer`
 /// ([`array_buffer::emit`]), `DataView` ([`data_view::emit`]), typed-array
 /// ([`typed_array::emit`]) or `Proxy` ([`proxy::emit`]) builtin into `f`
-/// (the families with a type byte of their own), or a `Reflect` function
-/// ([`reflect::emit`]).
+/// (the families with a type byte of their own), a `Reflect` function
+/// ([`reflect::emit`]), or a `Set` set method ([`set_methods::emit`]).
 fn emit_handle_family(
     builtin: Builtin,
     f: &mut FnBuilder<'_>,
@@ -569,6 +569,7 @@ fn emit_handle_family(
         Builtin::Base64(op) => base64::emit(op, f, frame, strings, helpers),
         Builtin::RegExp(op) => regexp::emit(op, f, frame, strings, helpers),
         Builtin::Uri(op) => uri::emit(op, f, frame, strings, helpers),
+        Builtin::SetMethod(op) => set_methods::emit(op, f, frame, strings, helpers),
         _ => weak::emit(builtin, f, frame, strings, helpers),
     }
 }
@@ -703,7 +704,6 @@ fn emit_object_family(
             map_set::emit_for_each(set, f, frame, strings, helpers);
         }
         Builtin::CollectionSize { set } => map_set::emit_size(set, f, frame, strings, helpers),
-        Builtin::SetMethod(op) => set_methods::emit(op, f, frame, strings, helpers),
         Builtin::Ctor(BuiltinCtor::Map) => map_set::emit_ctor(false, f, frame, strings, helpers),
         Builtin::Ctor(BuiltinCtor::Set) => map_set::emit_ctor(true, f, frame, strings, helpers),
         Builtin::Ctor(BuiltinCtor::Symbol) => symbol::emit_ctor(f, frame, strings, helpers),
