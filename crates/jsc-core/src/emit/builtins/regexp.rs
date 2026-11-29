@@ -64,6 +64,7 @@ pub(in crate::emit) fn strings() -> impl Iterator<Item = &'static str> {
     .chain(FLAG_LETTERS)
     .chain(RegExpOp::FLAGS.map(|flag| flag.1))
     .chain(keyed)
+    .chain(super::regexp_symbols::strings())
 }
 
 fn m8(offset: u32) -> MemArg {
@@ -108,7 +109,7 @@ fn is_regexp(function: &mut impl Sink, local: u32) {
 
 /// `__prop_throw(recv, key, mode)` with the static string `key`, then return
 /// `undefined`.
-fn throw_keyed(
+pub(super) fn throw_keyed(
     function: &mut impl Sink,
     recv: u32,
     key: &str,
@@ -736,6 +737,9 @@ pub(super) fn emit(
         RegExpOp::ToString => emit_to_string(function, frame, strings, helpers),
         RegExpOp::Flags => emit_flags(function, frame, strings, helpers),
         RegExpOp::Source | RegExpOp::Flag(_) => emit_getter(op, function, frame, strings, helpers),
+        RegExpOp::Match | RegExpOp::MatchAll | RegExpOp::Search | RegExpOp::IteratorNext => {
+            super::regexp_symbols::emit(op, function, frame, strings, helpers);
+        }
     }
 }
 

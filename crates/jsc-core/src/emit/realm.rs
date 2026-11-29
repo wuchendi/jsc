@@ -96,8 +96,14 @@ pub(super) enum Intrinsic {
     RegExp,
     /// `%RegExp.prototype%` (design/regexp.md §6.1): an ordinary object, not
     /// a `RegExp` instance, holding `constructor`, `exec`, `test`,
-    /// `toString` and the `flags` / `source` / flag getters.
+    /// `toString`, `[@@match]`, `[@@matchAll]`, `[@@search]` and the
+    /// `flags` / `source` / flag getters.
     RegExpPrototype,
+    /// `%RegExpStringIteratorPrototype%` (design/regexp.md §6.1, §6.5): the
+    /// `next` and `@@toStringTag` `"RegExp String Iterator"` of the
+    /// `CLASS_ITERATOR` kind-22 objects `[@@matchAll]` creates; not
+    /// reachable from the global object.
+    RegExpStringIteratorPrototype,
 }
 
 /// A builtin iterator family: the receivers of one iterator prototype's
@@ -286,7 +292,8 @@ impl Intrinsic {
             Self::IterPrototype(_)
             | Self::GeneratorPrototype
             | Self::WrapForValidIteratorPrototype
-            | Self::IteratorHelperPrototype => Some(Self::IteratorPrototype),
+            | Self::IteratorHelperPrototype
+            | Self::RegExpStringIteratorPrototype => Some(Self::IteratorPrototype),
             Self::AsyncGeneratorPrototype | Self::AsyncFromSyncIteratorPrototype => {
                 Some(Self::AsyncIteratorPrototype)
             }
@@ -468,12 +475,14 @@ pub(super) fn intrinsics() -> impl Iterator<Item = Intrinsic> {
             Intrinsic::BigIntPrototype,
             Intrinsic::RegExp,
             Intrinsic::RegExpPrototype,
+            Intrinsic::RegExpStringIteratorPrototype,
         ])
 }
 
 /// The binary-data constructors (DESIGN.md §7.9), whose constructor and
 /// prototype intrinsics follow every other intrinsic in the image but
-/// `%BigInt.prototype%`, `%RegExp%` and `%RegExp.prototype%`.
+/// `%BigInt.prototype%`, `%RegExp%`, `%RegExp.prototype%` and
+/// `%RegExpStringIteratorPrototype%`.
 const BINARY_CTORS: [BuiltinCtor; 15] = [
     BuiltinCtor::ArrayBuffer,
     BuiltinCtor::DataView,
@@ -1262,8 +1271,8 @@ pub(super) enum ProxyOp {
     Call,
 }
 
-/// The `RegExp` builtins of design/regexp.md §6 (X1: no Symbol methods, no
-/// `compile`, no legacy statics).
+/// The `RegExp` builtins of design/regexp.md §6 (no `compile`, no legacy
+/// statics).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RegExpOp {
     /// `%RegExp%` itself (§22.2.4.1).
@@ -1283,6 +1292,14 @@ pub(super) enum RegExpOp {
     /// The getter of the flag with this bit (`d=1 g=2 i=4 m=8 s=16 u=32
     /// v=64 y=128`): `hasIndices`, `global`, ...
     Flag(i32),
+    /// `RegExp.prototype[@@match]` (§22.2.6.8).
+    Match,
+    /// `RegExp.prototype[@@matchAll]` (§22.2.6.9).
+    MatchAll,
+    /// `RegExp.prototype[@@search]` (§22.2.6.12).
+    Search,
+    /// `%RegExpStringIteratorPrototype%.next` (§22.2.9.2.1).
+    IteratorNext,
 }
 
 impl RegExpOp {
@@ -1300,7 +1317,7 @@ impl RegExpOp {
     ];
 
     /// Every op, in [`Builtin::ALL`] order.
-    pub(super) const ALL: [RegExpOp; 15] = [
+    pub(super) const ALL: [RegExpOp; 19] = [
         Self::Ctor,
         Self::Species,
         Self::Exec,
@@ -1316,6 +1333,10 @@ impl RegExpOp {
         Self::Flag(32),
         Self::Flag(64),
         Self::Flag(128),
+        Self::Match,
+        Self::MatchAll,
+        Self::Search,
+        Self::IteratorNext,
     ];
 
     /// The builtin's `name`.
@@ -1332,6 +1353,10 @@ impl RegExpOp {
                 .iter()
                 .find(|flag| flag.0 == bit)
                 .map_or("", |flag| flag.2),
+            Self::Match => "[Symbol.match]",
+            Self::MatchAll => "[Symbol.matchAll]",
+            Self::Search => "[Symbol.search]",
+            Self::IteratorNext => "next",
         }
     }
 
@@ -1339,8 +1364,13 @@ impl RegExpOp {
     pub(super) fn length(self) -> u32 {
         match self {
             Self::Ctor => 2,
-            Self::Exec | Self::Test => 1,
-            Self::Species | Self::ToString | Self::Flags | Self::Source | Self::Flag(_) => 0,
+            Self::Exec | Self::Test | Self::Match | Self::MatchAll | Self::Search => 1,
+            Self::Species
+            | Self::ToString
+            | Self::Flags
+            | Self::Source
+            | Self::Flag(_)
+            | Self::IteratorNext => 0,
         }
     }
 
@@ -2503,7 +2533,7 @@ impl StringOp {
 
 impl Builtin {
     /// Every builtin, in funcref-table (and `__fn_info`) order.
-    pub(super) const ALL: [Builtin; 499] = [
+    pub(super) const ALL: [Builtin; 503] = [
         Self::FunctionPrototype,
         Self::HasOwnProperty,
         Self::ObjectToString,
@@ -3099,6 +3129,10 @@ impl Builtin {
         Self::RegExp(RegExpOp::ALL[12]),
         Self::RegExp(RegExpOp::ALL[13]),
         Self::RegExp(RegExpOp::ALL[14]),
+        Self::RegExp(RegExpOp::ALL[15]),
+        Self::RegExp(RegExpOp::ALL[16]),
+        Self::RegExp(RegExpOp::ALL[17]),
+        Self::RegExp(RegExpOp::ALL[18]),
     ];
 
     /// The function's `name`.
@@ -4055,9 +4089,10 @@ fn proxy_entries(entries: &mut Vec<Entry>) {
 }
 
 /// The own properties of `%RegExp%` (`length`, `name`, the non-writable
-/// `prototype`, `get [@@species]`) and of `%RegExp.prototype%`
-/// (`constructor`, `exec`, the getters, `test`, `toString`), in the spec's
-/// property order (design/regexp.md §6.1, §6.4).
+/// `prototype`, `get [@@species]`), of `%RegExp.prototype%` (`constructor`,
+/// `exec`, the getters, `test`, `toString`, then the Symbol methods) and of
+/// `%RegExpStringIteratorPrototype%` (`next`, `@@toStringTag`), in the
+/// spec's property order (design/regexp.md §6.1, §6.4, §6.5).
 fn regexp_entries(entries: &mut Vec<Entry>) {
     let ctor = Intrinsic::RegExp;
     let proto = Intrinsic::RegExpPrototype;
@@ -4111,6 +4146,34 @@ fn regexp_entries(entries: &mut Vec<Entry>) {
         method(RegExpOp::ToString),
         getter(RegExpOp::Flag(32)),
         getter(RegExpOp::Flag(64)),
+    ]);
+    entries.extend(
+        [
+            (WellKnown::Match, RegExpOp::Match),
+            (WellKnown::MatchAll, RegExpOp::MatchAll),
+            (WellKnown::Search, RegExpOp::Search),
+        ]
+        .map(|(symbol, op)| Entry {
+            intrinsic: proto,
+            key: Key::Symbol(symbol),
+            attrs: METHOD_ATTRS,
+            value: Value::Method(Builtin::RegExp(op)),
+        }),
+    );
+    let iter = Intrinsic::RegExpStringIteratorPrototype;
+    entries.extend([
+        entry(
+            iter,
+            RegExpOp::IteratorNext.name(),
+            METHOD_ATTRS,
+            Value::Method(Builtin::RegExp(RegExpOp::IteratorNext)),
+        ),
+        Entry {
+            intrinsic: iter,
+            key: Key::Symbol(WellKnown::ToStringTag),
+            attrs: FN_FACT_ATTRS,
+            value: Value::Str("RegExp String Iterator"),
+        },
     ]);
 }
 
@@ -4986,6 +5049,8 @@ mod tests {
                     | Intrinsic::Reflect
                     | Intrinsic::BigIntPrototype
                     | Intrinsic::RegExp
+                    | Intrinsic::RegExpPrototype
+                    | Intrinsic::RegExpStringIteratorPrototype
             );
             assert_eq!(
                 tflags & abi::PROPS_HAS_SYMBOL_KEYS != 0,
@@ -5126,9 +5191,10 @@ mod tests {
         let all: Vec<Intrinsic> = intrinsics().collect();
         let ctor = Intrinsic::Ctor(BuiltinCtor::ArrayBuffer);
         let proto = Intrinsic::Prototype(BuiltinCtor::ArrayBuffer);
-        // The binary pairs, then `%BigInt.prototype%`, `%RegExp%` and
-        // `%RegExp.prototype%`, close the image.
-        let binary = all.len() - 3 - 2 * BINARY_CTORS.len();
+        // The binary pairs, then `%BigInt.prototype%`, `%RegExp%`,
+        // `%RegExp.prototype%` and `%RegExpStringIteratorPrototype%`, close
+        // the image.
+        let binary = all.len() - 4 - 2 * BINARY_CTORS.len();
         assert_eq!(all[binary..binary + 2], [ctor, proto]);
         assert_eq!(all.iter().filter(|i| **i == ctor).count(), 1);
         assert_eq!(
@@ -5271,7 +5337,8 @@ mod tests {
     fn typed_array_intrinsics_follow_array_buffer() {
         // DESIGN.md §7.9: `%TypedArray%`, its prototype, then each concrete
         // constructor and prototype in kind order, after `%ArrayBuffer%` and
-        // `%DataView%`, before `%BigInt.prototype%` and the `RegExp` pair.
+        // `%DataView%`, before `%BigInt.prototype%` and the `RegExp`
+        // intrinsics.
         let all: Vec<Intrinsic> = intrinsics().collect();
         let tail: Vec<Intrinsic> = BINARY_CTORS
             .into_iter()
@@ -5280,6 +5347,7 @@ mod tests {
                 Intrinsic::BigIntPrototype,
                 Intrinsic::RegExp,
                 Intrinsic::RegExpPrototype,
+                Intrinsic::RegExpStringIteratorPrototype,
             ])
             .collect();
         assert_eq!(all[all.len() - tail.len()..], tail[..]);

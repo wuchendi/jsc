@@ -45,6 +45,7 @@ mod promise;
 mod proxy;
 mod reflect;
 mod regexp;
+mod regexp_symbols;
 mod string;
 mod symbol;
 mod typed_array;
@@ -71,6 +72,7 @@ pub(super) use regexp::{
     emit_rx_alloc, emit_rx_escape, emit_rx_exec, emit_rx_exec_generic, emit_rx_init,
     emit_rx_literal, strings as regexp_strings,
 };
+pub(super) use regexp_symbols::RENDER_HEAD as RX_ITER_RENDER_HEAD;
 pub(super) use string::{MAX_STRING_LENGTH, emit_is_whitespace, inline_str_cmp};
 
 /// Argument `i` (an i32 local) into i64 `out`: element `i` of the spread
