@@ -211,7 +211,10 @@ impl Frame {
     /// Push argument `i`: slot `i`, or past the `K` slots the element of the
     /// spread argument array a call with more than `K` arguments published
     /// (`undefined` past the argument count, or for a spread hole), read
-    /// from the [`Self::snapshot`] when there is one.
+    /// from the [`Self::snapshot`] when there is one. The argument count is
+    /// decoded from the construct marker `argc = -(n + 1)` of a `new` call
+    /// (as `IrNode::ArgCount` does): `n > i` is `argc > i` for a call and
+    /// `argc < -(i + 1)` for a construct.
     fn arg(self, function: &mut FnBuilder<'_>, i: u32) {
         if i < self.k {
             wasm!(function; LocalGet(i));
@@ -220,6 +223,9 @@ impl Frame {
         let tmp = self.scratch() + 38;
         wasm!(function;
             LocalGet(self.argc()), F64ReinterpretI64, F64Const(Ieee64::from(f64::from(i))), F64Gt,
+            LocalGet(self.argc()), F64ReinterpretI64,
+            F64Const(Ieee64::from(-f64::from(i) - 1.0)), F64Lt,
+            I32Or,
             If(BlockType::Result(ValType::I64)),
         );
         if let Some(spread) = self.spread {

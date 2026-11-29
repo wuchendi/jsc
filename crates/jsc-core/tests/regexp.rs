@@ -1248,3 +1248,45 @@ fn empty_pattern_global_iteration_terminates() {
         "3 3 -a-b- 2 0 \"\"\n",
     );
 }
+
+/// The `String` and `RegExp` methods called with no argument, each in a
+/// program whose argument-slot count `K` is `0` (no call passes an
+/// argument) or `1`: a builtin constructor run by `new` with arguments past
+/// `K` (the `@@matchAll` matcher `new C(R, flags)`, the `@@split` splitter
+/// `new C(rx, flags + "y")`) reads them through the decoded construct
+/// marker, so the matcher keeps `g` (else `[..."ab".matchAll()]` never
+/// ended) and the splitter `y`.
+#[test]
+fn zero_argument_string_regexp_methods() {
+    assert_number(r#"[..."ab".matchAll()].length"#, 3.0);
+    assert_number(
+        r#"let n = 0; for (const m of "ab".matchAll()) { n++; if (n > 5) break } n"#,
+        3.0,
+    );
+    assert_string(
+        r#"let m = "ab".match(); m.length + ":" + m[0].length + ":" + m.index"#,
+        "1:0:0",
+    );
+    assert_number(r#""ab".search()"#, 0.0);
+    assert_string(r#"let r = "a-b".split(); r.length + ":" + r[0]"#, "1:a-b");
+    assert_string(r#""ab".replace()"#, "ab");
+    assert_string(r#""ab".replaceAll()"#, "ab");
+    assert_bool("/a/.test()", false);
+    assert_bool("/n/.test()", true);
+    assert_string(
+        r#"let m = /u/.exec(); m[0] + ":" + m.index + ":" + m.input"#,
+        "u:0:undefined",
+    );
+    assert_string("RegExp().source", "(?:)");
+    assert_number("[.../(?:)/g[Symbol.matchAll]()].length", 10.0);
+    assert_number("/n/g[Symbol.match]().length", 2.0);
+    assert_number("/f/[Symbol.search]()", 4.0);
+    assert_string("/a/[Symbol.replace]()", "undefined");
+    assert_string("/e/[Symbol.replace]()", "undundefinedfined");
+    assert_number("/a/[Symbol.split]().length", 1.0);
+    assert_number("/e/[Symbol.split]().length", 3.0);
+    // K = 1: the splitter's flags (with `y`) are the construct's second
+    // argument.
+    assert_string(r#""a,b,c".split(/,/).join("|")"#, "a|b|c");
+    assert_number(r#""ab".replace(/(?:)/g).length"#, 29.0);
+}
