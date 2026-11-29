@@ -5076,7 +5076,9 @@ does (§6.4). With it closed:
   entries on or valued by one of them (their global bindings), and so
   their method and accessor blocks and static roots
   (`realm::DisposalScope`, entered by `emit` before any layout query, makes
-  `registry()` / `intrinsics()` see the gate); the iterator dispose methods
+  `registry()` / `intrinsics()` see the gate; dropping it restores the
+  enclosing gate, so a test harness that lays a module out outside `emit`
+  holds `DisposalScope::of(program)` around both); the iterator dispose methods
   stay, since their symbol keys are listable on `%IteratorPrototype%` /
   `%AsyncIteratorPrototype%` without opening the gate;
 - the disposal builtins' names, the `%SuppressedError%` IR body and the

@@ -32,20 +32,33 @@ thread_local! {
 /// emission of one module: while it is closed the image carries no
 /// [`Intrinsic::is_disposal`] object, nor the entries on or naming one
 /// (and so no method or accessor block of theirs, nor their key strings).
-/// Dropping it restores the sound default.
-pub(super) struct DisposalScope;
+/// Dropping it restores the gate it replaced, so scopes nest (a test that
+/// lays a module out under the program's scope around `emit`, whose own
+/// scope must not reopen the gate on its way out).
+pub(super) struct DisposalScope {
+    previous: bool,
+}
 
 impl DisposalScope {
     /// Enter the emission of a module whose disposal gate is `open`.
     pub(super) fn enter(open: bool) -> Self {
-        DISPOSAL.set(open);
-        Self
+        Self {
+            previous: DISPOSAL.replace(open),
+        }
+    }
+
+    /// Enter the scope [`emit`](super::emit) enters for `program`, for a
+    /// test that lays out its strings, realm or function sections outside
+    /// `emit` and must see the same layout.
+    #[cfg(test)]
+    pub(super) fn of(program: &IrProgram) -> Self {
+        Self::enter(program_has_disposal(program))
     }
 }
 
 impl Drop for DisposalScope {
     fn drop(&mut self) {
-        DISPOSAL.set(true);
+        DISPOSAL.set(self.previous);
     }
 }
 
