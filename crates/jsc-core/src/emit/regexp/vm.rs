@@ -1382,6 +1382,25 @@ mod regexp_vm {
     /// Compile `pattern` under `flags` and match `input` from `at`; `slots`
     /// capture slots are read back.
     fn run(pattern: &JsStr, flags: &str, input: &JsStr, at: i32, slots: usize) -> Outcome {
+        run_with(
+            pattern,
+            flags,
+            input,
+            at,
+            slots,
+            crate::emit::gc_stress_from_env(),
+        )
+    }
+
+    /// [`run`] built with the `gc_stress` interval `gc_stress`.
+    fn run_with(
+        pattern: &JsStr,
+        flags: &str,
+        input: &JsStr,
+        at: i32,
+        slots: usize,
+        gc_stress: u32,
+    ) -> Outcome {
         let program = IrProgram {
             locals: 0,
             stmts: [
@@ -1418,7 +1437,7 @@ mod regexp_vm {
             &program,
             CompileOptions {
                 print_completion: true,
-                gc_stress: crate::emit::gc_stress_from_env(),
+                gc_stress,
                 no_stack_guard: false,
                 full_runtime: true,
             },
@@ -1449,6 +1468,11 @@ mod regexp_vm {
     /// Match `pattern` / `flags` on `input` from 0.
     fn exec(pattern: &str, flags: &str, input: &str, slots: usize) -> Outcome {
         run(&units(pattern), flags, &units(input), 0, slots)
+    }
+
+    /// [`exec`] with a collection at every allocation.
+    fn exec_gc_stress(pattern: &str, flags: &str, input: &str, slots: usize) -> Outcome {
+        run_with(&units(pattern), flags, &units(input), 0, slots, 1)
     }
 
     fn matched(slots: &[i32]) -> Outcome {
@@ -1802,6 +1826,35 @@ mod regexp_vm {
         assert_eq!(exec("[\\d-z]", "", "y", 2), Outcome::NoMatch);
         // A non-ASCII identity escape outside `u`: valid unless `ID_Continue`.
         assert_eq!(exec("\\\u{20ac}", "", "\u{20ac}", 2), matched(&[0, 1]));
+    }
+
+    /// A `\\p` operand of a `v`-mode class: first, negated, before `--` /
+    /// `&&`, nested. The validator's scratch block (its open class levels)
+    /// stays rooted across the `__rx_load_names` of the `\\p`, so a
+    /// collection there does not leave the levels to the `NAMES` block.
+    #[test]
+    fn v_mode_property_operands_survive_collection() {
+        for exec_in in [exec, exec_gc_stress] {
+            assert_eq!(exec_in("[^\\p{Ll}]", "v", "aB", 2), matched(&[1, 2]));
+            assert_eq!(exec_in("[^\\p{Ll}]", "vi", "a", 2), Outcome::NoMatch);
+            assert_eq!(
+                exec_in("^[\\p{RGI_Emoji}--\\q{x}]$", "v", "\u{1F600}", 2),
+                matched(&[0, 2])
+            );
+            assert_eq!(exec_in("[\\p{L}&&\\p{Ll}]", "v", "Ab", 2), matched(&[1, 2]));
+            assert_eq!(exec_in("[\\P{Ll}--[A-Z]]", "v", "Ab1", 2), matched(&[2, 3]));
+            assert_eq!(exec_in("[[\\p{Lu}]x]", "v", "aB", 2), matched(&[1, 2]));
+            assert_threw(
+                &exec_in("[^\\p{RGI_Emoji}]", "v", "a", 2),
+                "SyntaxError",
+                &SyntaxIssue::NegatedMayContainStrings.render("[^\\p{RGI_Emoji}]", "v"),
+            );
+            assert_threw(
+                &exec_in("[\\p{Ll}--\\p{Lu}&&a]", "v", "a", 2),
+                "SyntaxError",
+                &SyntaxIssue::MixedClassSetOperators.render("[\\p{Ll}--\\p{Lu}&&a]", "v"),
+            );
+        }
     }
 
     /// `CLASS_STR` (design §5.9): the strings longest first, then the
