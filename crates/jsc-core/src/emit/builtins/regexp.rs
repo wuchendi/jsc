@@ -25,6 +25,10 @@ const FLAG_Y: i32 = 128;
 const PROG_NCAP: u32 = 12;
 /// The program block's `nregs` field.
 const PROG_NREGS: u32 = 16;
+/// The program block's `names` field: the name table's offset, `0` without
+/// named groups (`count`, then per distinct name `len`, `ngroups`, the
+/// groups, the u16 units padded to 4 bytes; `emit/regexp/mod.rs`).
+const PROG_NAMES: u32 = 20;
 /// The data offset of a `TYPE_RAW` block.
 const RAW_DATA: i32 = 8;
 
@@ -330,6 +334,8 @@ struct Exec {
     k: u32,
     dst: u32,
     li: u32,
+    grp: u32,
+    key: u32,
 }
 
 /// `Set(R, "lastIndex", v, true)` with the number jsval pushed by `value`; a
@@ -355,7 +361,7 @@ fn set_last_index(
 /// `y` reset `lastIndex` to `0`, the result is `null`). On a match `g` /
 /// `y` set `lastIndex` to its end; the result is a fresh array of the
 /// captures (`undefined` when unset) with `index`, `input` and `groups`
-/// (`undefined`: no named groups before X3).
+/// ([`emit_groups`]).
 #[allow(clippy::too_many_lines)] // one straight-line algorithm
 pub(in crate::emit) fn emit_rx_exec(
     strings: &StrOffsets,
@@ -367,7 +373,7 @@ pub(in crate::emit) fn emit_rx_exec(
         &[ROOT_JS, ROOT_JS],
         &[
             ROOT_BASE, ROOT_BASE, ROOT_BASE, ROOT_JS, RAW_I32, RAW_I32, RAW_I32, RAW_I32, RAW_I32,
-            RAW_I32, RAW_I32, RAW_I32, RAW_I32, RAW_F64,
+            RAW_I32, RAW_I32, RAW_I32, RAW_I32, RAW_F64, ROOT_BASE, ROOT_BASE,
         ],
     );
     let v = Exec {
@@ -387,6 +393,8 @@ pub(in crate::emit) fn emit_rx_exec(
         k: 13,
         dst: 14,
         li: 15,
+        grp: 16,
+        key: 17,
     };
     let global_or_sticky = |f: &mut FnBuilder<'_>| {
         wasm!(f; LocalGet(v.bits), I32Const(FLAG_G | FLAG_Y), I32And);
@@ -538,15 +546,95 @@ pub(in crate::emit) fn emit_rx_exec(
         );
     });
     define(&mut f, RESULT_KEYS[1], &|f| wasm!(f; LocalGet(v.s)));
-    define(
-        &mut f,
-        RESULT_KEYS[2],
-        &|f| wasm!(f; I64Const(UNDEFINED_BITS)),
+    // `groups`: a null-prototype object with named groups, else `undefined`.
+    wasm!(f;
+        LocalGet(v.prog), I32Load(m32(PROG_NAMES)), LocalTee(v.i), If(BlockType::Empty),
     );
-    wasm!(f; LocalGet(v.arr));
+    emit_alloc_const(&mut f, helpers, abi::OBJ_PREFIX_SIZE.cast_signed());
+    wasm!(f;
+        LocalTee(v.grp), I64Const(i64::from(TYPE_OBJECT)), I64Store(m64(0)),
+        LocalGet(v.grp), I64Const(NULL_BITS), I64Store(m64(abi::OBJ_PROTO_OFFSET)),
+        End,
+    );
+    define(&mut f, RESULT_KEYS[2], &|f| {
+        wasm!(f; LocalGet(v.grp));
+        box_heap(f);
+        wasm!(f; I64Const(UNDEFINED_BITS), LocalGet(v.i), Select);
+    });
+    wasm!(f; LocalGet(v.i), If(BlockType::Empty));
+    emit_groups(&mut f, v, helpers);
+    wasm!(f; End, LocalGet(v.arr));
     box_heap(&mut f);
     wasm!(f; End);
     finish_builder(f)
+}
+
+/// The properties of the `groups` object `v.grp` (§22.2.7.2 step 33,
+/// design/regexp.md §5.4) from the name table at offset `v.i` of the
+/// program: per distinct name in first-appearance order, the name (its
+/// units interned) = the element of the first participating group of the
+/// name, `undefined` when none participates. A throw returns `undefined`.
+fn emit_groups(f: &mut FnBuilder<'_>, v: Exec, helpers: Helpers<'_>) {
+    // `i` the entry, `n` the entries left, `len` its units, `w` its groups,
+    // `at` / `k` / `dst` scratch.
+    wasm!(f;
+        LocalGet(v.prog), LocalGet(v.i), I32Add, I32Load(m32(0)), LocalSet(v.n),
+        LocalGet(v.i), I32Const(4), I32Add, LocalSet(v.i),
+        Block(BlockType::Empty), Loop(BlockType::Empty),
+        LocalGet(v.n), I32Eqz, BrIf(1),
+        LocalGet(v.prog), LocalGet(v.i), I32Add, LocalTee(v.k), I32Load(m32(0)), LocalSet(v.len),
+        LocalGet(v.k), I32Load(m32(4)), LocalSet(v.w),
+    );
+    emit_alloc_str(
+        f,
+        helpers.alloc,
+        |f| wasm!(f; LocalGet(v.len)),
+        |f| wasm!(f; I32Const(1)),
+        v.key,
+        &OOM_RETURN_UNDEFINED,
+    );
+    wasm!(f;
+        LocalGet(v.key), I32Const(abi::STR_DATA_OFFSET.cast_signed()), I32Add,
+        LocalGet(v.prog), LocalGet(v.i), I32Add, I32Const(8), I32Add,
+        LocalGet(v.w), I32Const(2), I32Shl, I32Add,
+        LocalGet(v.len), I32Const(1), I32Shl,
+        MemoryCopy { src_mem: 0, dst_mem: 0 },
+    );
+    emit_str_narrow(f, v.key, v.k, v.at);
+    wasm!(f; LocalGet(v.key), Call(helpers.intern), LocalSet(v.k));
+    bail_if_pending(f);
+    // The value: the element of the first group of the list whose start
+    // slot is set.
+    wasm!(f;
+        I64Const(UNDEFINED_BITS), LocalSet(v.tmp),
+        I32Const(0), LocalSet(v.at),
+        Block(BlockType::Empty), Loop(BlockType::Empty),
+        LocalGet(v.at), LocalGet(v.w), I32GeU, BrIf(1),
+        LocalGet(v.prog), LocalGet(v.i), I32Add, LocalGet(v.at), I32Const(2), I32Shl, I32Add,
+        I32Load(m32(8)), LocalSet(v.dst),
+        LocalGet(v.caps), LocalGet(v.dst), I32Const(3), I32Shl, I32Add,
+        I32Load(m32(RAW_DATA.cast_unsigned())), I32Const(0), I32GeS,
+        If(BlockType::Empty),
+        LocalGet(v.arr), I32Load(m32(abi::ARRAY_ELEMS_OFFSET)),
+        LocalGet(v.dst), I32Const(3), I32Shl, I32Add, I64Load(m64(abi::ELEMS_DATA_OFFSET)),
+        LocalSet(v.tmp),
+        Br(2),
+        End,
+        LocalGet(v.at), I32Const(1), I32Add, LocalSet(v.at),
+        Br(0),
+        End, End,
+        LocalGet(v.grp), LocalGet(v.k), LocalGet(v.tmp),
+        I32Const(abi::ATTRS_DEFAULT.cast_signed()), Call(helpers.define),
+    );
+    bail_if_pending(f);
+    wasm!(f;
+        LocalGet(v.i), I32Const(8), I32Add, LocalGet(v.w), I32Const(2), I32Shl, I32Add,
+        LocalGet(v.len), I32Const(1), I32Shl, I32Const(3), I32Add, I32Const(-4), I32And, I32Add,
+        LocalSet(v.i),
+        LocalGet(v.n), I32Const(1), I32Sub, LocalSet(v.n),
+        Br(0),
+        End, End,
+    );
 }
 
 /// `__rx_exec_generic(r, s) -> object | null` (`RegExpExec`, §22.2.7.1,

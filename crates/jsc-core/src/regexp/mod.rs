@@ -11,8 +11,8 @@
 //! iterative [`Parser::parse_class_set_expression`]: both keep an explicit
 //! stack, so pattern nesting never recurses on the compiler's stack.
 //!
-//! Constructs of later stages (the `d` and `v` flags, named groups and
-//! `\k<name>`, property escapes, modifiers) are parsed and
+//! Constructs of later stages (the `d` and `v` flags, property escapes,
+//! modifiers) are parsed and
 //! checked in full, then refused with a "not supported yet" issue, unless the
 //! pattern also has a real syntax error, which wins.
 
@@ -557,7 +557,6 @@ impl Parser {
     fn parse_group_specifier(&mut self, alt: usize) -> Result<(), SyntaxIssue> {
         let name = self.parse_group_name(SyntaxIssue::InvalidGroupName)?;
         self.captures = self.captures.saturating_add(1);
-        self.not_supported(SyntaxIssue::UnsupportedNamedGroup);
         let earlier = self.names.entry(name).or_default();
         let clash = earlier
             .iter()
@@ -732,7 +731,6 @@ impl Parser {
                 self.pos += 1;
                 let name = self.parse_group_name(SyntaxIssue::InvalidNamedReference)?;
                 self.references.push(name);
-                self.not_supported(SyntaxIssue::UnsupportedNamedReference);
                 Ok(true)
             }
             'd' | 'D' | 's' | 'S' | 'w' | 'W' => {

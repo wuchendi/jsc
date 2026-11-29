@@ -27,14 +27,18 @@
 //! | 8 | `bits`: the flags `i m s u v` ([`FLAG_I`] ..) plus [`BIT_UNICODE_MODE`] and [`BIT_IGNORE_CASE_UNICODE`] |
 //! | 12 | `ncap`: capturing groups + 1 |
 //! | 16 | `nregs`: loop counter and progress registers |
-//! | 20 | `names`: `0` (no group names before X3) |
+//! | 20 | `names`: offset of the group-name table, `0` without named groups |
 //! | 24, 28 | `code` (offset from the block base), `code_len` (u32 words) |
 //! | 32 | `classes`: offset of the class pool: per class `count: u32`, then sorted, merged `(lo, hi)` u32 pairs, canonicalized under `i` |
 //! | 36 | `strings`: `0` (no `v`-mode string sets before X4) |
-//! | 40 | the class pool, then the code |
+//! | 40 | the name table, the class pool, then the code |
 //!
-//! A class operand is the class's offset from the program base. The block
-//! holds no heap reference: it is a plain collector leaf.
+//! The name table (design §3.3, §5.4) is `count: u32`, then per distinct name
+//! in first-appearance order: `len: u32` (UTF-16 units), `ngroups: u32`, the
+//! `ngroups` group numbers ascending (several for a duplicate name), then the
+//! name's units as u16, padded to 4 bytes. A class operand is the class's
+//! offset from the program base. The block holds no heap reference: it is a
+//! plain collector leaf.
 //!
 //! # Instructions
 //!
@@ -59,7 +63,7 @@
 //! | [`OP_JMP`] | `to` | |
 //! | [`OP_SAVE`] | `slot` | capture slot `slot` = position (trailed) |
 //! | [`OP_CLEAR`] | `lo`, `hi` | capture slots `lo..hi` = `-1` (trailed): each quantifier iteration |
-//! | [`OP_BACKREF`] | `group` | the text of capture `group` (empty when unset), canonicalized under `i` |
+//! | [`OP_BACKREF`] | `group` | the text of capture `group` (empty when unset), canonicalized under `i`; a duplicate name's operand is [`BACKREF_LIST`] with the offset of its name-table `ngroups` word: the first participating group of the list |
 //! | [`OP_LOOK`] | `negative`, `end` | lookaround mark; the body (backward for a lookbehind) ends in [`OP_LOOK_END`], `end` follows it |
 //! | [`OP_LOOK_END`] | — | positive: cut the stack to the mark keeping its undo entries (atomic), back to the mark's position; negative: undo to the mark and fail |
 //! | [`OP_REG_SET`] | `reg`, `n` | register = `n` (trailed) |
@@ -171,6 +175,9 @@ const OP_COUNT: u32 = 25;
 pub(super) const OP_BACKWARD: i32 = 0x100;
 /// The opcode bits of an opcode word.
 const OP_MASK: i32 = 0xFF;
+/// The marker bit of a [`OP_BACKREF`] operand naming a duplicate name's
+/// group list (the rest is the offset of its `ngroups` word in the program).
+pub(super) const BACKREF_LIST: i32 = i32::MIN;
 
 /// The backtrack-stack limit in entries (design §3.4, Q3): past it a match
 /// throws `RangeError: Maximum call stack size exceeded`.
@@ -487,6 +494,15 @@ fn m32(offset: u32) -> MemArg {
     MemArg {
         offset: u64::from(offset),
         align: 2,
+        memory_index: 0,
+    }
+}
+
+/// A 2-byte access at `offset`.
+fn m16(offset: u32) -> MemArg {
+    MemArg {
+        offset: u64::from(offset),
+        align: 1,
         memory_index: 0,
     }
 }

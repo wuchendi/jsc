@@ -107,10 +107,6 @@ issues! {
     UnsupportedHasIndices = "unsupported-flag-d" => "the d flag (hasIndices) is not supported yet",
     /// The `v` flag (stage X4).
     UnsupportedUnicodeSets = "unsupported-flag-v" => "the v flag (unicodeSets) is not supported yet",
-    /// `(?<name>…)` (stage X3).
-    UnsupportedNamedGroup = "unsupported-named-group" => "named capture groups are not supported yet",
-    /// `\k<name>` (stage X3).
-    UnsupportedNamedReference = "unsupported-named-reference" => "named backreferences are not supported yet",
     /// `\p{…}` / `\P{…}` (stage X4).
     UnsupportedPropertyEscape = "unsupported-property-escape" => "Unicode property escapes are not supported yet",
     /// `(?ims-ims:…)` (stage X3).
@@ -130,8 +126,6 @@ impl SyntaxIssue {
             self,
             Self::UnsupportedHasIndices
                 | Self::UnsupportedUnicodeSets
-                | Self::UnsupportedNamedGroup
-                | Self::UnsupportedNamedReference
                 | Self::UnsupportedPropertyEscape
                 | Self::UnsupportedModifiers
         )

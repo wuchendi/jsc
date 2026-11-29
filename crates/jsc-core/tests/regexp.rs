@@ -5,7 +5,8 @@
 //! limit, literal sites, the constructor and the prototype getters; stage
 //! X2: the Symbol methods over `RegExpExec` (`@@replace` with the shared
 //! `GetSubstitution`) and the `RegExp` String Iterator; stage X3: lookbehind
-//! (backward matching).
+//! (backward matching), named and duplicate named groups, `groups` and
+//! `$<name>`.
 #![allow(clippy::expect_used)]
 
 mod common;
@@ -261,6 +262,159 @@ fn negative_lookbehind_clears_captures() {
              /(?<!x(a))b/.exec("ab"),
            ])"#,
         r#"[["abc"],null,null,["de",null],["fno"],null,["c",null,"c"],["b",null]]"#,
+    );
+}
+
+/// `groups` (§22.2.7.2, design/regexp.md §5.4): a fresh null-prototype
+/// object per match with one writable, enumerable, configurable data
+/// property per name in first-appearance order, an unset group's value
+/// `undefined`; a name spelled with `\u` escapes or a surrogate pair is the
+/// decoded name; named groups are numbered with the others.
+#[test]
+fn named_groups_object_null_proto() {
+    assert_string(
+        r#"const m = /(?<year>\d{4})-(?<month>\d{2})(?<day>-\d\d)?/.exec("on 2024-05!");
+           const g = m.groups;
+           JSON.stringify([Object.getPrototypeOf(g) === null, Object.keys(g), g.year, g.month,
+             "day" in g, g.day === undefined, m[1], m[2], m.length, m.index,
+             Object.keys(m).join(",")])"#,
+        r#"[true,["year","month","day"],"2024","05",true,true,"2024","05",4,3,"0,1,2,3,index,input,groups"]"#,
+    );
+    assert_string(
+        r#"const re = /(?<a>.)/g; const x = re.exec("pq"), y = re.exec("pq");
+           JSON.stringify([x.groups !== y.groups, x.groups.a, y.groups.a,
+             Object.getOwnPropertyDescriptor(x.groups, "a")])"#,
+        r#"[true,"p","q",{"value":"p","writable":true,"enumerable":true,"configurable":true}]"#,
+    );
+    assert_string(
+        r#"const m = /(?<\u0061b>x)(?<\u{63}>y)(?<𝒜>z)(?<\uD835\uDC9E>w)/.exec("xyzw");
+           JSON.stringify([Object.keys(m.groups), m.groups.ab, m.groups.c, m.groups["\u{1D49C}"],
+             m.groups["\u{1D49E}"]])"#,
+        r#"[["ab","c","𝒜","𝒞"],"x","y","z","w"]"#,
+    );
+    assert_string(
+        r#"const m = new RegExp("(?<\\u{1D49C}>.)(?<é>.)", "u").exec("\u{1F600}e");
+           JSON.stringify([Object.keys(m.groups), m.groups["𝒜"], m.groups["é"]])"#,
+        r#"[["𝒜","é"],"😀","e"]"#,
+    );
+    assert_string(
+        r#"JSON.stringify([/(a)(?<b>b)(c)/.exec("abc").groups, /(?<x>a)|b/.exec("b").groups.x,
+             /(?<=(?<a>x))y/.exec("xy").groups.a, /a/.exec("a").groups])"#,
+        r#"[{"b":"b"},null,"x",null]"#,
+    );
+    assert_same_under_gc_stress(
+        r#"let s = "";
+           for (let i = 0; i < 100; i++) {
+             const m = /(?<key>\d+)=(?<val>\w)|(?<val>!)/.exec(i + "=v");
+             s += m.groups.key + m.groups.val;
+           }
+           console.log(s.length)"#,
+        "290\n",
+    );
+}
+
+/// Duplicate named groups (ES2025): one name in alternatives that cannot
+/// both participate. `groups` has the name once, where it first appears,
+/// with the participating group's text (`undefined` when none does);
+/// `\k<name>` compares the participating group, after a quantifier's
+/// iteration reset the others.
+#[test]
+fn duplicate_named_groups_participating() {
+    assert_string(
+        r#"const re = /(?<y>\d{4})-\d\d|\d\d-(?<y>\d{4})/;
+           const a = re.exec("2024-05"), b = re.exec("05-2023");
+           JSON.stringify([Object.keys(a.groups), a.groups.y, b.groups.y, a.length,
+             a[1], a[2] === undefined, b[1] === undefined, b[2]])"#,
+        r#"[["y"],"2024","2023",3,"2024",true,true,"2023"]"#,
+    );
+    assert_string(
+        r#"const m = /(?:(?<a>x)|(?<a>y))?z/.exec("z");
+           JSON.stringify([Object.keys(m.groups), m.groups.a === undefined, "a" in m.groups])"#,
+        r#"[["a"],true,true]"#,
+    );
+    assert_string(
+        r#"const m = /(?<a>x)(?<b>y)|(?<b>z)(?<a>w)/.exec("zw");
+           JSON.stringify([Object.keys(m.groups), m.groups.a, m.groups.b])"#,
+        r#"[["a","b"],"w","z"]"#,
+    );
+    assert_bool(r#"/^(?:(?<a>x)|(?<a>y))\k<a>$/.test("yy")"#, true);
+    assert_bool(r#"/^(?:(?<a>x)|(?<a>y))\k<a>$/.test("yx")"#, false);
+    assert_bool(r#"/^(?:(?<a>x)|(?<a>y))\k<a>$/i.test("yY")"#, true);
+    assert_string(
+        r#"const m = /(?:(?:(?<a>x)|(?<a>y))\k<a>){2}/.exec("xxyy");
+           JSON.stringify([m[0], m[1] === undefined, m[2], m.groups.a])"#,
+        r#"["xxyy",true,"y","y"]"#,
+    );
+    assert_string(
+        r#"const m = /(?<=(?:(?<a>b)|(?<a>c))\k<a>)d/.exec("accd");
+           JSON.stringify([m.index, m.groups.a])"#,
+        "[3,\"c\"]",
+    );
+}
+
+/// `\k<name>` names a group anywhere in the pattern: before its group (a
+/// forward reference) or outside its alternative it matches empty; it is
+/// the same group as `\N`; it is canonicalized under `i`; inside a
+/// lookbehind it compares backward, so there the reference to the right of
+/// its group is the forward one.
+#[test]
+fn named_backreference_forward() {
+    assert_string(
+        r#"JSON.stringify([/\k<a>(?<a>x)/.exec("x"), /(?<a>.)\k<a>/.exec("abccd"),
+             /(?<a>a)|b\k<a>/.exec("b"), /(?<a>a)|\k<a>/.exec("q")])"#,
+        r#"[["x","x"],["cc","c"],["b",null],["",null]]"#,
+    );
+    assert_bool(r#"/^(?<a>b)\1\k<a>$/.test("bbb")"#, true);
+    assert_bool(r#"/^(?<a>a)\k<a>$/i.test("aA")"#, true);
+    assert_bool(r#"/^(?<a>a)\k<a>$/.test("aA")"#, false);
+    assert_bool(r#"/^(?<\u0061>q)\k<a>\k<\u{61}>$/.test("qqq")"#, true);
+    assert_bool(r#"/^(?<𝒜>.)\k<\uD835\uDC9C>$/u.test("😀😀")"#, true);
+    assert_string(
+        r#"JSON.stringify([/(?<=\k<a>(?<a>.))z/.exec("aaz"), /(?<=\k<a>(?<a>.))z/.exec("abz"),
+             /(?<=(?<a>.)\k<a>)z/.exec("abz")])"#,
+        r#"[["z","a"],null,["z","b"]]"#,
+    );
+    assert_string(
+        r#"JSON.stringify(/(?<a>x)*\k<a>y/.exec("y"))"#,
+        r#"["y",null]"#,
+    );
+}
+
+/// `$<name>` in a replacement template reads `groups` (an unknown or unset
+/// name is empty; without named groups `$<name>` stays literal); a
+/// functional replacer gets `groups` as its last argument when the pattern
+/// has named groups.
+#[test]
+fn named_groups_in_replace() {
+    assert_string(
+        r#""2024-05".replace(/(?<y>\d+)-(?<m>\d+)/, "$<m>/$<y>")"#,
+        "05/2024",
+    );
+    assert_string(
+        r#""ab".replace(/(?<x>a)(?<z>q)?/, "[$<x>|$<z>|$<nope>|$<x]")"#,
+        "[a|||$<x]b",
+    );
+    assert_string(r#""ab".replace(/(a)/, "[$<x>]")"#, "[$<x>]b");
+    assert_string(
+        r#""05-2024 2023-01".replace(/(?<y>\d{4})-\d\d|\d\d-(?<y>\d{4})/g, "<$<y>>")"#,
+        "<2024> <2023>",
+    );
+    assert_string(
+        r#""x-y".replace(/(?<a>\w)-(?<b>\w)/, (...args) => {
+             const g = args[args.length - 1];
+             return JSON.stringify([args.length, args[1], args[2], args[3], args[4],
+               Object.getPrototypeOf(g) === null, g.a, g.b]);
+           })"#,
+        r#"[6,"x","y",0,"x-y",true,"x","y"]"#,
+    );
+    assert_string(
+        r#""x-y".replace(/(\w)-(\w)/, (...args) => args.length)"#,
+        "5",
+    );
+    assert_string(r#""a1b2".replaceAll(/(?<d>\d)/g, "($<d>)")"#, "a(1)b(2)");
+    assert_string(
+        r#"JSON.stringify([..."a1b2".matchAll(/(?<d>\d)/g)].map((m) => m.groups.d))"#,
+        r#"["1","2"]"#,
     );
 }
 

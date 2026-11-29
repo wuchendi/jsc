@@ -2,7 +2,10 @@
 //! → a node buffer, inside `__rx_compile`.
 //!
 //! A first pass counts the capturing groups (a decimal escape may name a
-//! later group). The second pass reads the pattern as code points under `u`
+//! later group) and records each group name, decoded to UTF-16 units, with
+//! its group number; the records then become the program's name table
+//! (`super` module docs: one entry per distinct name with its groups), so a
+//! `\k<name>` resolves forward references too. The second pass reads the pattern as code points under `u`
 //! and as code units otherwise, and builds 16-byte nodes `(kind: u8,
 //! flags: u8, a: u16, b: u32, c: u32, next: u32)` in a `TYPE_RAW` block,
 //! index `0` being "none": an alternative is an [`N_ALT`] (`b` its first
@@ -19,11 +22,11 @@
 //! escape end is the union of its three atoms, as the compile-time parser
 //! accepts it.
 
-use wasm_encoder::{BlockType, Instruction};
+use wasm_encoder::{BlockType, Instruction, ValType};
 
 use super::super::static_key;
 use super::compile::{Ctx, E_SYNTAX, E_TYPE};
-use super::{Asm, Input, alloc_raw, m8, m32, read_char, unit};
+use super::{Asm, BACKREF_LIST, Input, PROG_DATA, alloc_raw, m8, m16, m32, read_char, unit};
 use crate::regexp::SyntaxIssue;
 
 /// Bytes of a node.
@@ -41,6 +44,8 @@ pub(super) const C: u32 = 8;
 pub(super) const NEXT: u32 = 12;
 /// The data offset of the node block.
 pub(super) const NODE_DATA: u32 = 8;
+/// The data offset of the name scratch block.
+const NAME_DATA: u32 = 8;
 
 /// An alternative: `b` its first term, `c` the next alternative.
 pub(super) const N_ALT: i32 = 1;
@@ -69,7 +74,8 @@ pub(super) const N_LOOK: i32 = 11;
 pub(super) const LOOK_NEGATIVE: i32 = 1;
 /// [`N_LOOK`] `flags`: `(?<=…)` / `(?<!…)`.
 pub(super) const LOOK_BEHIND: i32 = 2;
-/// `\N`: `b` the group number.
+/// `\N` / `\k<name>`: `b` the `BACKREF` operand (a group number, or a
+/// duplicate name's group list).
 pub(super) const N_BACKREF: i32 = 12;
 /// A quantified term: `b` its term (a copy, followed by a node holding
 /// `max` in `b`, the first capture group inside in `c` and the one after
@@ -161,7 +167,7 @@ pub(super) fn node(a: &mut Asm<'_>, cx: &Ctx<'_>, index: u32) {
 /// Push field `field` (u32) of node `index`.
 pub(super) fn node_get(a: &mut Asm<'_>, cx: &Ctx<'_>, index: u32, field: u32) {
     node(a, cx, index);
-    wasm!(a; I32Load(m32(NODE_DATA + field)));
+    wasm!(a; I32Load(m32(NAME_DATA + field)));
 }
 
 /// Push the `kind` byte of node `index`.
@@ -229,7 +235,7 @@ fn next(a: &mut Asm<'_>, parse: u32) {
 /// count in `nn`, the capturing groups in `ncap`.
 pub(super) fn emit_parse(a: &mut Asm<'_>, cx: &Ctx<'_>) {
     let l = &cx.l;
-    count_groups(a, cx);
+    names(a, cx);
     // At most three nodes per unit (a group: its node, its state, its first
     // alternative) plus the null node and the top alternative; at most one
     // class item per unit. A size past the memory limit is clamped, so the
@@ -327,8 +333,35 @@ pub(super) fn emit_parse(a: &mut Asm<'_>, cx: &Ctx<'_>) {
     fail_if(a, cx, SyntaxIssue::UnterminatedGroup);
 }
 
+/// The names of pass 1: the name scratch `nt`, the records, the table.
+fn names(a: &mut Asm<'_>, cx: &Ctx<'_>) {
+    let l = &cx.l;
+    // The name scratch: the records of pass 1 (later the decoded name of a
+    // `\k<name>`) in its first `6 · len + 8` bytes, the name table after
+    // them (each at most that size: a record takes at least five pattern
+    // units, `(?<x>`).
+    alloc_raw(
+        a,
+        cx.helpers,
+        l.nt,
+        |a| {
+            clamped(a, |a| {
+                wasm!(a; LocalGet(l.len), I64ExtendI32U, I64Const(12), I64Mul, I64Const(16), I64Add);
+            });
+        },
+        cx.oom,
+    );
+    wasm!(a;
+        LocalGet(l.len), I32Const(6), I32Mul, I32Const(8), I32Add, LocalSet(l.nfin),
+        I32Const(0), LocalSet(l.nrec),
+    );
+    count_groups(a, cx);
+    build_names(a, cx);
+}
+
 /// Pass 1: `ncap` = the capturing groups (a `(` outside a class not
-/// followed by `?`).
+/// followed by `?`, or a `(?<name>`); each name is recorded at `nrec` of
+/// the name scratch as `group, units, unit…` (u32 words).
 fn count_groups(a: &mut Asm<'_>, cx: &Ctx<'_>) {
     let l = &cx.l;
     wasm!(a;
@@ -356,6 +389,32 @@ fn count_groups(a: &mut Asm<'_>, cx: &Ctx<'_>) {
     wasm!(a;
         I32Const(i32::from(b'?')), I32Ne, I32And,
         If(BlockType::Empty), LocalGet(l.ncap), I32Const(1), I32Add, LocalSet(l.ncap), End,
+        LocalGet(l.c), I32Const(i32::from(b'(')), I32Eq,
+    );
+    peek_at(a, cx, 1);
+    wasm!(a; I32Const(i32::from(b'?')), I32Eq, I32And);
+    peek_at(a, cx, 2);
+    wasm!(a; I32Const(i32::from(b'<')), I32Eq, I32And);
+    peek_at(a, cx, 3);
+    wasm!(a;
+        LocalTee(l.y), I32Const(i32::from(b'=')), I32Ne, I32And,
+        LocalGet(l.y), I32Const(i32::from(b'!')), I32Ne, I32And,
+        If(BlockType::Empty),
+        LocalGet(l.ncap), I32Const(1), I32Add, LocalSet(l.ncap),
+        LocalGet(l.nt), LocalGet(l.nrec), I32Add, LocalGet(l.ncap), I32Store(m32(NAME_DATA)),
+        LocalGet(l.nrec), I32Const(8), I32Add, LocalSet(l.j),
+        LocalGet(l.i), I32Const(3), I32Add, LocalSet(l.i),
+    );
+    decode_name(a, cx);
+    wasm!(a;
+        LocalGet(l.nt), LocalGet(l.nrec), I32Add,
+        LocalGet(l.j), LocalGet(l.nrec), I32Sub, I32Const(8), I32Sub, I32Const(2), I32ShrU,
+        I32Store(m32(NAME_DATA + 4)),
+        LocalGet(l.j), LocalSet(l.nrec),
+    );
+    a.br(again);
+    wasm!(a;
+        End,
         End,
         LocalGet(l.i), I32Const(1), I32Add, LocalSet(l.i),
     );
@@ -363,8 +422,259 @@ fn count_groups(a: &mut Asm<'_>, cx: &Ctx<'_>) {
     wasm!(a; End, End);
 }
 
-/// `(`: a capturing group, `(?:`, `(?=`, `(?!`, `(?<=`, `(?<!`; `(?<name>`
-/// is a later-stage construct, as are valid modifiers.
+/// The `RegExpIdentifierName` at `i` through its `>` (accepted by
+/// [`super::validate`]) as UTF-16 units, one u32 word each from byte `j`
+/// of the name scratch on (`j` past them); `i` past the `>`. A `\u` escape
+/// is `\u{H…}` or four digits (a pair of them stays two units).
+fn decode_name(a: &mut Asm<'_>, cx: &Ctx<'_>) {
+    let l = &cx.l;
+    let store = |a: &mut Asm<'_>, value: &dyn Fn(&mut Asm<'_>)| {
+        wasm!(a; LocalGet(l.nt), LocalGet(l.j), I32Add);
+        value(a);
+        wasm!(a; I32Store(m32(NAME_DATA)), LocalGet(l.j), I32Const(4), I32Add, LocalSet(l.j));
+    };
+    wasm!(a; Block(BlockType::Empty), Loop(BlockType::Empty));
+    let (done, again) = (a.label() - 1, a.label());
+    unit(a, l.src, l.i, l.w);
+    wasm!(a;
+        LocalTee(l.c), LocalSet(l.n), LocalGet(l.i), I32Const(1), I32Add, LocalSet(l.i),
+        LocalGet(l.c), I32Const(i32::from(b'>')), I32Eq,
+    );
+    a.br_if(done);
+    wasm!(a;
+        LocalGet(l.c), I32Const(i32::from(b'\\')), I32Eq, If(BlockType::Empty),
+        // `y` = the digits left (unbounded for the braced form, which ends
+        // at its `}`).
+        I32Const(0), LocalSet(l.n), LocalGet(l.i), I32Const(1), I32Add, LocalSet(l.i),
+    );
+    unit(a, l.src, l.i, l.w);
+    wasm!(a;
+        I32Const(i32::from(b'{')), I32Eq, LocalTee(l.y), LocalGet(l.i), I32Add, LocalSet(l.i),
+        I32Const(i32::MAX), I32Const(4), LocalGet(l.y), Select, LocalSet(l.y),
+        Block(BlockType::Empty), Loop(BlockType::Empty),
+    );
+    unit(a, l.src, l.i, l.w);
+    wasm!(a;
+        LocalTee(l.c), LocalGet(l.i), I32Const(1), I32Add, LocalSet(l.i),
+        I32Const(i32::from(b'}')), I32Eq, BrIf(1),
+        LocalGet(l.n), I32Const(4), I32Shl,
+        LocalGet(l.c), I32Const(15), I32And, I32Add,
+        LocalGet(l.c), I32Const(6), I32ShrU, I32Const(1), I32And, I32Const(9), I32Mul, I32Add,
+        LocalSet(l.n),
+        LocalGet(l.y), I32Const(1), I32Sub, LocalTee(l.y), BrIf(0),
+        End, End,
+        End,
+        LocalGet(l.n), I32Const(0xFFFF), I32GtU, If(BlockType::Empty),
+    );
+    store(a, &|a| {
+        wasm!(a; LocalGet(l.n), I32Const(0x1_0000), I32Sub, I32Const(10), I32ShrU, I32Const(0xD800), I32Or);
+    });
+    wasm!(a; LocalGet(l.n), I32Const(0x3FF), I32And, I32Const(0xDC00), I32Or, LocalSet(l.n), End);
+    store(a, &|a| wasm!(a; LocalGet(l.n)));
+    a.br(again);
+    wasm!(a; End, End);
+}
+
+/// Push word `field` (a byte offset) of the name scratch at the byte
+/// offset `at` (i32 local) plus `4 · index` (i32 local).
+fn scratch_word(a: &mut Asm<'_>, cx: &Ctx<'_>, at: u32, index: Option<u32>, field: u32) {
+    wasm!(a; LocalGet(cx.l.nt), LocalGet(at), I32Add);
+    if let Some(index) = index {
+        wasm!(a; LocalGet(index), I32Const(2), I32Shl, I32Add);
+    }
+    wasm!(a; I32Load(m32(NAME_DATA + field)));
+}
+
+/// The byte offset after the name record at `at` (i32 local).
+fn next_record(a: &mut Asm<'_>, cx: &Ctx<'_>, at: u32) {
+    wasm!(a; LocalGet(at), I32Const(8), I32Add);
+    scratch_word(a, cx, at, None, 4);
+    wasm!(a; I32Const(2), I32Shl, I32Add, LocalSet(at));
+}
+
+/// Push whether the name records at byte offsets `p` and `q` (i32 locals)
+/// hold the same name.
+fn same_record(a: &mut Asm<'_>, cx: &Ctx<'_>, p: u32, q: u32) {
+    let k = cx.l.k;
+    wasm!(a; Block(BlockType::Result(ValType::I32)));
+    let result = a.label();
+    scratch_word(a, cx, p, None, 4);
+    wasm!(a; LocalTee(k));
+    scratch_word(a, cx, q, None, 4);
+    wasm!(a; I32Ne, If(BlockType::Empty), I32Const(0));
+    a.br(result);
+    wasm!(a; End, Loop(BlockType::Empty));
+    let again = a.label();
+    wasm!(a; LocalGet(k), I32Eqz, If(BlockType::Empty), I32Const(1));
+    a.br(result);
+    wasm!(a; End, LocalGet(k), I32Const(1), I32Sub, LocalSet(k));
+    scratch_word(a, cx, p, Some(k), 8);
+    scratch_word(a, cx, q, Some(k), 8);
+    wasm!(a; I32Ne, If(BlockType::Empty), I32Const(0));
+    a.br(result);
+    wasm!(a; End);
+    a.br(again);
+    wasm!(a; End, Unreachable, End);
+}
+
+/// The name table (the `super` module docs) from the records, at byte
+/// `nfin` of the name scratch, `nlen` bytes (`0`: no named groups): per
+/// record whose name is new, the entry with the groups of every record of
+/// that name.
+fn build_names(a: &mut Asm<'_>, cx: &Ctx<'_>) {
+    let l = &cx.l;
+    let store = |a: &mut Asm<'_>, at: u32, value: &dyn Fn(&mut Asm<'_>)| {
+        wasm!(a; LocalGet(l.nt), LocalGet(at), I32Add);
+        value(a);
+        wasm!(a; I32Store(m32(NAME_DATA)));
+    };
+    // `r` the record, `j` the scan, `m` the entries, `out` the next byte,
+    // `pb` the entry's `ngroups` word, `gap` "named before".
+    wasm!(a;
+        I32Const(0), LocalSet(l.nlen),
+        LocalGet(l.nrec), If(BlockType::Empty),
+        LocalGet(l.nfin), I32Const(4), I32Add, LocalSet(l.out),
+        I32Const(0), LocalSet(l.m), I32Const(0), LocalSet(l.r),
+        Block(BlockType::Empty), Loop(BlockType::Empty),
+    );
+    let (records_done, next) = (a.label() - 1, a.label());
+    wasm!(a; LocalGet(l.r), LocalGet(l.nrec), I32GeU);
+    a.br_if(records_done);
+    scratch_word(a, cx, l.r, None, 4);
+    wasm!(a;
+        LocalSet(l.rlen),
+        I32Const(0), LocalSet(l.gap), I32Const(0), LocalSet(l.j),
+        Block(BlockType::Empty), Loop(BlockType::Empty),
+    );
+    let (scan_done, scan) = (a.label() - 1, a.label());
+    wasm!(a; LocalGet(l.j), LocalGet(l.r), I32GeU);
+    a.br_if(scan_done);
+    same_record(a, cx, l.j, l.r);
+    wasm!(a; LocalTee(l.gap));
+    a.br_if(scan_done);
+    next_record(a, cx, l.j);
+    a.br(scan);
+    wasm!(a;
+        End, End,
+        LocalGet(l.gap), I32Eqz, If(BlockType::Empty),
+        LocalGet(l.m), I32Const(1), I32Add, LocalSet(l.m),
+    );
+    store(a, l.out, &|a| wasm!(a; LocalGet(l.rlen)));
+    wasm!(a;
+        LocalGet(l.out), I32Const(4), I32Add, LocalSet(l.pb),
+        LocalGet(l.out), I32Const(8), I32Add, LocalSet(l.out),
+        LocalGet(l.r), LocalSet(l.j),
+        Block(BlockType::Empty), Loop(BlockType::Empty),
+    );
+    let (groups_done, groups) = (a.label() - 1, a.label());
+    wasm!(a; LocalGet(l.j), LocalGet(l.nrec), I32GeU);
+    a.br_if(groups_done);
+    same_record(a, cx, l.j, l.r);
+    wasm!(a; If(BlockType::Empty));
+    store(a, l.out, &|a| scratch_word(a, cx, l.j, None, 0));
+    wasm!(a; LocalGet(l.out), I32Const(4), I32Add, LocalSet(l.out), End);
+    next_record(a, cx, l.j);
+    a.br(groups);
+    wasm!(a; End, End);
+    store(a, l.pb, &|a| {
+        wasm!(a; LocalGet(l.out), LocalGet(l.pb), I32Sub, I32Const(4), I32Sub, I32Const(2), I32ShrU);
+    });
+    wasm!(a; I32Const(0), LocalSet(l.k), Block(BlockType::Empty), Loop(BlockType::Empty));
+    let (units_done, units) = (a.label() - 1, a.label());
+    wasm!(a;
+        LocalGet(l.k), LocalGet(l.rlen), I32GeU,
+    );
+    a.br_if(units_done);
+    wasm!(a; LocalGet(l.nt), LocalGet(l.out), I32Add, LocalGet(l.k), I32Const(1), I32Shl, I32Add);
+    scratch_word(a, cx, l.r, Some(l.k), 8);
+    wasm!(a;
+        I32Store16(m16(NAME_DATA)),
+        LocalGet(l.k), I32Const(1), I32Add, LocalSet(l.k),
+    );
+    a.br(units);
+    wasm!(a;
+        End, End,
+        LocalGet(l.out), LocalGet(l.rlen), I32Const(1), I32Shl, I32Const(3), I32Add, I32Const(-4),
+        I32And, I32Add, LocalSet(l.out),
+        End,
+    );
+    next_record(a, cx, l.r);
+    a.br(next);
+    wasm!(a; End, End);
+    store(a, l.nfin, &|a| wasm!(a; LocalGet(l.m)));
+    wasm!(a;
+        LocalGet(l.out), LocalGet(l.nfin), I32Sub, LocalSet(l.nlen),
+        End,
+    );
+}
+
+/// `\k<name>` (`i` past the `<`): `out` = the `BACKREF` operand of the name
+/// decoded into the name scratch from byte `0` (`j` past it): its group, or
+/// for a duplicate name [`BACKREF_LIST`] with the offset of the entry's
+/// `ngroups` word in the program.
+fn named_reference(a: &mut Asm<'_>, cx: &Ctx<'_>) {
+    let l = &cx.l;
+    wasm!(a; I32Const(0), LocalSet(l.j));
+    decode_name(a, cx);
+    // `r` the entry, `gap` the entries left, `pb` its groups, `rlen` the
+    // name's units.
+    wasm!(a;
+        LocalGet(l.j), I32Const(2), I32ShrU, LocalSet(l.rlen),
+        LocalGet(l.nfin), I32Const(4), I32Add, LocalSet(l.r),
+    );
+    scratch_word(a, cx, l.nfin, None, 0);
+    wasm!(a; LocalSet(l.gap), Block(BlockType::Empty), Loop(BlockType::Empty));
+    let (found, again) = (a.label() - 1, a.label());
+    wasm!(a; LocalGet(l.gap), I32Eqz);
+    fail_if(a, cx, SyntaxIssue::UndefinedGroupName);
+    scratch_word(a, cx, l.r, None, 4);
+    wasm!(a; LocalSet(l.pb));
+    scratch_word(a, cx, l.r, None, 0);
+    wasm!(a;
+        LocalGet(l.rlen), I32Eq, If(BlockType::Empty),
+        I32Const(0), LocalSet(l.k),
+        Block(BlockType::Empty), Loop(BlockType::Empty),
+    );
+    let (differs, units) = (a.label() - 1, a.label());
+    wasm!(a; LocalGet(l.k), LocalGet(l.rlen), I32GeU);
+    a.br_if(found);
+    wasm!(a;
+        LocalGet(l.nt), LocalGet(l.r), I32Add, LocalGet(l.pb), I32Const(2), I32Shl, I32Add,
+        LocalGet(l.k), I32Const(1), I32Shl, I32Add, I32Load16U(m16(NAME_DATA + 8)),
+    );
+    wasm!(a;
+        LocalGet(l.nt), LocalGet(l.k), I32Const(2), I32Shl, I32Add, I32Load(m32(NAME_DATA)),
+        I32Ne,
+    );
+    a.br_if(differs);
+    wasm!(a; LocalGet(l.k), I32Const(1), I32Add, LocalSet(l.k));
+    a.br(units);
+    wasm!(a;
+        End, End,
+        End,
+        LocalGet(l.r), I32Const(8), I32Add, LocalGet(l.pb), I32Const(2), I32Shl, I32Add,
+    );
+    scratch_word(a, cx, l.r, None, 0);
+    wasm!(a;
+        I32Const(1), I32Shl, I32Const(3), I32Add, I32Const(-4), I32And, I32Add, LocalSet(l.r),
+        LocalGet(l.gap), I32Const(1), I32Sub, LocalSet(l.gap),
+    );
+    a.br(again);
+    wasm!(a; End, End);
+    wasm!(a; LocalGet(l.pb), I32Const(1), I32Eq, If(BlockType::Empty));
+    scratch_word(a, cx, l.r, None, 8);
+    wasm!(a;
+        LocalSet(l.out),
+        Else,
+        LocalGet(l.r), LocalGet(l.nfin), I32Sub,
+        I32Const((i32::try_from(PROG_DATA).unwrap_or(0) + 4) | BACKREF_LIST), I32Add, LocalSet(l.out),
+        End,
+    );
+}
+
+/// `(`: a capturing group, `(?<name>` (pass 1 recorded the name), `(?:`,
+/// `(?=`, `(?!`, `(?<=`, `(?<!`; valid modifiers are a later-stage
+/// construct.
 fn open_group(a: &mut Asm<'_>, cx: &Ctx<'_>) {
     let l = &cx.l;
     wasm!(a; I32Const(N_GROUP), LocalSet(l.k), I32Const(0), LocalSet(l.y));
@@ -396,9 +706,17 @@ fn open_group(a: &mut Asm<'_>, cx: &Ctx<'_>) {
         LocalGet(l.z), I32Const(i32::from(b'!')), I32Eq, Select, LocalSet(l.y),
         LocalGet(l.i), I32Const(3), I32Add, LocalSet(l.i),
         Else,
+        // A named capturing group: skip through the name's `>`.
+        LocalGet(l.i), I32Const(2), I32Add, LocalSet(l.i),
+        Loop(BlockType::Empty),
     );
-    fail(a, cx, SyntaxIssue::UnsupportedNamedGroup);
-    wasm!(a; End, Else);
+    unit(a, l.src, l.i, l.w);
+    wasm!(a;
+        LocalGet(l.i), I32Const(1), I32Add, LocalSet(l.i),
+        I32Const(i32::from(b'>')), I32Ne, BrIf(0),
+        End,
+        End, Else,
+    );
     modifiers(a, cx);
     wasm!(a; End, End, End);
     // The group node `x`, its state node `x + 1`, its first alternative.
@@ -661,10 +979,12 @@ fn escape(a: &mut Asm<'_>, cx: &Ctx<'_>) {
     a.br(done);
     wasm!(a; End, LocalGet(l.c), I32Const(i32::from(b'k')), I32Eq, If(BlockType::Empty));
     peek_at(a, cx, 0);
-    wasm!(a; I32Const(i32::from(b'<')), I32Eq, If(BlockType::Empty));
-    fail(a, cx, SyntaxIssue::UnsupportedNamedReference);
-    wasm!(a; End);
-    fail(a, cx, SyntaxIssue::InvalidNamedReference);
+    wasm!(a; I32Const(i32::from(b'<')), I32Ne);
+    fail_if(a, cx, SyntaxIssue::InvalidNamedReference);
+    wasm!(a; LocalGet(l.i), I32Const(1), I32Add, LocalSet(l.i));
+    named_reference(a, cx);
+    term(a, cx, N_BACKREF, |a| wasm!(a; LocalGet(l.out)), true);
+    a.br(done);
     wasm!(a; End);
     property_escape(a, cx);
     char_escape(a, cx);

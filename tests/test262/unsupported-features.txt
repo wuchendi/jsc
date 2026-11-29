@@ -6,12 +6,11 @@
 
 # Regular expressions: the RegExp features of the later stages
 # (design/regexp.md §8.1); the core engine, flags `g i m s u y`,
-# `regexp-dotall` and `regexp-lookbehind` are implemented
-regexp-duplicate-named-groups
+# `regexp-dotall`, `regexp-lookbehind`, `regexp-named-groups` and
+# `regexp-duplicate-named-groups` are implemented
 regexp-legacy-features
 regexp-match-indices
 regexp-modifiers
-regexp-named-groups
 regexp-unicode-property-escapes
 regexp-v-flag
 RegExp.escape
