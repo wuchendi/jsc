@@ -1487,45 +1487,90 @@ fn program_has_proxies(program: &IrProgram) -> bool {
 }
 
 /// Whether the program can create a `RegExp` (design/regexp.md §3.8): it has
-/// a regular expression literal, names `RegExp` as a global, a member or
-/// property key or a string literal, names `match` / `matchAll` / `search`
-/// as a member or property key or a string literal (`String.prototype`'s
-/// methods `RegExpCreate` a primitive argument), it [`holds_global`]
-/// (which can find `RegExp` by a run-time key), or it converts a run-time
-/// member key ([`shake::dynamic_key`]) or can keep a builtin that hands out
-/// a property chosen by a run-time key ([`shake::runtime_key`]): exactly
-/// the conditions that leave the module whole, under which a builtin such as
-/// `search` is reachable by a name no body mentions (`"xa"[k]("a")`,
-/// `Object.getOwnPropertyDescriptor(String.prototype, k)`). When not, the
-/// `RegExp` builtins are stubs,
-/// the collector and renderer carry no `CLASS_REGEXP` arm and none of the
-/// engine's static strings is interned.
+/// a regular expression literal or [`reaches_regexp`]. When not, the
+/// `RegExp` builtins are stubs, the collector and renderer carry no
+/// `CLASS_REGEXP` arm and none of the engine's static strings is interned.
 fn program_has_regexp(program: &IrProgram) -> bool {
     let (reflect, proxies) = (program_has_reflect(program), program_has_proxies(program));
     program_any(program, |n| {
-        shake::dynamic_key(n)
-            || shake::runtime_key(n, reflect, proxies)
-            || match n {
-                IrNode::RegExp { .. } => true,
-                IrNode::Str(s) => ["RegExp", "match", "matchAll", "search"]
-                    .iter()
-                    .any(|&k| s == k),
-                IrNode::GlobalGet { global, .. } | IrNode::GlobalSet { global, .. }
-                    if global.name == "RegExp" =>
-                {
-                    true
-                }
-                n => holds_global(n),
-            }
+        matches!(n, IrNode::RegExp { .. }) || reaches_regexp(n, reflect, proxies)
     })
 }
 
-/// The [`RegExpGate`] of `program` ([`program_has_regexp`]).
+/// Whether the user node `node` can make `%RegExp%` or `RegExpCreate`
+/// reachable without a regular expression literal: it names `RegExp` as a
+/// global, a member or property key or a string literal, names `match` /
+/// `matchAll` / `search` as a member or property key or a string literal
+/// (`String.prototype`'s methods `RegExpCreate` a primitive argument), it
+/// [`holds_global`] (which can find `RegExp` by a run-time key), or it
+/// converts a run-time member key ([`shake::dynamic_key`]) or can keep a
+/// builtin that hands out a property chosen by a run-time key
+/// ([`shake::runtime_key`]): exactly the conditions that leave the module
+/// whole, under which a builtin such as `search` is reachable by a name no
+/// body mentions (`"xa"[k]("a")`,
+/// `Object.getOwnPropertyDescriptor(String.prototype, k)`).
+fn reaches_regexp(node: &IrNode, reflect: bool, proxies: bool) -> bool {
+    shake::dynamic_key(node)
+        || shake::runtime_key(node, reflect, proxies)
+        || match node {
+            IrNode::Str(s) => ["RegExp", "match", "matchAll", "search"]
+                .iter()
+                .any(|&k| s == k),
+            IrNode::GlobalGet { global, .. } | IrNode::GlobalSet { global, .. }
+                if global.name == "RegExp" =>
+            {
+                true
+            }
+            n => holds_global(n),
+        }
+}
+
+/// The names under which a program that holds only literals can still hand
+/// the `RegExp` constructor a pattern source or flags of its choosing: the
+/// constructor itself (`/a/.constructor`), and `@@split` (reached by
+/// `String.prototype.split` or `Symbol.split`), whose `SpeciesConstructor`
+/// defaults to `%RegExp%` and reads the `source` and `flags` of any receiver
+/// (`"a".split({ __proto__: /a/, source: s, flags: "u" })`). `@@matchAll`'s
+/// `matchAll` is already one of [`reaches_regexp`]'s names.
+const REGEXP_SOURCE_NAMES: [&str; 2] = ["constructor", "split"];
+
+/// Whether the engine can compile a pattern with `\p` / `\P` or the `v` flag
+/// (DESIGN.md §6.4), so the property tables must ship: a regular expression
+/// literal has one (`PatternInfo::uses_properties_or_v`), or a pattern that
+/// is not a literal's can reach the compiler — [`reaches_regexp`], or a
+/// name of [`REGEXP_SOURCE_NAMES`] (a member or property key, a string, a
+/// guarded method call). Otherwise every compiled pattern is a literal's
+/// source under its own flags (a literal's `RegExp` recompiled by
+/// `new RegExp(re, flags)` needs the name `RegExp`): a valid source with a
+/// `\p` escape has the `u` or `v` flag, so none of them reads the tables.
+fn program_needs_regexp_tables(program: &IrProgram) -> bool {
+    let (reflect, proxies) = (program_has_reflect(program), program_has_proxies(program));
+    let source_name = |key: &str| REGEXP_SOURCE_NAMES.contains(&key);
+    program_any(program, move |n| match n {
+        IrNode::RegExp { source, flags, .. } => {
+            let pattern: Vec<u32> = source.as_units().iter().copied().map(u32::from).collect();
+            flags
+                .to_rust_string()
+                .and_then(|flags| crate::regexp::parse(&pattern, &flags).ok())
+                .is_none_or(|info| info.uses_properties_or_v)
+        }
+        IrNode::Str(s) if REGEXP_SOURCE_NAMES.iter().any(|&k| s == k) => true,
+        IrNode::ProtoGuard { key, .. } | IrNode::ProtoMethod { key, .. } if source_name(key) => {
+            true
+        }
+        n => reaches_regexp(n, reflect, proxies),
+    })
+}
+
+/// The [`RegExpGate`] of `program` ([`program_has_regexp`],
+/// [`program_needs_regexp_tables`]).
 fn regexp_gate(program: &IrProgram) -> RegExpGate {
-    if program_has_regexp(program) {
+    if !program_has_regexp(program) {
+        RegExpGate::Closed
+    } else if program_needs_regexp_tables(program) {
         RegExpGate::Open
     } else {
-        RegExpGate::Closed
+        RegExpGate::Literals
     }
 }
 

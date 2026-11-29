@@ -1085,15 +1085,22 @@ enum BigIntGate {
 
 /// The design/regexp.md §3.8 reachability gate: whether the program can
 /// create a `RegExp` — a regular expression literal, the name `RegExp` (an
-/// identifier, a member or property name, a string) or the global object.
-/// When closed, the `RegExp` builtins are `unreachable` stubs, the collector
-/// and the renderer carry no `CLASS_REGEXP` arm and no engine string is
-/// interned.
+/// identifier, a member or property name, a string) or the global object —
+/// and whether the engine can compile a pattern that reads the property
+/// tables (DESIGN.md §6.4). When closed, the `RegExp` builtins are
+/// `unreachable` stubs, the collector and the renderer carry no
+/// `CLASS_REGEXP` arm and no engine string is interned.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RegExpGate {
     /// No `RegExp` can exist.
     Closed,
-    /// A `RegExp` may exist.
+    /// A `RegExp` may exist, but the engine only ever compiles the source
+    /// and flags of a literal, none with `\p` / `\P` or the `v` flag: the
+    /// guest compiler's property and `v`-mode paths are `unreachable`, so
+    /// the property, string and name tables (passive segments 1-3) and
+    /// their loaders are shaken out.
+    Literals,
+    /// A `RegExp` may exist and any pattern may reach the compiler.
     Open,
 }
 
@@ -1585,6 +1592,13 @@ impl Helpers<'_> {
     /// Whether the program can create a `RegExp` (design/regexp.md §3.8
     /// reachability gate, [`Self::regexp_gate`]).
     fn regexp(self) -> bool {
+        self.regexp_gate != RegExpGate::Closed
+    }
+
+    /// Whether the engine can compile a pattern with `\p` / `\P` or the `v`
+    /// flag ([`RegExpGate::Open`]): only then are the guest compiler's
+    /// property and `v`-mode paths emitted (DESIGN.md §6.4).
+    fn regexp_tables(self) -> bool {
         self.regexp_gate == RegExpGate::Open
     }
 

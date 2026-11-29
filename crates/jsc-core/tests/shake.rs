@@ -697,30 +697,28 @@ fn programs_without_regexp_drop_the_engine() {
     );
 }
 
-/// The regexp property tables (passive segments 1-3: `GC` / `SC` / `SCX` /
+/// The Unicode property tables (passive segments 1-3: `GC`, `SC`, `SCX`,
 /// `BINARY`, `EMOJI_STRINGS`, `NAMES`) ship only with the engine: a program
-/// that cannot create a `RegExp` carries none of them; every `RegExp`
-/// program does, since the kept `__rx_compile` can call their loaders
-/// (design/regexp.md §3.8, Q6 (a)), and property programs run on them.
+/// that cannot create a `RegExp` carries none of them; a program whose
+/// engine can compile a pattern with `\p` / `\P` or the `v` flag does
+/// (design/regexp.md §3.8, Q6 (a); DESIGN.md §6.4), and property programs
+/// run on them.
 #[test]
 fn regexp_tables_ship_with_the_engine() {
-    // Bytes of `NAMES` (a property name, a property of strings).
-    let tables = ["Script_Extensions", "RGI_Emoji_ZWJ_Sequence"];
     let plain = compile_with("console.log('hi')", options(false)).expect("compiles");
     let strings =
         compile_with("console.log('ab'.replace('a', 'b'))", options(false)).expect("compiles");
-    for text in tables {
+    for text in TABLE_TEXTS {
         assert!(!carries(&plain, text), "plain program carries `{text}`");
         assert!(!carries(&strings, text), "string program carries `{text}`");
     }
     for src in [
-        "console.log(/a/.test('a'))",
         r"console.log(/\p{Lu}/u.test('A'))",
         r"console.log(/\p{RGI_Emoji}/v.test('a'))",
         "console.log(new RegExp('a').test('a'))",
     ] {
         let wasm = compile_with(src, options(false)).expect("compiles");
-        for text in tables {
+        for text in TABLE_TEXTS {
             assert!(carries(&wasm, text), "`{src}` lacks `{text}`");
         }
         assert!(
@@ -730,8 +728,66 @@ fn regexp_tables_ship_with_the_engine() {
             wasm.len()
         );
     }
-    same(r"/^\p{Lu}\p{scx=Grek}$/u.test('A\u03b1')", "true");
+    same(r"/^\p{Lu}\p{scx=Grek}$/u.test('Aα')", "true");
     same(r"/^[\p{RGI_Emoji}--\q{x}]$/v.test('\u{1F600}')", "true");
+}
+
+/// Bytes of `NAMES` (a property name, a property of strings).
+const TABLE_TEXTS: [&str; 2] = ["Script_Extensions", "RGI_Emoji_ZWJ_Sequence"];
+
+/// The property tables and their loaders ship only when the program can
+/// need them (DESIGN.md §6.4): a literal with `\p` / `\P` or the `v` flag,
+/// or a pattern that is not a literal's reaching the compiler — the `RegExp`
+/// constructor (by name, or as a literal's `constructor`), `RegExpCreate`
+/// (`match` / `matchAll` / `search`), or `@@split`'s species construction
+/// over the `source` / `flags` of any receiver. A program whose patterns are
+/// all table-free literals carries none of the table bytes (≥ 60 KB less)
+/// and runs, `i` and named groups included (the fold segment stays).
+#[test]
+fn regexp_property_tables_only_when_needed() {
+    let lean = compile_with("console.log(/a/.test('a'))", options(false)).expect("compiles");
+    for text in TABLE_TEXTS {
+        assert!(!carries(&lean, text), "`/a/` program carries `{text}`");
+    }
+    for (src, expected) in [
+        ("/a/.test('a')", "true"),
+        (r"/^(?<x>[a-z]+)\s\k<x>$/iu.test('Ab aB')", "true"),
+        (r"/\u{1F600}|\w/u.exec('x')[0]", "x"),
+        ("'a-b'.replace(/-/g, '+')", "a+b"),
+    ] {
+        same(src, expected);
+        let wasm = compile_with(&format!("console.log({src})"), options(false)).expect("compiles");
+        for text in TABLE_TEXTS {
+            assert!(!carries(&wasm, text), "`{src}` carries `{text}`");
+        }
+    }
+    for (src, expected) in [
+        (r"/\p{L}/u.test('a')", "true"),
+        (r"/\P{L}/u.test('a')", "false"),
+        ("/[a--b]/v.test('a')", "true"),
+        (r#"new RegExp("\\p{L}", "u").test("a")"#, "true"),
+        (
+            r#"const s = ["\\p{", "L}"].join(""); "a".search(new RegExp(s, "u"))"#,
+            "0",
+        ),
+        (r#"/a/.constructor("\\p{L}", "u").test("b")"#, "true"),
+        (
+            r#""ab".split({ __proto__: /x/, source: "\\p{L}", flags: "u" }).length"#,
+            "3",
+        ),
+    ] {
+        same(src, expected);
+        let wasm = compile_with(&format!("console.log({src})"), options(false)).expect("compiles");
+        for text in TABLE_TEXTS {
+            assert!(carries(&wasm, text), "`{src}` lacks `{text}`");
+        }
+        assert!(
+            lean.len() + 60_000 < wasm.len(),
+            "`{src}` carries the tables: {} vs {}",
+            lean.len(),
+            wasm.len()
+        );
+    }
 }
 
 /// A run-time member key leaves the module whole, and opens the `RegExp`

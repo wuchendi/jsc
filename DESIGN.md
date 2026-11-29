@@ -522,11 +522,16 @@ by `tools/unicode-tables`. Each loader on first use allocates a
 its global and `data.drop`s the segment. The data section is
 built after the shake: a segment whose loader body was shaken is written with
 zero bytes, so the segment count never depends on it, and the data count
-section (required by `memory.init`) precedes the code section. The engine
-is kept as a whole (`__rx_compile` calls every loader), so a program that
-can create a `RegExp` carries all four segments and one that cannot carries
-none (design/regexp.md Q6 (a)). No layout address depends on the RegExp
-tables.
+section (required by `memory.init`) precedes the code section. A program
+that cannot create a `RegExp` carries none of the four segments
+(design/regexp.md Q6 (a)). Segment `0` ships with every `RegExp` program;
+segments `1`–`3` and their loaders only when the engine can compile a
+pattern with `\p` / `\P` or the `v` flag (the tables gate, §6.4): otherwise
+the guest parsers' and compiler's property and `v`-mode paths are emitted
+as `unreachable`, the loaders lose their only callers and are shaken, and
+the three segments are written with zero bytes (≈ 76 KB saved by a
+literal-only program such as `/a/.test(s)`). No layout address depends on
+the RegExp tables.
 
 ### 4.3 Calling convention
 
@@ -1924,6 +1929,29 @@ constructor's `RegExpAlloc`, the `RegExpCreate` of `String.prototype.match`
 / `matchAll` / `search`, `[@@matchAll]`'s iterator), or the program is
 left whole — so a `test` / `exec` key looked up on a program's own
 objects keeps no engine. No other builtin follows the rule.
+
+**The RegExp tables gate** (`RegExpGate::Literals` / `Open`,
+`program_needs_regexp_tables`). An open gate is split by whether the
+engine can compile a pattern with `\p` / `\P` or the `v` flag — the only
+patterns that read the property, string and name tables (passive segments
+`1`–`3`, §4.2). It can when a regular expression literal has one
+(`regexp::PatternInfo::uses_properties_or_v`, the compile-time parser's
+record), or when a pattern source or flags that are not a literal's can
+reach `__rx_compile`: every opening condition of the `RegExp` gate except
+the literal itself (the name `RegExp`, `match` / `matchAll` / `search`,
+the global object, a run-time key — so `new RegExp(s, f)`, `RegExpCreate`,
+subclassing and `new RegExp(/[a]/, "v")` all count), plus the names
+`constructor` (`/a/.constructor(s, "u")`) and `split` (a member or property
+key, a string, or a guarded `split` call): `[@@split]`'s
+`SpeciesConstructor` defaults to `%RegExp%` and constructs from the
+`source` / `flags` of any receiver (`"a".split({ __proto__: /x/, source:
+s, flags: "u" })`), as `[@@matchAll]` does under the name `matchAll`.
+Otherwise (`Literals`) every compiled pattern is a literal's source under
+its own flags; a valid source with a `\p` escape has the `u` or `v` flag,
+so none reads the tables, and the guest parsers' property and `v`-mode
+paths and the compiler's property decoding, set operations and string
+pool are `unreachable`. Segment `0` (`FOLD`, identifiers) is not gated:
+`i` and group names need it.
 
 **Global declarations.** Top-level `var`s and function declarations are
 global-object properties. A program that never observes the global object —

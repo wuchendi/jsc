@@ -63,6 +63,7 @@ fn flags_bits_and_validation() {
         Ok(PatternInfo {
             flags: FLAG_D,
             captures: 1,
+            uses_properties_or_v: false,
         })
     );
     err("(", "d", S::UnterminatedGroup);
@@ -76,6 +77,7 @@ fn pattern_info_counts_capturing_groups() {
         Ok(PatternInfo {
             flags: FLAG_G | FLAG_I,
             captures: 4,
+            uses_properties_or_v: false,
         })
     );
     assert_eq!(run("", "").map(|info| info.captures), Ok(0));
@@ -370,6 +372,29 @@ fn character_class_escape() {
 }
 
 #[test]
+fn pattern_info_records_properties_or_v() {
+    let uses = |p: &str, f: &str| run(p, f).map(|info| info.uses_properties_or_v);
+    for (p, f) in [
+        ("a", ""),
+        ("a", "u"),
+        ("[a-z]\\d\\w", "giu"),
+        ("\\\\p", "u"),
+        ("[p]", "u"),
+    ] {
+        assert_eq!(uses(p, f), Ok(false), "{p:?} {f:?}");
+    }
+    for (p, f) in [
+        ("\\p{L}", "u"),
+        ("[\\P{Lu}]", "u"),
+        ("a", "v"),
+        ("[a--b]", "v"),
+        ("\\p{RGI_Emoji}", "v"),
+    ] {
+        assert_eq!(uses(p, f), Ok(true), "{p:?} {f:?}");
+    }
+}
+
+#[test]
 fn properties_of_strings() {
     for name in [
         "Basic_Emoji",
@@ -475,7 +500,8 @@ fn group_specifier_and_regexp_identifier_name() {
         parse(&pair, ""),
         Ok(PatternInfo {
             flags: 0,
-            captures: 1
+            captures: 1,
+            uses_properties_or_v: false,
         })
     );
     for p in [
