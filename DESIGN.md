@@ -3829,8 +3829,9 @@ listed is rejected at compile time with a spanned diagnostic (§8) or noted in
   `1 = 2`, `a + b = c`, `(a, b) = c`, `a?.b = 1`) is an early `SyntaxError`
   (`Invalid left-hand side in assignment`).
 - **Conditional** `c ? a : b`, optional chaining `a?.b`, `a?.[k]`, `a?.()`,
-  `a?.m()` (a nullish base short-circuits the rest of the chain to
-  `undefined`).
+  `a?.m()`, `o.m?.()`, `super.m?.()` (a nullish base short-circuits the rest
+  of the chain to `undefined`, before any argument runs; a member call binds
+  `this` as `o.m()` / `super.m()` do).
 - **Comma** `a, b, c` evaluates every operand left to right and yields the last
   (a plain value: `(0, o.m)()` calls without a receiver, while parentheses
   alone keep the reference: `(o.m)()` calls with `this = o`); `yield`/`await`
@@ -3956,7 +3957,8 @@ those of `switch` and loops are not tracked.
   `CLASS_ARGUMENTS` object from `argc`, the positional slots, and
   `$__spread_args`, with an own non-enumerable `@@iterator` =
   `%Array.prototype.values%`.
-- **Spread.** In calls, `new`, and array literals; a source is
+- **Spread.** In calls (optional-chain calls and `super.m(..)` included),
+  `new`, and array literals; a source is
   `IterableToList` over the `for-of` protocol (never closed). A clean array
   is appended directly, a clean string by character (`__str_to_array`) and
   a clean generator without a `yield*` drained by `__gen_to_array`; a
