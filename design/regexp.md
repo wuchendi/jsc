@@ -1,7 +1,6 @@
 # Phase 5b design: RegExp
 
-**Status: Proposed — awaiting approval.** Nothing is implemented until the
-user approves this document and answers (or accepts the defaults of) §10.
+**Status: Implemented (phase 5b).**
 
 Design for the `RegExp` item of DESIGN §14 phase 5 (ECMA-262 §22.2, plus the
 String methods of §22.1.3 that reach it). Every claim about current behaviour

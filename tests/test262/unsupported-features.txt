@@ -4,14 +4,13 @@
 # missing (probed against jsc); partially working features stay enabled so
 # their failures are counted. Remove entries as support lands.
 
-# Regular expressions: the RegExp features of the later stages
+# Regular expressions: only the Annex B legacy features stay listed
 # (design/regexp.md §8.1); the core engine, flags `d g i m s u v y`,
 # `regexp-dotall`, `regexp-lookbehind`, `regexp-named-groups`,
 # `regexp-duplicate-named-groups`, `regexp-match-indices`,
-# `regexp-modifiers`, `regexp-unicode-property-escapes` and
-# `regexp-v-flag` are implemented
+# `regexp-modifiers`, `regexp-unicode-property-escapes`, `regexp-v-flag`
+# and `RegExp.escape` are implemented
 regexp-legacy-features
-RegExp.escape
 legacy-regexp
 
 # Binary data: immutable buffers, shared memory, Atomics (no constructors)
