@@ -3,7 +3,8 @@
 //! identifier in an async body, duplicate parameter / body names, the class
 //! static block restrictions, and the private-name rules (undeclared and
 //! duplicate names, `delete` of a private reference, a bare `#x`, a name not
-//! starting with an `IdentifierStart`).
+//! starting with an `IdentifierStart`), and an `await` expression in an arrow
+//! function's parameters.
 
 #![allow(clippy::expect_used)]
 
@@ -356,4 +357,39 @@ fn private_names_must_start_with_an_identifier_start() {
     assert_runs("class C { #$ = 1; #_ = 2; m() { return this.#$ + this.#_; } } new C().m();");
     assert_runs(r"class C { #\u{6F} = 1; m() { return this.#o; } } new C().m();");
     assert_runs("class C { #\u{2118} = 1; m() { return this.#\u{2118}; } } new C().m();");
+}
+
+#[test]
+fn arrow_parameters_reject_await_expressions() {
+    // An arrow nested in an async body: `await` parses as an
+    // `AwaitExpression`, which `ArrowParameters` must not contain.
+    for src in [
+        "async () => { (a = await/r/g) => {} };",
+        "async () => { (a = await 1) => {} };",
+        "async function f() { (a = await 1) => a; }",
+        "async function f() { ({ a = await 1 }) => a; }",
+        "async function f() { ([a = await 1]) => a; }",
+        "async function f() { ({ [await 1]: a }) => a; }",
+        "async function f() { (a = (await 1)) => a; }",
+    ] {
+        assert_early_error(
+            src,
+            "`await` expressions are not allowed in arrow function parameters",
+        );
+    }
+    // `await` as an identifier in an async arrow's parameters.
+    for src in [
+        "async(a = await => {}) => {};",
+        "async(a = (await) => {}) => {};",
+        "async(a = (...await) => {}) => {};",
+    ] {
+        assert_early_error(src, "");
+    }
+    // An `await` in the body, outside any arrow, or inside a nested async
+    // function or arrow of the parameters stays valid.
+    assert_runs("async function f(x) { (a = 1) => { return a; }; return await x; } f(1);");
+    assert_runs("async function f(x) { let a = (await x); return a; } f(1);");
+    assert_runs("async function f() { const g = async (a) => await a; return g(1); } f();");
+    assert_runs("const g = (a = async () => await 1) => a; g();");
+    assert_runs("const g = (a = async function () { return await 1; }) => a; g();");
 }

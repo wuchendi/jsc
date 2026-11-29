@@ -103,20 +103,20 @@ fn undeclared_identifier_throws_reference_error_at_run_time() {
     );
 }
 
-/// A codegen-rejected *unsupported construct* (a `RegExp` literal)
-/// carries the offending node's span: the diagnostic points a caret at
-/// the construct.
+/// A codegen-rejected *unsupported construct* (a `debugger` statement after
+/// other code) carries the offending node's span: the diagnostic points a
+/// caret at the construct.
 #[test]
 fn unsupported_construct_renders_caret_diagnostic() {
     let output = Command::new(env!("CARGO_BIN_EXE_jsc"))
-        .args(["-e", "let r = /a/;"])
+        .args(["-e", "let r = 1; debugger;"])
         .output()
         .expect("failed to spawn jsc binary");
     assert!(output.status.code() == Some(2), "must exit 2");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains(":1:"),
-        "stderr should carry a 1-based location, got: {stderr}"
+        stderr.contains("--> <eval>:1:12"),
+        "stderr should point at the statement's column, got: {stderr}"
     );
     assert!(
         stderr.contains('^'),

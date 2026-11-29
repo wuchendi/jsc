@@ -42,7 +42,8 @@ use super::{
     HEAP_PTR_GLOBAL, HOLE_BITS, Helpers, INTERN_BASE_GLOBAL, INTERN_CAP_GLOBAL, JOB_HEAD_GLOBAL,
     JOB_TAIL_GLOBAL, KEPT_OBJECTS_GLOBAL, LeafSet, MODULE_CELL_GLOBAL_BASE, NEW_TARGET_GLOBAL,
     OUT_BUF_GLOBAL, PATH_BUF_GLOBAL, PROC_EXIT_IMPORT, RAW_I32, RAW_I64, REFS_BUF_GLOBAL,
-    REJECTED_HEAD_GLOBAL, SP_GLOBAL, SPREAD_ARGS_GLOBAL, Sink, THIS_GLOBAL, UNDEFINED_BITS, abi,
+    REJECTED_HEAD_GLOBAL, RX_FOLD_GLOBAL, RX_NAMES_GLOBAL, RX_PROPS_GLOBAL, RX_STACK_GLOBAL,
+    RX_STRINGS_GLOBAL, SP_GLOBAL, SPREAD_ARGS_GLOBAL, Sink, THIS_GLOBAL, UNDEFINED_BITS, abi,
     finish_builder, helper_builder, realm,
 };
 
@@ -639,6 +640,22 @@ fn emit_visit_value(f: &mut impl Sink, helpers: Helpers<'_>, v: u32) {
 /// The static mark stack's end.
 const MARK_STACK_END: i32 = (abi::GC_MARK_STACK + abi::GC_MARK_STACK_SIZE).cast_signed();
 
+/// The globals holding a raw ref the collector visits as a root (`0` = none).
+const RAW_ROOT_GLOBALS: [u32; 12] = [
+    JOB_HEAD_GLOBAL,
+    JOB_TAIL_GLOBAL,
+    REJECTED_HEAD_GLOBAL,
+    OUT_BUF_GLOBAL,
+    PATH_BUF_GLOBAL,
+    REFS_BUF_GLOBAL,
+    KEPT_OBJECTS_GLOBAL,
+    RX_FOLD_GLOBAL,
+    RX_STACK_GLOBAL,
+    RX_PROPS_GLOBAL,
+    RX_STRINGS_GLOBAL,
+    RX_NAMES_GLOBAL,
+];
+
 /// Emit `__gc_collect()` (§5.6 "Collection order"): set `$__gc_busy`,
 /// advance `$__gc_epoch` (`1..=255`), empty the weak lists, mark,
 /// run the ephemeron fixpoint ([`emit_ephemerons`]), clear the `WeakMaps` and
@@ -706,15 +723,7 @@ fn emit_collect(helpers: Helpers<'_>, leaves: &LeafSet, gc: GcLayout) -> Functio
         wasm!(f; GlobalGet(global));
         emit_visit_value(&mut f, helpers, v);
     }
-    for global in [
-        JOB_HEAD_GLOBAL,
-        JOB_TAIL_GLOBAL,
-        REJECTED_HEAD_GLOBAL,
-        OUT_BUF_GLOBAL,
-        PATH_BUF_GLOBAL,
-        REFS_BUF_GLOBAL,
-        KEPT_OBJECTS_GLOBAL,
-    ] {
+    for global in RAW_ROOT_GLOBALS {
         wasm!(f; GlobalGet(global), Call(helpers.gc_visit()));
     }
     emit_fin_jobs_roots(&mut f, helpers, p);
@@ -1281,7 +1290,10 @@ const ITER_KIND_OFFSET: u32 = abi::OBJ_PREFIX_SIZE + 12;
 /// The first `kind` with the wrapped record `[[Iterator]]` @32 /
 /// `[[NextMethod]]` @40: the `Iterator.from` wrapper (`16`), the lazy
 /// helpers (`17..=21`, `emit/builtins/iterator.rs`) and the async-from-sync
-/// iterator (`32`, `emit/builtins/async_iter.rs`).
+/// iterator (`32`, `emit/builtins/async_iter.rs`); the `RegExp` String
+/// Iterator (`22`, `emit/builtins/regexp_symbols.rs`) keeps
+/// `[[IteratingRegExp]]` @16, `[[IteratedString]]` @32 and `undefined` @40
+/// under the same rule.
 const ITER_RECORD_KIND: i32 = 16;
 /// The first lazy-helper `kind`; helpers also hold the callback @56 and the
 /// `flatMap` inner record @64 / @72 (`@48` is an `f64` counter).
@@ -1512,12 +1524,21 @@ fn emit_trace(helpers: Helpers<'_>, leaves: &LeafSet) -> Function {
     jsval(&mut f, 56);
     jsval(&mut f, 64);
     jsval(&mut f, 72);
-    wasm!(f;
-        End,
-        End,
-        End,
-        End,
-    );
+    wasm!(f; End, End);
+    // A `RegExp` (design/regexp.md §3.7): `[[OriginalSource]]`,
+    // `[[OriginalFlags]]` and the program block (a `TYPE_RAW` leaf). Only a
+    // program that can create one carries the arm.
+    if helpers.regexp() {
+        wasm!(f;
+            LocalGet(ty), I32Const(i32::from(abi::CLASS_REGEXP)), I32Eq,
+            If(BlockType::Empty),
+        );
+        jsval(&mut f, abi::REGEXP_SOURCE_OFFSET);
+        jsval(&mut f, abi::REGEXP_FLAGS_OFFSET);
+        raw(&mut f, abi::REGEXP_PROGRAM_OFFSET);
+        wasm!(f; End);
+    }
+    wasm!(f; End, End);
     finish_builder(f)
 }
 

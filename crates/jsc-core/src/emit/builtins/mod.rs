@@ -44,6 +44,8 @@ mod object_static;
 mod promise;
 mod proxy;
 mod reflect;
+mod regexp;
+mod regexp_symbols;
 mod string;
 mod symbol;
 mod typed_array;
@@ -63,8 +65,14 @@ pub(super) use iter::{
 pub(super) use json::{emit_json_indent, emit_json_rep, emit_json_revive};
 pub(super) use namespace::fragment;
 use number::NumberFormat;
+pub(super) use object::TAG_REGEXP;
 pub(super) use object_static::emit_with_array_length;
 pub(super) use promise::emit_promise_self_error;
+pub(super) use regexp::{
+    emit_rx_alloc, emit_rx_escape, emit_rx_exec, emit_rx_exec_generic, emit_rx_init,
+    emit_rx_literal, strings as regexp_strings,
+};
+pub(super) use regexp_symbols::RENDER_HEAD as RX_ITER_RENDER_HEAD;
 pub(super) use string::{MAX_STRING_LENGTH, emit_is_whitespace, inline_str_cmp};
 
 /// Argument `i` (an i32 local) into i64 `out`: element `i` of the spread
@@ -203,7 +211,10 @@ impl Frame {
     /// Push argument `i`: slot `i`, or past the `K` slots the element of the
     /// spread argument array a call with more than `K` arguments published
     /// (`undefined` past the argument count, or for a spread hole), read
-    /// from the [`Self::snapshot`] when there is one.
+    /// from the [`Self::snapshot`] when there is one. The argument count is
+    /// decoded from the construct marker `argc = -(n + 1)` of a `new` call
+    /// (as `IrNode::ArgCount` does): `n > i` is `argc > i` for a call and
+    /// `argc < -(i + 1)` for a construct.
     fn arg(self, function: &mut FnBuilder<'_>, i: u32) {
         if i < self.k {
             wasm!(function; LocalGet(i));
@@ -212,6 +223,9 @@ impl Frame {
         let tmp = self.scratch() + 38;
         wasm!(function;
             LocalGet(self.argc()), F64ReinterpretI64, F64Const(Ieee64::from(f64::from(i))), F64Gt,
+            LocalGet(self.argc()), F64ReinterpretI64,
+            F64Const(Ieee64::from(-f64::from(i) - 1.0)), F64Lt,
+            I32Or,
             If(BlockType::Result(ValType::I64)),
         );
         if let Some(spread) = self.spread {
@@ -396,7 +410,9 @@ pub(super) fn emit_builtin(
 /// function while `%Reflect%` cannot be held, a binary-data builtin
 /// ([`Builtin::is_binary`]) while binary data cannot be reached, a `BigInt`
 /// builtin ([`Builtin::is_bigint`]) while the `bigints` gate is closed
-/// (DESIGN.md §6.10.9). Its body is then an `unreachable` stub
+/// (DESIGN.md §6.10.9), a `RegExp` builtin or `String.prototype.match` /
+/// `matchAll` / `search` (which `RegExpCreate`) while the `RegExp` gate is
+/// closed (design/regexp.md §3.8). Its body is then an `unreachable` stub
 /// that records no shake uses, so a name-only registry match (`"get"`,
 /// `"set"`, `"apply"`, ...) keeps nothing behind it.
 fn gated_off(builtin: Builtin, helpers: Helpers<'_>) -> bool {
@@ -404,6 +420,10 @@ fn gated_off(builtin: Builtin, helpers: Helpers<'_>) -> bool {
         Builtin::Proxy(_) => !helpers.proxies(),
         Builtin::Reflect(_) => !helpers.reflect(),
         _ if builtin.is_bigint() => !helpers.bigints(),
+        _ if builtin.is_regexp() => !helpers.regexp(),
+        Builtin::StringMethod(StringOp::Match | StringOp::MatchAll | StringOp::Search) => {
+            !helpers.regexp()
+        }
         _ => builtin.is_binary() && !helpers.has_binary(),
     }
 }
@@ -542,6 +562,7 @@ fn emit_handle_family(
         Builtin::Proxy(op) => proxy::emit(op, f, frame, strings, helpers),
         Builtin::Reflect(op) => reflect::emit(op, f, frame, strings, helpers),
         Builtin::Base64(op) => base64::emit(op, f, frame, strings, helpers),
+        Builtin::RegExp(op) => regexp::emit(op, f, frame, strings, helpers),
         _ => weak::emit(builtin, f, frame, strings, helpers),
     }
 }

@@ -1,0 +1,2031 @@
+# Regular expression syntax corpus (design/regexp.md §3.6), checked by
+# tests/regexp_syntax.rs both as a literal and through `new RegExp(p, f)`.
+# Line format: verdict<TAB>flags<TAB>pattern. The verdict is `ok` or a reason
+# id of `crate::regexp::SyntaxIssue` (a compile error for a literal, a
+# SyntaxError at run time). The pattern is the rest of the line, verbatim (it may hold spaces). Lines
+# starting with `#` are comments.
+ok		
+ok	u	
+ok	v	
+ok		a
+ok	u	a
+ok	v	a
+ok		abc
+ok	u	abc
+ok	v	abc
+ok		a|b
+ok	u	a|b
+ok	v	a|b
+ok		|
+ok	u	|
+ok	v	|
+ok		a|
+ok	u	a|
+ok	v	a|
+ok		|a
+ok	u	|a
+ok	v	|a
+ok		||
+ok	u	||
+ok	v	||
+ok		a||b
+ok	u	a||b
+ok	v	a||b
+ok		.
+ok	u	.
+ok	v	.
+ok		a.b
+ok	u	a.b
+ok	v	a.b
+ok		é
+ok	u	é
+ok	v	é
+ok		😀
+ok	u	😀
+ok	v	😀
+ok		😀+
+ok	u	😀+
+ok	v	😀+
+ok		😀{2}
+ok	u	😀{2}
+ok	v	😀{2}
+ok		-
+ok	u	-
+ok	v	-
+ok		,
+ok	u	,
+ok	v	,
+ok		=
+ok	u	=
+ok	v	=
+ok		!
+ok	u	!
+ok	v	!
+ok		:
+ok	u	:
+ok	v	:
+ok		<>
+ok	u	<>
+ok	v	<>
+ok		#
+ok	u	#
+ok	v	#
+ok		&
+ok	u	&
+ok	v	&
+ok		~
+ok	u	~
+ok	v	~
+ok		"
+ok	u	"
+ok	v	"
+ok		'
+ok	u	'
+ok	v	'
+ok		 
+ok	u	 
+ok	v	 
+ok		a b
+ok	u	a b
+ok	v	a b
+ok		%
+ok	u	%
+ok	v	%
+ok		@
+ok	u	@
+ok	v	@
+ok		`
+ok	u	`
+ok	v	`
+ok		;
+ok	u	;
+ok	v	;
+ok		/
+ok	u	/
+ok	v	/
+ok		a/b
+ok	u	a/b
+ok	v	a/b
+ok		ab|cd|ef
+ok	u	ab|cd|ef
+ok	v	ab|cd|ef
+ok		^$
+ok	u	^$
+ok	v	^$
+ok		(a)
+ok	u	(a)
+ok	v	(a)
+ok		(?:a)
+ok	u	(?:a)
+ok	v	(?:a)
+ok		()
+ok	u	()
+ok	v	()
+ok		(?:)
+ok	u	(?:)
+ok	v	(?:)
+ok		(|)
+ok	u	(|)
+ok	v	(|)
+ok		((a))
+ok	u	((a))
+ok	v	((a))
+ok		(a)(b)
+ok	u	(a)(b)
+ok	v	(a)(b)
+ok		(a)(b)(c)
+ok	u	(a)(b)(c)
+ok	v	(a)(b)(c)
+ok		(a|b)
+ok	u	(a|b)
+ok	v	(a|b)
+ok		(?:a|b)c
+ok	u	(?:a|b)c
+ok	v	(?:a|b)c
+ok		((a)|(b))
+ok	u	((a)|(b))
+ok	v	((a)|(b))
+ok		(a)+
+ok	u	(a)+
+ok	v	(a)+
+ok		(?:a)*
+ok	u	(?:a)*
+ok	v	(?:a)*
+ok		(a){2}
+ok	u	(a){2}
+ok	v	(a){2}
+ok		(?:a){1,3}?
+ok	u	(?:a){1,3}?
+ok	v	(?:a){1,3}?
+unterminated-group		(
+unterminated-group	u	(
+unterminated-group	v	(
+unterminated-group		(a
+unterminated-group	u	(a
+unterminated-group	v	(a
+unterminated-group		((a)
+unterminated-group	u	((a)
+unterminated-group	v	((a)
+unterminated-group		(?:a
+unterminated-group	u	(?:a
+unterminated-group	v	(?:a
+unterminated-group		(?=a
+unterminated-group	u	(?=a
+unterminated-group	v	(?=a
+unterminated-group		(?!a
+unterminated-group	u	(?!a
+unterminated-group	v	(?!a
+unterminated-group		(?=
+unterminated-group	u	(?=
+unterminated-group	v	(?=
+unterminated-group		a(b|c
+unterminated-group	u	a(b|c
+unterminated-group	v	a(b|c
+unterminated-group		(?:(?:a)
+unterminated-group	u	(?:(?:a)
+unterminated-group	v	(?:(?:a)
+unterminated-group		((((a)))
+unterminated-group	u	((((a)))
+unterminated-group	v	((((a)))
+unmatched-paren		)
+unmatched-paren	u	)
+unmatched-paren	v	)
+unmatched-paren		a)
+unmatched-paren	u	a)
+unmatched-paren	v	a)
+unmatched-paren		(a))
+unmatched-paren	u	(a))
+unmatched-paren	v	(a))
+unmatched-paren		|)
+unmatched-paren	u	|)
+unmatched-paren	v	|)
+unmatched-paren		())
+unmatched-paren	u	())
+unmatched-paren	v	())
+unmatched-paren		(?:a))
+unmatched-paren	u	(?:a))
+unmatched-paren	v	(?:a))
+invalid-group		(?
+invalid-group	u	(?
+invalid-group	v	(?
+invalid-group		(?a)
+invalid-group	u	(?a)
+invalid-group	v	(?a)
+invalid-group		(?x:a)
+invalid-group	u	(?x:a)
+invalid-group	v	(?x:a)
+invalid-group		(?P<a>x)
+invalid-group	u	(?P<a>x)
+invalid-group	v	(?P<a>x)
+invalid-group		(?#c)
+invalid-group	u	(?#c)
+invalid-group	v	(?#c)
+invalid-group		(?>a)
+invalid-group	u	(?>a)
+invalid-group	v	(?>a)
+invalid-group		(?|a)
+invalid-group	u	(?|a)
+invalid-group	v	(?|a)
+invalid-group		(?)
+invalid-group	u	(?)
+invalid-group	v	(?)
+invalid-group		(?*)
+invalid-group	u	(?*)
+invalid-group	v	(?*)
+invalid-group		(?A)
+invalid-group	u	(?A)
+invalid-group	v	(?A)
+ok		^
+ok	u	^
+ok	v	^
+ok		$
+ok	u	$
+ok	v	$
+ok		^a$
+ok	u	^a$
+ok	v	^a$
+ok		\b
+ok	u	\b
+ok	v	\b
+ok		\B
+ok	u	\B
+ok	v	\B
+ok		a\bb
+ok	u	a\bb
+ok	v	a\bb
+ok		a\B
+ok	u	a\B
+ok	v	a\B
+ok		(?=a)
+ok	u	(?=a)
+ok	v	(?=a)
+ok		(?!a)
+ok	u	(?!a)
+ok	v	(?!a)
+ok		(?=a)b
+ok	u	(?=a)b
+ok	v	(?=a)b
+ok		a(?!b)
+ok	u	a(?!b)
+ok	v	a(?!b)
+ok		(?=(a))\1
+ok	u	(?=(a))\1
+ok	v	(?=(a))\1
+ok		(?!(a))\1
+ok	u	(?!(a))\1
+ok	v	(?!(a))\1
+ok		^|$
+ok	u	^|$
+ok	v	^|$
+nothing-to-repeat		^*
+nothing-to-repeat	u	^*
+nothing-to-repeat	v	^*
+nothing-to-repeat		$+
+nothing-to-repeat	u	$+
+nothing-to-repeat	v	$+
+nothing-to-repeat		\b*
+nothing-to-repeat	u	\b*
+nothing-to-repeat	v	\b*
+nothing-to-repeat		\B{2}
+nothing-to-repeat	u	\B{2}
+nothing-to-repeat	v	\B{2}
+nothing-to-repeat		(?=a)*
+nothing-to-repeat	u	(?=a)*
+nothing-to-repeat	v	(?=a)*
+nothing-to-repeat		(?!a)?
+nothing-to-repeat	u	(?!a)?
+nothing-to-repeat	v	(?!a)?
+nothing-to-repeat		(?=a){1}
+nothing-to-repeat	u	(?=a){1}
+nothing-to-repeat	v	(?=a){1}
+nothing-to-repeat		(?=a)+
+nothing-to-repeat	u	(?=a)+
+nothing-to-repeat	v	(?=a)+
+nothing-to-repeat		(?!a){1,2}
+nothing-to-repeat	u	(?!a){1,2}
+nothing-to-repeat	v	(?!a){1,2}
+nothing-to-repeat		^?
+nothing-to-repeat	u	^?
+nothing-to-repeat	v	^?
+nothing-to-repeat		$*?
+nothing-to-repeat	u	$*?
+nothing-to-repeat	v	$*?
+ok		(?<=a)
+ok	u	(?<=a)
+ok	v	(?<=a)
+ok		(?<!a)
+ok	u	(?<!a)
+ok	v	(?<!a)
+ok		(?<=(a))\1
+ok	u	(?<=(a))\1
+ok	v	(?<=(a))\1
+ok		a(?<!b)c
+ok	u	a(?<!b)c
+ok	v	a(?<!b)c
+nothing-to-repeat		(?<=a)*
+nothing-to-repeat	u	(?<=a)*
+nothing-to-repeat	v	(?<=a)*
+nothing-to-repeat		(?<!a)+
+nothing-to-repeat	u	(?<!a)+
+nothing-to-repeat	v	(?<!a)+
+nothing-to-repeat		(?<=a)?
+nothing-to-repeat	u	(?<=a)?
+nothing-to-repeat	v	(?<=a)?
+nothing-to-repeat		(?<!a){1}
+nothing-to-repeat	u	(?<!a){1}
+nothing-to-repeat	v	(?<!a){1}
+ok		a*
+ok	u	a*
+ok	v	a*
+ok		a+
+ok	u	a+
+ok	v	a+
+ok		a?
+ok	u	a?
+ok	v	a?
+ok		a*?
+ok	u	a*?
+ok	v	a*?
+ok		a+?
+ok	u	a+?
+ok	v	a+?
+ok		a??
+ok	u	a??
+ok	v	a??
+ok		a{1}
+ok	u	a{1}
+ok	v	a{1}
+ok		a{1,}
+ok	u	a{1,}
+ok	v	a{1,}
+ok		a{1,2}
+ok	u	a{1,2}
+ok	v	a{1,2}
+ok		a{1}?
+ok	u	a{1}?
+ok	v	a{1}?
+ok		a{1,}?
+ok	u	a{1,}?
+ok	v	a{1,}?
+ok		a{1,2}?
+ok	u	a{1,2}?
+ok	v	a{1,2}?
+ok		a{0}
+ok	u	a{0}
+ok	v	a{0}
+ok		a{0,0}
+ok	u	a{0,0}
+ok	v	a{0,0}
+ok		a{2,2}
+ok	u	a{2,2}
+ok	v	a{2,2}
+ok		a{001,2}
+ok	u	a{001,2}
+ok	v	a{001,2}
+ok		a{9007199254740991}
+ok	u	a{9007199254740991}
+ok	v	a{9007199254740991}
+ok		a{9007199254740991,}
+ok	u	a{9007199254740991,}
+ok	v	a{9007199254740991,}
+ok		a{9007199254740991,9007199254740991}
+ok	u	a{9007199254740991,9007199254740991}
+ok	v	a{9007199254740991,9007199254740991}
+ok		a{99999999999999999999}
+ok	u	a{99999999999999999999}
+ok	v	a{99999999999999999999}
+ok		a{0,99999999999999999999}
+ok	u	a{0,99999999999999999999}
+ok	v	a{0,99999999999999999999}
+ok		.*
+ok	u	.*
+ok	v	.*
+ok		.+?
+ok	u	.+?
+ok	v	.+?
+ok		[a]*
+ok	u	[a]*
+ok	v	[a]*
+ok		\d{3}
+ok	u	\d{3}
+ok	v	\d{3}
+ok		\1*(a)
+ok	u	\1*(a)
+ok	v	\1*(a)
+ok		x*y+z?
+ok	u	x*y+z?
+ok	v	x*y+z?
+quantifier-out-of-order		a{2,1}
+quantifier-out-of-order	u	a{2,1}
+quantifier-out-of-order	v	a{2,1}
+quantifier-out-of-order		a{10,9}
+quantifier-out-of-order	u	a{10,9}
+quantifier-out-of-order	v	a{10,9}
+quantifier-out-of-order		a{001,0}
+quantifier-out-of-order	u	a{001,0}
+quantifier-out-of-order	v	a{001,0}
+quantifier-out-of-order		a{9007199254740992,9007199254740991}
+quantifier-out-of-order	u	a{9007199254740992,9007199254740991}
+quantifier-out-of-order	v	a{9007199254740992,9007199254740991}
+quantifier-out-of-order		a{99999999999999999999,1}
+quantifier-out-of-order	u	a{99999999999999999999,1}
+quantifier-out-of-order	v	a{99999999999999999999,1}
+quantifier-out-of-order		(a){3,2}
+quantifier-out-of-order	u	(a){3,2}
+quantifier-out-of-order	v	(a){3,2}
+nothing-to-repeat		*
+nothing-to-repeat	u	*
+nothing-to-repeat	v	*
+nothing-to-repeat		+
+nothing-to-repeat	u	+
+nothing-to-repeat	v	+
+nothing-to-repeat		?
+nothing-to-repeat	u	?
+nothing-to-repeat	v	?
+nothing-to-repeat		{1}
+nothing-to-repeat	u	{1}
+nothing-to-repeat	v	{1}
+nothing-to-repeat		{1,}
+nothing-to-repeat	u	{1,}
+nothing-to-repeat	v	{1,}
+nothing-to-repeat		{1,2}
+nothing-to-repeat	u	{1,2}
+nothing-to-repeat	v	{1,2}
+nothing-to-repeat		a**
+nothing-to-repeat	u	a**
+nothing-to-repeat	v	a**
+nothing-to-repeat		a+*
+nothing-to-repeat	u	a+*
+nothing-to-repeat	v	a+*
+nothing-to-repeat		a???
+nothing-to-repeat	u	a???
+nothing-to-repeat	v	a???
+nothing-to-repeat		a{1}{2}
+nothing-to-repeat	u	a{1}{2}
+nothing-to-repeat	v	a{1}{2}
+nothing-to-repeat		a{1}*
+nothing-to-repeat	u	a{1}*
+nothing-to-repeat	v	a{1}*
+nothing-to-repeat		a|*
+nothing-to-repeat	u	a|*
+nothing-to-repeat	v	a|*
+nothing-to-repeat		|*
+nothing-to-repeat	u	|*
+nothing-to-repeat	v	|*
+nothing-to-repeat		(*)
+nothing-to-repeat	u	(*)
+nothing-to-repeat	v	(*)
+nothing-to-repeat		(?:+)
+nothing-to-repeat	u	(?:+)
+nothing-to-repeat	v	(?:+)
+nothing-to-repeat		a|*b
+nothing-to-repeat	u	a|*b
+nothing-to-repeat	v	a|*b
+nothing-to-repeat		*a
+nothing-to-repeat	u	*a
+nothing-to-repeat	v	*a
+nothing-to-repeat		a*+
+nothing-to-repeat	u	a*+
+nothing-to-repeat	v	a*+
+lone-bracket		a{
+lone-bracket	u	a{
+lone-bracket	v	a{
+lone-bracket		a{1
+lone-bracket	u	a{1
+lone-bracket	v	a{1
+lone-bracket		a{1,
+lone-bracket	u	a{1,
+lone-bracket	v	a{1,
+lone-bracket		a{1,2
+lone-bracket	u	a{1,2
+lone-bracket	v	a{1,2
+lone-bracket		a{,}
+lone-bracket	u	a{,}
+lone-bracket	v	a{,}
+lone-bracket		a{,1}
+lone-bracket	u	a{,1}
+lone-bracket	v	a{,1}
+lone-bracket		a{a}
+lone-bracket	u	a{a}
+lone-bracket	v	a{a}
+lone-bracket		{
+lone-bracket	u	{
+lone-bracket	v	{
+lone-bracket		}
+lone-bracket	u	}
+lone-bracket	v	}
+lone-bracket		a}
+lone-bracket	u	a}
+lone-bracket	v	a}
+lone-bracket		{}
+lone-bracket	u	{}
+lone-bracket	v	{}
+lone-bracket		a{}
+lone-bracket	u	a{}
+lone-bracket	v	a{}
+lone-bracket		a{ 1}
+lone-bracket	u	a{ 1}
+lone-bracket	v	a{ 1}
+lone-bracket		a{1 }
+lone-bracket	u	a{1 }
+lone-bracket	v	a{1 }
+lone-bracket		a{-1}
+lone-bracket	u	a{-1}
+lone-bracket	v	a{-1}
+lone-bracket		x{1}}
+lone-bracket	u	x{1}}
+lone-bracket	v	x{1}}
+lone-bracket		]
+lone-bracket	u	]
+lone-bracket	v	]
+lone-bracket		a]
+lone-bracket	u	a]
+lone-bracket	v	a]
+lone-bracket		[]]
+lone-bracket	u	[]]
+lone-bracket	v	[]]
+lone-bracket		a{1a}
+lone-bracket	u	a{1a}
+lone-bracket	v	a{1a}
+lone-bracket		{a}
+lone-bracket	u	{a}
+lone-bracket	v	{a}
+ok		\f
+ok	u	\f
+ok	v	\f
+ok		\n
+ok	u	\n
+ok	v	\n
+ok		\r
+ok	u	\r
+ok	v	\r
+ok		\t
+ok	u	\t
+ok	v	\t
+ok		\v
+ok	u	\v
+ok	v	\v
+ok		\cA
+ok	u	\cA
+ok	v	\cA
+ok		\cz
+ok	u	\cz
+ok	v	\cz
+ok		\cM
+ok	u	\cM
+ok	v	\cM
+ok		\0
+ok	u	\0
+ok	v	\0
+ok		\0a
+ok	u	\0a
+ok	v	\0a
+ok		\x41
+ok	u	\x41
+ok	v	\x41
+ok		\x7f
+ok	u	\x7f
+ok	v	\x7f
+ok		\u0041
+ok	u	\u0041
+ok	v	\u0041
+ok		\uD83D\uDE00
+ok	u	\uD83D\uDE00
+ok	v	\uD83D\uDE00
+ok		\uD83D
+ok	u	\uD83D
+ok	v	\uD83D
+ok		\uDE00
+ok	u	\uDE00
+ok	v	\uDE00
+ok		\uD83D\u0041
+ok	u	\uD83D\u0041
+ok	v	\uD83D\u0041
+ok		\uFFFF
+ok	u	\uFFFF
+ok	v	\uFFFF
+ok		\x00+
+ok	u	\x00+
+ok	v	\x00+
+invalid-escape		\c
+invalid-escape	u	\c
+invalid-escape	v	\c
+invalid-escape		\c1
+invalid-escape	u	\c1
+invalid-escape	v	\c1
+invalid-escape		\c_
+invalid-escape	u	\c_
+invalid-escape	v	\c_
+invalid-escape		\c%
+invalid-escape	u	\c%
+invalid-escape	v	\c%
+invalid-escape		\x
+invalid-escape	u	\x
+invalid-escape	v	\x
+invalid-escape		\x4
+invalid-escape	u	\x4
+invalid-escape	v	\x4
+invalid-escape		\xg
+invalid-escape	u	\xg
+invalid-escape	v	\xg
+invalid-escape		\x4g
+invalid-escape	u	\x4g
+invalid-escape	v	\x4g
+invalid-decimal-escape		\00
+invalid-decimal-escape	u	\00
+invalid-decimal-escape	v	\00
+invalid-decimal-escape		\01
+invalid-decimal-escape	u	\01
+invalid-decimal-escape	v	\01
+invalid-decimal-escape		\09
+invalid-decimal-escape	u	\09
+invalid-decimal-escape	v	\09
+invalid-decimal-escape		a\012
+invalid-decimal-escape	u	a\012
+invalid-decimal-escape	v	a\012
+invalid-escape		\u{41}
+ok	u	\u{41}
+ok	v	\u{41}
+invalid-escape		\u{10FFFF}
+ok	u	\u{10FFFF}
+ok	v	\u{10FFFF}
+invalid-escape		\u{0000000041}
+ok	u	\u{0000000041}
+ok	v	\u{0000000041}
+invalid-escape		\u{1F600}+
+ok	u	\u{1F600}+
+ok	v	\u{1F600}+
+invalid-escape		\u{0}
+ok	u	\u{0}
+ok	v	\u{0}
+invalid-escape		\u
+invalid-unicode-escape	u	\u
+invalid-unicode-escape	v	\u
+invalid-escape		\u004
+invalid-unicode-escape	u	\u004
+invalid-unicode-escape	v	\u004
+invalid-escape		\u{}
+invalid-unicode-escape	u	\u{}
+invalid-unicode-escape	v	\u{}
+invalid-escape		\u{110000}
+invalid-unicode-escape	u	\u{110000}
+invalid-unicode-escape	v	\u{110000}
+invalid-escape		\u{41
+invalid-unicode-escape	u	\u{41
+invalid-unicode-escape	v	\u{41
+invalid-escape		\u{g}
+invalid-unicode-escape	u	\u{g}
+invalid-unicode-escape	v	\u{g}
+invalid-escape		\u{FFFFFFFFF}
+invalid-unicode-escape	u	\u{FFFFFFFFF}
+invalid-unicode-escape	v	\u{FFFFFFFFF}
+invalid-escape		\uZZZZ
+invalid-unicode-escape	u	\uZZZZ
+invalid-unicode-escape	v	\uZZZZ
+ok		\^
+ok	u	\^
+ok	v	\^
+ok		\$
+ok	u	\$
+ok	v	\$
+ok		\\
+ok	u	\\
+ok	v	\\
+ok		\.
+ok	u	\.
+ok	v	\.
+ok		\*
+ok	u	\*
+ok	v	\*
+ok		\+
+ok	u	\+
+ok	v	\+
+ok		\?
+ok	u	\?
+ok	v	\?
+ok		\(
+ok	u	\(
+ok	v	\(
+ok		\)
+ok	u	\)
+ok	v	\)
+ok		\[
+ok	u	\[
+ok	v	\[
+ok		\]
+ok	u	\]
+ok	v	\]
+ok		\{
+ok	u	\{
+ok	v	\{
+ok		\}
+ok	u	\}
+ok	v	\}
+ok		\|
+ok	u	\|
+ok	v	\|
+ok		\/
+ok	u	\/
+ok	v	\/
+ok		\-
+invalid-escape	u	\-
+invalid-escape	v	\-
+ok		\@
+invalid-escape	u	\@
+invalid-escape	v	\@
+ok		\#
+invalid-escape	u	\#
+invalid-escape	v	\#
+ok		\%
+invalid-escape	u	\%
+invalid-escape	v	\%
+ok		\&
+invalid-escape	u	\&
+invalid-escape	v	\&
+ok		\,
+invalid-escape	u	\,
+invalid-escape	v	\,
+ok		\:
+invalid-escape	u	\:
+invalid-escape	v	\:
+ok		\;
+invalid-escape	u	\;
+invalid-escape	v	\;
+ok		\<
+invalid-escape	u	\<
+invalid-escape	v	\<
+ok		\=
+invalid-escape	u	\=
+invalid-escape	v	\=
+ok		\>
+invalid-escape	u	\>
+invalid-escape	v	\>
+ok		\!
+invalid-escape	u	\!
+invalid-escape	v	\!
+ok		\'
+invalid-escape	u	\'
+invalid-escape	v	\'
+ok		\"
+invalid-escape	u	\"
+invalid-escape	v	\"
+ok		\`
+invalid-escape	u	\`
+invalid-escape	v	\`
+ok		\~
+invalid-escape	u	\~
+invalid-escape	v	\~
+ok		\ 
+invalid-escape	u	\ 
+invalid-escape	v	\ 
+ok		\€
+invalid-escape	u	\€
+invalid-escape	v	\€
+invalid-escape		\a
+invalid-escape	u	\a
+invalid-escape	v	\a
+invalid-escape		\e
+invalid-escape	u	\e
+invalid-escape	v	\e
+invalid-escape		\g
+invalid-escape	u	\g
+invalid-escape	v	\g
+invalid-escape		\h
+invalid-escape	u	\h
+invalid-escape	v	\h
+invalid-escape		\i
+invalid-escape	u	\i
+invalid-escape	v	\i
+invalid-escape		\j
+invalid-escape	u	\j
+invalid-escape	v	\j
+invalid-escape		\l
+invalid-escape	u	\l
+invalid-escape	v	\l
+invalid-escape		\m
+invalid-escape	u	\m
+invalid-escape	v	\m
+invalid-escape		\o
+invalid-escape	u	\o
+invalid-escape	v	\o
+invalid-escape		\q
+invalid-escape	u	\q
+invalid-escape	v	\q
+invalid-escape		\y
+invalid-escape	u	\y
+invalid-escape	v	\y
+invalid-escape		\z
+invalid-escape	u	\z
+invalid-escape	v	\z
+invalid-escape		\A
+invalid-escape	u	\A
+invalid-escape	v	\A
+invalid-escape		\C
+invalid-escape	u	\C
+invalid-escape	v	\C
+invalid-escape		\E
+invalid-escape	u	\E
+invalid-escape	v	\E
+invalid-escape		\F
+invalid-escape	u	\F
+invalid-escape	v	\F
+invalid-escape		\G
+invalid-escape	u	\G
+invalid-escape	v	\G
+invalid-escape		\H
+invalid-escape	u	\H
+invalid-escape	v	\H
+invalid-escape		\I
+invalid-escape	u	\I
+invalid-escape	v	\I
+invalid-escape		\J
+invalid-escape	u	\J
+invalid-escape	v	\J
+invalid-escape		\K
+invalid-escape	u	\K
+invalid-escape	v	\K
+invalid-escape		\L
+invalid-escape	u	\L
+invalid-escape	v	\L
+invalid-escape		\M
+invalid-escape	u	\M
+invalid-escape	v	\M
+invalid-escape		\N
+invalid-escape	u	\N
+invalid-escape	v	\N
+invalid-escape		\O
+invalid-escape	u	\O
+invalid-escape	v	\O
+invalid-escape		\Q
+invalid-escape	u	\Q
+invalid-escape	v	\Q
+invalid-escape		\R
+invalid-escape	u	\R
+invalid-escape	v	\R
+invalid-escape		\T
+invalid-escape	u	\T
+invalid-escape	v	\T
+invalid-escape		\U
+invalid-escape	u	\U
+invalid-escape	v	\U
+invalid-escape		\V
+invalid-escape	u	\V
+invalid-escape	v	\V
+invalid-escape		\X
+invalid-escape	u	\X
+invalid-escape	v	\X
+invalid-escape		\Y
+invalid-escape	u	\Y
+invalid-escape	v	\Y
+invalid-escape		\Z
+invalid-escape	u	\Z
+invalid-escape	v	\Z
+invalid-escape		\_
+invalid-escape	u	\_
+invalid-escape	v	\_
+invalid-escape		\é
+invalid-escape	u	\é
+invalid-escape	v	\é
+trailing-backslash		\
+trailing-backslash	u	\
+trailing-backslash	v	\
+trailing-backslash		a\
+trailing-backslash	u	a\
+trailing-backslash	v	a\
+trailing-backslash		(a)\
+trailing-backslash	u	(a)\
+trailing-backslash	v	(a)\
+ok		(a)\1
+ok	u	(a)\1
+ok	v	(a)\1
+ok		\1(a)
+ok	u	\1(a)
+ok	v	\1(a)
+ok		(a)(b)\2
+ok	u	(a)(b)\2
+ok	v	(a)(b)\2
+ok		((((((((((a))))))))))\10
+ok	u	((((((((((a))))))))))\10
+ok	v	((((((((((a))))))))))\10
+ok		(a)\1+
+ok	u	(a)\1+
+ok	v	(a)\1+
+ok		(a)|\1
+ok	u	(a)|\1
+ok	v	(a)|\1
+ok		(?:(a))\1
+ok	u	(?:(a))\1
+ok	v	(?:(a))\1
+decimal-escape-out-of-range		\1
+decimal-escape-out-of-range	u	\1
+decimal-escape-out-of-range	v	\1
+decimal-escape-out-of-range		(a)\2
+decimal-escape-out-of-range	u	(a)\2
+decimal-escape-out-of-range	v	(a)\2
+decimal-escape-out-of-range		(a)\10
+decimal-escape-out-of-range	u	(a)\10
+decimal-escape-out-of-range	v	(a)\10
+decimal-escape-out-of-range		(?:a)\1
+decimal-escape-out-of-range	u	(?:a)\1
+decimal-escape-out-of-range	v	(?:a)\1
+decimal-escape-out-of-range		\8
+decimal-escape-out-of-range	u	\8
+decimal-escape-out-of-range	v	\8
+decimal-escape-out-of-range		\9
+decimal-escape-out-of-range	u	\9
+decimal-escape-out-of-range	v	\9
+decimal-escape-out-of-range		\99999999999999999999
+decimal-escape-out-of-range	u	\99999999999999999999
+decimal-escape-out-of-range	v	\99999999999999999999
+decimal-escape-out-of-range		(?=a)\1
+decimal-escape-out-of-range	u	(?=a)\1
+decimal-escape-out-of-range	v	(?=a)\1
+decimal-escape-out-of-range		a\2(b)
+decimal-escape-out-of-range	u	a\2(b)
+decimal-escape-out-of-range	v	a\2(b)
+ok		\d
+ok	u	\d
+ok	v	\d
+ok		\D
+ok	u	\D
+ok	v	\D
+ok		\s
+ok	u	\s
+ok	v	\s
+ok		\S
+ok	u	\S
+ok	v	\S
+ok		\w
+ok	u	\w
+ok	v	\w
+ok		\W
+ok	u	\W
+ok	v	\W
+ok		\d+
+ok	u	\d+
+ok	v	\d+
+ok		\w*?
+ok	u	\w*?
+ok	v	\w*?
+ok		[\d\s]
+ok	u	[\d\s]
+ok	v	[\d\s]
+invalid-escape		\p{L}
+ok	u	\p{L}
+ok	v	\p{L}
+invalid-escape		\P{L}
+ok	u	\P{L}
+ok	v	\P{L}
+ok	u	\p{Lu}
+ok	v	\p{Lu}
+ok	u	\P{Lu}
+ok	v	\P{Lu}
+ok	u	\p{General_Category=L}
+ok	v	\p{General_Category=L}
+ok	u	\p{gc=Lu}
+ok	v	\p{gc=Lu}
+ok	u	\p{General_Category=Lowercase_Letter}
+ok	v	\p{General_Category=Lowercase_Letter}
+ok	u	\p{Script=Latin}
+ok	v	\p{Script=Latin}
+ok	u	\p{sc=Grek}
+ok	v	\p{sc=Grek}
+ok	u	\P{Script=Greek}
+ok	v	\P{Script=Greek}
+ok	u	\p{Script_Extensions=Latin}
+ok	v	\p{Script_Extensions=Latin}
+ok	u	\p{scx=Latn}
+ok	v	\p{scx=Latn}
+ok	u	\p{ASCII}
+ok	v	\p{ASCII}
+ok	u	\p{Any}
+ok	v	\p{Any}
+ok	u	\p{Assigned}
+ok	v	\p{Assigned}
+ok	u	\p{L}+
+ok	v	\p{L}+
+ok	u	\p{Lowercase_Letter}
+ok	v	\p{Lowercase_Letter}
+ok	u	\p{Alphabetic}
+ok	v	\p{Alphabetic}
+ok	u	\p{Emoji}
+ok	v	\p{Emoji}
+ok	u	[\p{L}\p{N}]
+ok	v	[\p{L}\p{N}]
+ok	u	[^\p{L}]
+ok	v	[^\p{L}]
+ok	u	[\P{L}]
+ok	v	[\P{L}]
+invalid-property-name	u	\p
+invalid-property-name	v	\p
+invalid-property-name	u	\p{
+invalid-property-name	v	\p{
+invalid-property-name	u	\p{}
+invalid-property-name	v	\p{}
+invalid-property-name	u	\p{L
+invalid-property-name	v	\p{L
+invalid-property-name	u	\p{=L}
+invalid-property-name	v	\p{=L}
+invalid-property-name	u	\p{gc=}
+invalid-property-name	v	\p{gc=}
+invalid-property-name	u	\p{Block=Basic_Latin}
+invalid-property-name	v	\p{Block=Basic_Latin}
+invalid-property-name	u	\p{L=Lu}
+invalid-property-name	v	\p{L=Lu}
+invalid-property-name	u	\p{gc1=L}
+invalid-property-name	v	\p{gc1=L}
+invalid-property-name	u	\p{^L}
+invalid-property-name	v	\p{^L}
+invalid-property-name	u	\p{gc=L=Lu}
+invalid-property-name	v	\p{gc=L=Lu}
+invalid-property-name	u	\pL
+invalid-property-name	v	\pL
+invalid-property-name	u	\P
+invalid-property-name	v	\P
+invalid-property-name	u	\p{ L}
+invalid-property-name	v	\p{ L}
+invalid-property-name	u	\p{L }
+invalid-property-name	v	\p{L }
+invalid-property-name	u	\p{General_Category:L}
+invalid-property-name	v	\p{General_Category:L}
+invalid-property-name	u	[\p]
+invalid-property-name	v	[\p]
+invalid-property-name	u	[\p{}]
+invalid-property-name	v	[\p{}]
+invalid-property-name	u	\p{UnknownName}
+invalid-property-name	v	\p{UnknownName}
+invalid-property-name	u	\p{lu}
+invalid-property-name	v	\p{lu}
+invalid-property-name	u	\p{Uppercase Letter}
+invalid-property-name	v	\p{Uppercase Letter}
+invalid-property-name	u	\p{General_Category=Latin}
+invalid-property-name	v	\p{General_Category=Latin}
+invalid-property-name	u	\p{Script=Lu}
+invalid-property-name	v	\p{Script=Lu}
+invalid-property-name	u	\p{scx=Lu}
+invalid-property-name	v	\p{scx=Lu}
+invalid-property-name	u	\p{Latin}
+invalid-property-name	v	\p{Latin}
+invalid-property-name	u	\p{WSpace}
+invalid-property-name	v	\p{WSpace}
+invalid-property-name	u	\p{ascii}
+invalid-property-name	v	\p{ascii}
+invalid-property-name	u	\p{Alphabetic=Yes}
+invalid-property-name	v	\p{Alphabetic=Yes}
+invalid-property-name	u	\P{Any=Y}
+invalid-property-name	v	\P{Any=Y}
+invalid-property-name	u	[\p{InvalidProperty}]
+invalid-property-name	v	[\p{InvalidProperty}]
+invalid-property-name	u	[a\P{Nope}]
+invalid-property-name	v	[a\P{Nope}]
+ok	u	\p{Uppercase_Letter}
+ok	v	\p{Uppercase_Letter}
+ok	u	\p{LC}
+ok	v	\p{LC}
+ok	u	\p{Cased_Letter}
+ok	v	\p{Cased_Letter}
+ok	u	\p{punct}
+ok	v	\p{punct}
+ok	u	\p{digit}
+ok	v	\p{digit}
+ok	u	\p{gc=Cn}
+ok	v	\p{gc=Cn}
+ok	u	\p{Script=Zyyy}
+ok	v	\p{Script=Zyyy}
+ok	u	\p{sc=Unknown}
+ok	v	\p{sc=Unknown}
+ok	u	\p{scx=Hira}
+ok	v	\p{scx=Hira}
+ok	u	\p{White_Space}
+ok	v	\p{White_Space}
+ok	u	\p{space}
+ok	v	\p{space}
+ok	u	\p{Extended_Pictographic}
+ok	v	\p{Extended_Pictographic}
+ok	u	\P{Alpha}
+ok	v	\P{Alpha}
+ok	u	\p{Changes_When_NFKC_Casefolded}
+ok	v	\p{Changes_When_NFKC_Casefolded}
+ok	u	[\P{Lu}a-z]
+ok	v	[\P{Lu}a-z]
+ok	v	[\p{L}&&\p{Lu}]
+ok	v	[\p{L}--\p{Lu}]
+ok	v	[[a-z]--[aeiou]]
+ok	v	[\q{abc|d}]
+ok	v	[\q{}]
+ok	v	[^\q{a}]
+ok	v	[\p{RGI_Emoji}--\q{x}]
+ok	v	[[\p{RGI_Emoji}]&&\p{Basic_Emoji}]
+ok	v	[^[\p{RGI_Emoji}]&&a]
+ok	v	[\p{RGI_Emoji_ZWJ_Sequence}a-z]
+ok	v	\p{RGI_Emoji}+
+ok	v	(?<=\p{RGI_Emoji})x
+ok	v	^[\p{RGI_Emoji}--\q{x}]$
+ok	vi	[^\p{Ll}]
+ok	v	[^\P{Ll}]
+ok	v	[\P{Ll}--[A-Z]]
+ok	v	[\p{Ll}&&\P{ASCII}]
+ok	v	[^\p{L}--\p{Lu}]
+ok	v	[^\p{L}&&\p{sc=Latin}]
+ok	v	[[\p{Lu}]x]
+ok	v	[[^\p{Lu}]--[a-z]]
+ok	v	[a[\p{L}--\p{Lu}]]
+ok	v	[\p{RGI_Emoji}&&\p{Basic_Emoji}]
+ok	v	[\q{x}--\p{RGI_Emoji}]
+ok	v	[^\q{x}--\p{RGI_Emoji}]
+mixed-class-set-operators	v	[\p{Ll}--\p{Lu}&&a]
+mixed-class-set-operators	v	[\p{Ll}&&\p{Lu}--a]
+mixed-class-set-operators	v	[\p{Ll}--\p{Lu}a]
+mixed-class-set-operators	v	[\p{Ll}\p{Lu}--a]
+invalid-class-set-operation	v	[\p{Ll}--]
+invalid-class-set-operation	v	[--\p{Ll}]
+negated-may-contain-strings	v	[^\p{RGI_Emoji}&&\p{Basic_Emoji}]
+negated-may-contain-strings	v	[^[\p{RGI_Emoji}]--a]
+negated-may-contain-strings	v	[[^\p{RGI_Emoji}]]
+negated-may-contain-strings	v	[^\p{RGI_Emoji}--\q{x}]
+negated-may-contain-strings	v	[^\q{ab|c}]
+negated-may-contain-strings	v	[^[\q{ab}]]
+property-of-strings-without-v	u	\p{Basic_Emoji}
+ok	v	\p{Basic_Emoji}
+property-of-strings-without-v	u	\P{Basic_Emoji}
+negated-may-contain-strings	v	\P{Basic_Emoji}
+negated-may-contain-strings	v	[^\p{Basic_Emoji}]
+property-of-strings-without-v	u	\p{Emoji_Keycap_Sequence}
+ok	v	\p{Emoji_Keycap_Sequence}
+property-of-strings-without-v	u	\P{Emoji_Keycap_Sequence}
+negated-may-contain-strings	v	\P{Emoji_Keycap_Sequence}
+negated-may-contain-strings	v	[^\p{Emoji_Keycap_Sequence}]
+property-of-strings-without-v	u	\p{RGI_Emoji_Modifier_Sequence}
+ok	v	\p{RGI_Emoji_Modifier_Sequence}
+property-of-strings-without-v	u	\P{RGI_Emoji_Modifier_Sequence}
+negated-may-contain-strings	v	\P{RGI_Emoji_Modifier_Sequence}
+negated-may-contain-strings	v	[^\p{RGI_Emoji_Modifier_Sequence}]
+property-of-strings-without-v	u	\p{RGI_Emoji_Flag_Sequence}
+ok	v	\p{RGI_Emoji_Flag_Sequence}
+property-of-strings-without-v	u	\P{RGI_Emoji_Flag_Sequence}
+negated-may-contain-strings	v	\P{RGI_Emoji_Flag_Sequence}
+negated-may-contain-strings	v	[^\p{RGI_Emoji_Flag_Sequence}]
+property-of-strings-without-v	u	\p{RGI_Emoji_Tag_Sequence}
+ok	v	\p{RGI_Emoji_Tag_Sequence}
+property-of-strings-without-v	u	\P{RGI_Emoji_Tag_Sequence}
+negated-may-contain-strings	v	\P{RGI_Emoji_Tag_Sequence}
+negated-may-contain-strings	v	[^\p{RGI_Emoji_Tag_Sequence}]
+property-of-strings-without-v	u	\p{RGI_Emoji_ZWJ_Sequence}
+ok	v	\p{RGI_Emoji_ZWJ_Sequence}
+property-of-strings-without-v	u	\P{RGI_Emoji_ZWJ_Sequence}
+negated-may-contain-strings	v	\P{RGI_Emoji_ZWJ_Sequence}
+negated-may-contain-strings	v	[^\p{RGI_Emoji_ZWJ_Sequence}]
+property-of-strings-without-v	u	\p{RGI_Emoji}
+ok	v	\p{RGI_Emoji}
+property-of-strings-without-v	u	\P{RGI_Emoji}
+negated-may-contain-strings	v	\P{RGI_Emoji}
+negated-may-contain-strings	v	[^\p{RGI_Emoji}]
+property-of-strings-without-v	u	[\p{RGI_Emoji}]
+ok	v	[\p{RGI_Emoji}]
+ok		[]
+ok	u	[]
+ok	v	[]
+ok		[^]
+ok	u	[^]
+ok	v	[^]
+ok		[a]
+ok	u	[a]
+ok	v	[a]
+ok		[abc]
+ok	u	[abc]
+ok	v	[abc]
+ok		[a-z]
+ok	u	[a-z]
+ok	v	[a-z]
+ok		[^a-z]
+ok	u	[^a-z]
+ok	v	[^a-z]
+ok		[a-a]
+ok	u	[a-a]
+ok	v	[a-a]
+ok		[\b]
+ok	u	[\b]
+ok	v	[\b]
+ok		[\b-c]
+ok	u	[\b-c]
+ok	v	[\b-c]
+ok		[\-]
+ok	u	[\-]
+ok	v	[\-]
+ok		[\cA]
+ok	u	[\cA]
+ok	v	[\cA]
+ok		[\0]
+ok	u	[\0]
+ok	v	[\0]
+ok		[\x41-\x5A]
+ok	u	[\x41-\x5A]
+ok	v	[\x41-\x5A]
+ok		[\u0041-\u005A]
+ok	u	[\u0041-\u005A]
+ok	v	[\u0041-\u005A]
+ok		[a-z\d]
+ok	u	[a-z\d]
+ok	v	[a-z\d]
+ok		[😀]
+ok	u	[😀]
+ok	v	[😀]
+ok		[\^]
+ok	u	[\^]
+ok	v	[\^]
+ok		[\]]
+ok	u	[\]]
+ok	v	[\]]
+ok		[\\]
+ok	u	[\\]
+ok	v	[\\]
+ok		[\.]
+ok	u	[\.]
+ok	v	[\.]
+ok		[^\]]
+ok	u	[^\]]
+ok	v	[^\]]
+ok		[0-9A-Fa-f]
+ok	u	[0-9A-Fa-f]
+ok	v	[0-9A-Fa-f]
+ok		[\t\n]
+ok	u	[\t\n]
+ok	v	[\t\n]
+ok		[\$]
+ok	u	[\$]
+ok	v	[\$]
+ok		[\uD83D\uDE00]
+ok	u	[\uD83D\uDE00]
+ok	v	[\uD83D\uDE00]
+ok		[\d]
+ok	u	[\d]
+ok	v	[\d]
+ok		[^\W]
+ok	u	[^\W]
+ok	v	[^\W]
+ok		[-]
+ok	u	[-]
+invalid-class-set-character	v	[-]
+ok		[a-]
+ok	u	[a-]
+invalid-class-set-character	v	[a-]
+ok		[-a]
+ok	u	[-a]
+invalid-class-set-character	v	[-a]
+ok		[--a]
+ok	u	[--a]
+invalid-class-set-operation	v	[--a]
+ok		[(]
+ok	u	[(]
+invalid-class-set-character	v	[(]
+ok		[)]
+ok	u	[)]
+invalid-class-set-character	v	[)]
+ok		[{}]
+ok	u	[{}]
+invalid-class-set-character	v	[{}]
+ok		[|]
+ok	u	[|]
+invalid-class-set-character	v	[|]
+ok		[&&]
+ok	u	[&&]
+invalid-class-set-operation	v	[&&]
+ok		[!!]
+ok	u	[!!]
+invalid-class-set-character	v	[!!]
+ok		[a-z-]
+ok	u	[a-z-]
+invalid-class-set-character	v	[a-z-]
+ok		[a-c-e]
+ok	u	[a-c-e]
+invalid-class-set-character	v	[a-c-e]
+ok		[/]
+ok	u	[/]
+invalid-class-set-character	v	[/]
+ok		[.]
+ok	u	[.]
+ok	v	[.]
+ok		[$]
+ok	u	[$]
+ok	v	[$]
+ok		[*+?]
+ok	u	[*+?]
+ok	v	[*+?]
+ok		[^^]
+ok	u	[^^]
+ok	v	[^^]
+ok		[a^]
+ok	u	[a^]
+ok	v	[a^]
+ok		[{]
+ok	u	[{]
+invalid-class-set-character	v	[{]
+ok		[[]
+ok	u	[[]
+unterminated-class	v	[[]
+class-range-out-of-order		[z-a]
+class-range-out-of-order	u	[z-a]
+class-range-out-of-order	v	[z-a]
+class-range-out-of-order		[b-a]
+class-range-out-of-order	u	[b-a]
+class-range-out-of-order	v	[b-a]
+class-range-out-of-order		[\x42-\x41]
+class-range-out-of-order	u	[\x42-\x41]
+class-range-out-of-order	v	[\x42-\x41]
+class-range-out-of-order		[\u0042-\u0041]
+class-range-out-of-order	u	[\u0042-\u0041]
+class-range-out-of-order	v	[\u0042-\u0041]
+class-range-out-of-order		[a-z9-0]
+class-range-out-of-order	u	[a-z9-0]
+class-range-out-of-order	v	[a-z9-0]
+class-range-out-of-order		[\cB-\cA]
+class-range-out-of-order	u	[\cB-\cA]
+class-range-out-of-order	v	[\cB-\cA]
+class-range-out-of-order		[a--b]
+class-range-out-of-order	u	[a--b]
+ok	v	[a--b]
+class-range-out-of-order		[😀-😂]
+ok	u	[😀-😂]
+ok	v	[😀-😂]
+class-range-out-of-order		[\uD83D\uDE00-\uD83D\uDE02]
+ok	u	[\uD83D\uDE00-\uD83D\uDE02]
+ok	v	[\uD83D\uDE00-\uD83D\uDE02]
+ok		[\d-z]
+class-escape-in-range	u	[\d-z]
+invalid-class-set-character	v	[\d-z]
+ok		[a-\d]
+class-escape-in-range	u	[a-\d]
+invalid-class-set-operation	v	[a-\d]
+ok		[\d-\w]
+class-escape-in-range	u	[\d-\w]
+invalid-class-set-character	v	[\d-\w]
+ok		[\w--\d]
+class-escape-in-range	u	[\w--\d]
+ok	v	[\w--\d]
+ok		[\s-\d]
+class-escape-in-range	u	[\s-\d]
+invalid-class-set-character	v	[\s-\d]
+ok		[\D-a]
+class-escape-in-range	u	[\D-a]
+invalid-class-set-character	v	[\D-a]
+class-escape-in-range	u	[\p{L}-a]
+invalid-class-set-character	v	[\p{L}-a]
+class-escape-in-range	u	[a-\p{L}]
+invalid-class-set-operation	v	[a-\p{L}]
+invalid-escape		[\B]
+invalid-escape	u	[\B]
+invalid-escape	v	[\B]
+invalid-escape		[\c]
+invalid-escape	u	[\c]
+invalid-escape	v	[\c]
+invalid-escape		[\k]
+invalid-escape	u	[\k]
+invalid-escape	v	[\k]
+invalid-escape		[\a]
+invalid-escape	u	[\a]
+invalid-escape	v	[\a]
+invalid-escape		[\c1]
+invalid-escape	u	[\c1]
+invalid-escape	v	[\c1]
+invalid-escape		[\x]
+invalid-escape	u	[\x]
+invalid-escape	v	[\x]
+invalid-escape		[\_]
+invalid-escape	u	[\_]
+invalid-escape	v	[\_]
+invalid-escape		[\q{a}]
+invalid-escape	u	[\q{a}]
+ok	v	[\q{a}]
+ok		[\@]
+invalid-escape	u	[\@]
+ok	v	[\@]
+ok		[\#]
+invalid-escape	u	[\#]
+ok	v	[\#]
+ok		[\&]
+invalid-escape	u	[\&]
+ok	v	[\&]
+ok		[\!]
+invalid-escape	u	[\!]
+ok	v	[\!]
+ok		[\,]
+invalid-escape	u	[\,]
+ok	v	[\,]
+ok		[\:]
+invalid-escape	u	[\:]
+ok	v	[\:]
+ok		[\;]
+invalid-escape	u	[\;]
+ok	v	[\;]
+ok		[\<]
+invalid-escape	u	[\<]
+ok	v	[\<]
+ok		[\=]
+invalid-escape	u	[\=]
+ok	v	[\=]
+ok		[\>]
+invalid-escape	u	[\>]
+ok	v	[\>]
+ok		[\`]
+invalid-escape	u	[\`]
+ok	v	[\`]
+ok		[\~]
+invalid-escape	u	[\~]
+ok	v	[\~]
+ok		[\%]
+invalid-escape	u	[\%]
+ok	v	[\%]
+ok		[\']
+invalid-escape	u	[\']
+invalid-escape	v	[\']
+ok		[\"]
+invalid-escape	u	[\"]
+invalid-escape	v	[\"]
+ok		[\ ]
+invalid-escape	u	[\ ]
+invalid-escape	v	[\ ]
+invalid-escape		[\u{41}-\u{5A}]
+ok	u	[\u{41}-\u{5A}]
+ok	v	[\u{41}-\u{5A}]
+invalid-decimal-escape		[\00]
+invalid-decimal-escape	u	[\00]
+invalid-decimal-escape	v	[\00]
+invalid-decimal-escape		[\1]
+invalid-decimal-escape	u	[\1]
+invalid-decimal-escape	v	[\1]
+invalid-decimal-escape		[\9]
+invalid-decimal-escape	u	[\9]
+invalid-decimal-escape	v	[\9]
+invalid-decimal-escape		[\01]
+invalid-decimal-escape	u	[\01]
+invalid-decimal-escape	v	[\01]
+unterminated-class		[
+unterminated-class	u	[
+unterminated-class	v	[
+unterminated-class		[a
+unterminated-class	u	[a
+unterminated-class	v	[a
+unterminated-class		[\]
+unterminated-class	u	[\]
+unterminated-class	v	[\]
+unterminated-class		[^
+unterminated-class	u	[^
+unterminated-class	v	[^
+unterminated-class		[a-
+unterminated-class	u	[a-
+unterminated-class	v	[a-
+unterminated-class		[a-z
+unterminated-class	u	[a-z
+unterminated-class	v	[a-z
+unterminated-class		[^a
+unterminated-class	u	[^a
+unterminated-class	v	[^a
+unterminated-class		(?:[a
+unterminated-class	u	(?:[a
+unterminated-class	v	(?:[a
+trailing-backslash		[\
+trailing-backslash	u	[\
+trailing-backslash	v	[\
+lone-bracket		[[a]]
+lone-bracket	u	[[a]]
+ok	v	[[a]]
+lone-bracket		[a]]
+lone-bracket	u	[a]]
+lone-bracket	v	[a]]
+ok		(?<a>x)
+ok	u	(?<a>x)
+ok	v	(?<a>x)
+ok		(?<abc>x)
+ok	u	(?<abc>x)
+ok	v	(?<abc>x)
+ok		(?<$>x)
+ok	u	(?<$>x)
+ok	v	(?<$>x)
+ok		(?<_>x)
+ok	u	(?<_>x)
+ok	v	(?<_>x)
+ok		(?<a1>x)
+ok	u	(?<a1>x)
+ok	v	(?<a1>x)
+ok		(?<a$_>x)
+ok	u	(?<a$_>x)
+ok	v	(?<a$_>x)
+ok		(?<π>x)
+ok	u	(?<π>x)
+ok	v	(?<π>x)
+ok		(?<\u0061>x)
+ok	u	(?<\u0061>x)
+ok	v	(?<\u0061>x)
+ok		(?<\u{61}>x)
+ok	u	(?<\u{61}>x)
+ok	v	(?<\u{61}>x)
+ok		(?<a\u0062>x)
+ok	u	(?<a\u0062>x)
+ok	v	(?<a\u0062>x)
+ok		(?<𝒜>x)
+ok	u	(?<𝒜>x)
+ok	v	(?<𝒜>x)
+ok		(?<\uD835\uDC9C>x)
+ok	u	(?<\uD835\uDC9C>x)
+ok	v	(?<\uD835\uDC9C>x)
+ok		(?<\u{1D49C}>x)
+ok	u	(?<\u{1D49C}>x)
+ok	v	(?<\u{1D49C}>x)
+ok		(?<a\u200Cb>x)
+ok	u	(?<a\u200Cb>x)
+ok	v	(?<a\u200Cb>x)
+ok		(?<a‍b>x)
+ok	u	(?<a‍b>x)
+ok	v	(?<a‍b>x)
+ok		(?<a>x)\k<a>
+ok	u	(?<a>x)\k<a>
+ok	v	(?<a>x)\k<a>
+ok		(?<a>x)+
+ok	u	(?<a>x)+
+ok	v	(?<a>x)+
+ok		(?<a>x)(?<b>y)
+ok	u	(?<a>x)(?<b>y)
+ok	v	(?<a>x)(?<b>y)
+ok		(?<a>.)\1
+ok	u	(?<a>.)\1
+ok	v	(?<a>.)\1
+ok		(?<ab>x)\k<ab>
+ok	u	(?<ab>x)\k<ab>
+ok	v	(?<ab>x)\k<ab>
+ok		(?<日本>x)
+ok	u	(?<日本>x)
+ok	v	(?<日本>x)
+ok		\k<a>(?<a>x)
+ok	u	\k<a>(?<a>x)
+ok	v	\k<a>(?<a>x)
+ok		\k<a>|(?<a>x)
+ok	u	\k<a>|(?<a>x)
+ok	v	\k<a>|(?<a>x)
+ok		a\k<b>(?<b>c)
+ok	u	a\k<b>(?<b>c)
+ok	v	a\k<b>(?<b>c)
+invalid-group-name		(?<1>x)
+invalid-group-name	u	(?<1>x)
+invalid-group-name	v	(?<1>x)
+invalid-group-name		(?<>x)
+invalid-group-name	u	(?<>x)
+invalid-group-name	v	(?<>x)
+invalid-group-name		(?<a
+invalid-group-name	u	(?<a
+invalid-group-name	v	(?<a
+invalid-group-name		(?<a b>x)
+invalid-group-name	u	(?<a b>x)
+invalid-group-name	v	(?<a b>x)
+invalid-group-name		(?<a-b>x)
+invalid-group-name	u	(?<a-b>x)
+invalid-group-name	v	(?<a-b>x)
+invalid-group-name		(?<\u0031>x)
+invalid-group-name	u	(?<\u0031>x)
+invalid-group-name	v	(?<\u0031>x)
+invalid-group-name		(?<\u{110000}>x)
+invalid-group-name	u	(?<\u{110000}>x)
+invalid-group-name	v	(?<\u{110000}>x)
+invalid-group-name		(?<\x61>x)
+invalid-group-name	u	(?<\x61>x)
+invalid-group-name	v	(?<\x61>x)
+invalid-group-name		(?<\>x)
+invalid-group-name	u	(?<\>x)
+invalid-group-name	v	(?<\>x)
+invalid-group-name		(?<‌a>x)
+invalid-group-name	u	(?<‌a>x)
+invalid-group-name	v	(?<‌a>x)
+invalid-group-name		(?<\uD835>x)
+invalid-group-name	u	(?<\uD835>x)
+invalid-group-name	v	(?<\uD835>x)
+invalid-group-name		(?<a\uDC9C>x)
+invalid-group-name	u	(?<a\uDC9C>x)
+invalid-group-name	v	(?<a\uDC9C>x)
+invalid-group-name		(?<a.b>x)
+invalid-group-name	u	(?<a.b>x)
+invalid-group-name	v	(?<a.b>x)
+invalid-group-name		(?<\u{}>x)
+invalid-group-name	u	(?<\u{}>x)
+invalid-group-name	v	(?<\u{}>x)
+invalid-group-name		(?<\u00>x)
+invalid-group-name	u	(?<\u00>x)
+invalid-group-name	v	(?<\u00>x)
+unterminated-group		(?<a>x
+unterminated-group	u	(?<a>x
+unterminated-group	v	(?<a>x
+invalid-named-reference		\k
+invalid-named-reference	u	\k
+invalid-named-reference	v	\k
+invalid-named-reference		\ka
+invalid-named-reference	u	\ka
+invalid-named-reference	v	\ka
+invalid-named-reference		\k<
+invalid-named-reference	u	\k<
+invalid-named-reference	v	\k<
+invalid-named-reference		\k<a
+invalid-named-reference	u	\k<a
+invalid-named-reference	v	\k<a
+invalid-named-reference		\k<>
+invalid-named-reference	u	\k<>
+invalid-named-reference	v	\k<>
+invalid-named-reference		\k<1>
+invalid-named-reference	u	\k<1>
+invalid-named-reference	v	\k<1>
+invalid-named-reference		(?<a>x)\k
+invalid-named-reference	u	(?<a>x)\k
+invalid-named-reference	v	(?<a>x)\k
+invalid-named-reference		(?<a>x)\k<a
+invalid-named-reference	u	(?<a>x)\k<a
+invalid-named-reference	v	(?<a>x)\k<a
+undefined-group-name		\k<a>
+undefined-group-name	u	\k<a>
+undefined-group-name	v	\k<a>
+undefined-group-name		(?<a>x)\k<b>
+undefined-group-name	u	(?<a>x)\k<b>
+undefined-group-name	v	(?<a>x)\k<b>
+undefined-group-name		(?<a>x)\k<A>
+undefined-group-name	u	(?<a>x)\k<A>
+undefined-group-name	v	(?<a>x)\k<A>
+undefined-group-name		(?<ab>x)\k<a>
+undefined-group-name	u	(?<ab>x)\k<a>
+undefined-group-name	v	(?<ab>x)\k<a>
+ok		(?<a>x)|(?<a>y)
+ok	u	(?<a>x)|(?<a>y)
+ok	v	(?<a>x)|(?<a>y)
+ok		(?<a>x)|(?<a>y)|(?<a>z)
+ok	u	(?<a>x)|(?<a>y)|(?<a>z)
+ok	v	(?<a>x)|(?<a>y)|(?<a>z)
+ok		((?<a>x)|(?<a>y))
+ok	u	((?<a>x)|(?<a>y))
+ok	v	((?<a>x)|(?<a>y))
+ok		(?:(?<a>x)|(?<a>y))\k<a>
+ok	u	(?:(?<a>x)|(?<a>y))\k<a>
+ok	v	(?:(?<a>x)|(?<a>y))\k<a>
+ok		((?<a>x))|(?<a>y)
+ok	u	((?<a>x))|(?<a>y)
+ok	v	((?<a>x))|(?<a>y)
+ok		(?<a>x)|(?:y|(?<a>z))
+ok	u	(?<a>x)|(?:y|(?<a>z))
+ok	v	(?<a>x)|(?:y|(?<a>z))
+ok		(?<a>x)(?<b>y)|(?<b>z)(?<a>w)
+ok	u	(?<a>x)(?<b>y)|(?<b>z)(?<a>w)
+ok	v	(?<a>x)(?<b>y)|(?<b>z)(?<a>w)
+ok		(?:(?<a>x)|(?<a>y))+
+ok	u	(?:(?<a>x)|(?<a>y))+
+ok	v	(?:(?<a>x)|(?<a>y))+
+ok		(?<a>x)|(?<a>y)\k<a>
+ok	u	(?<a>x)|(?<a>y)\k<a>
+ok	v	(?<a>x)|(?<a>y)\k<a>
+duplicate-group-name		(?<a>x)(?<a>y)
+duplicate-group-name	u	(?<a>x)(?<a>y)
+duplicate-group-name	v	(?<a>x)(?<a>y)
+duplicate-group-name		(?<a>x)(?:(?<a>y))
+duplicate-group-name	u	(?<a>x)(?:(?<a>y))
+duplicate-group-name	v	(?<a>x)(?:(?<a>y))
+duplicate-group-name		(?<a>(?<a>x))
+duplicate-group-name	u	(?<a>(?<a>x))
+duplicate-group-name	v	(?<a>(?<a>x))
+duplicate-group-name		(?:(?<a>x)|y)(?<a>z)
+duplicate-group-name	u	(?:(?<a>x)|y)(?<a>z)
+duplicate-group-name	v	(?:(?<a>x)|y)(?<a>z)
+duplicate-group-name		((?<a>x)|(?<b>y))(?<b>z)
+duplicate-group-name	u	((?<a>x)|(?<b>y))(?<b>z)
+duplicate-group-name	v	((?<a>x)|(?<b>y))(?<b>z)
+duplicate-group-name		(?<a>x)*(?<a>y)
+duplicate-group-name	u	(?<a>x)*(?<a>y)
+duplicate-group-name	v	(?<a>x)*(?<a>y)
+duplicate-group-name		(?<a>x)|(?<b>y)(?<a>z)(?<a>w)
+duplicate-group-name	u	(?<a>x)|(?<b>y)(?<a>z)(?<a>w)
+duplicate-group-name	v	(?<a>x)|(?<b>y)(?<a>z)(?<a>w)
+duplicate-group-name		(?<a>x)(?=(?<a>y))
+duplicate-group-name	u	(?<a>x)(?=(?<a>y))
+duplicate-group-name	v	(?<a>x)(?=(?<a>y))
+duplicate-group-name		(?<a>x)(?<b>y)(?<a>z)
+duplicate-group-name	u	(?<a>x)(?<b>y)(?<a>z)
+duplicate-group-name	v	(?<a>x)(?<b>y)(?<a>z)
+ok		(?i:a)
+ok	u	(?i:a)
+ok	v	(?i:a)
+ok		(?m:a)
+ok	u	(?m:a)
+ok	v	(?m:a)
+ok		(?s:a)
+ok	u	(?s:a)
+ok	v	(?s:a)
+ok		(?ims:a)
+ok	u	(?ims:a)
+ok	v	(?ims:a)
+ok		(?i-m:a)
+ok	u	(?i-m:a)
+ok	v	(?i-m:a)
+ok		(?-i:a)
+ok	u	(?-i:a)
+ok	v	(?-i:a)
+ok		(?-ims:a)
+ok	u	(?-ims:a)
+ok	v	(?-ims:a)
+ok		(?im-s:a)
+ok	u	(?im-s:a)
+ok	v	(?im-s:a)
+ok		(?i-:a)
+ok	u	(?i-:a)
+ok	v	(?i-:a)
+ok		(?i:a)+
+ok	u	(?i:a)+
+ok	v	(?i:a)+
+ok		(?i:(?-i:a))
+ok	u	(?i:(?-i:a))
+ok	v	(?i:(?-i:a))
+ok		(?sm:a)
+ok	u	(?sm:a)
+ok	v	(?sm:a)
+ok		(?m-is:a)
+ok	u	(?m-is:a)
+ok	v	(?m-is:a)
+ok		(?-s:a)|b
+ok	u	(?-s:a)|b
+ok	v	(?-s:a)|b
+modifiers-repeated-flag		(?ii:a)
+modifiers-repeated-flag	u	(?ii:a)
+modifiers-repeated-flag	v	(?ii:a)
+modifiers-repeated-flag		(?imi:a)
+modifiers-repeated-flag	u	(?imi:a)
+modifiers-repeated-flag	v	(?imi:a)
+modifiers-repeated-flag		(?-ii:a)
+modifiers-repeated-flag	u	(?-ii:a)
+modifiers-repeated-flag	v	(?-ii:a)
+modifiers-repeated-flag		(?-imsi:a)
+modifiers-repeated-flag	u	(?-imsi:a)
+modifiers-repeated-flag	v	(?-imsi:a)
+modifiers-repeated-flag		(?ii-:a)
+modifiers-repeated-flag	u	(?ii-:a)
+modifiers-repeated-flag	v	(?ii-:a)
+modifiers-repeated-flag		(?mm-:a)
+modifiers-repeated-flag	u	(?mm-:a)
+modifiers-repeated-flag	v	(?mm-:a)
+modifiers-repeated-flag		(?-ss:a)
+modifiers-repeated-flag	u	(?-ss:a)
+modifiers-repeated-flag	v	(?-ss:a)
+modifiers-repeated-flag		(?imsi-:a)
+modifiers-repeated-flag	u	(?imsi-:a)
+modifiers-repeated-flag	v	(?imsi-:a)
+modifiers-add-and-remove		(?i-i:a)
+modifiers-add-and-remove	u	(?i-i:a)
+modifiers-add-and-remove	v	(?i-i:a)
+modifiers-add-and-remove		(?ims-m:a)
+modifiers-add-and-remove	u	(?ims-m:a)
+modifiers-add-and-remove	v	(?ims-m:a)
+modifiers-add-and-remove		(?m-ims:a)
+modifiers-add-and-remove	u	(?m-ims:a)
+modifiers-add-and-remove	v	(?m-ims:a)
+modifiers-add-and-remove		(?s-s:a)
+modifiers-add-and-remove	u	(?s-s:a)
+modifiers-add-and-remove	v	(?s-s:a)
+modifiers-add-and-remove		(?m-m:a)
+modifiers-add-and-remove	u	(?m-m:a)
+modifiers-add-and-remove	v	(?m-m:a)
+modifiers-empty		(?-:a)
+modifiers-empty	u	(?-:a)
+modifiers-empty	v	(?-:a)
+invalid-group		(?i-)
+invalid-group	u	(?i-)
+invalid-group	v	(?i-)
+invalid-group		(?-s)
+invalid-group	u	(?-s)
+invalid-group	v	(?-s)
+invalid-group		(?ms-i)
+invalid-group	u	(?ms-i)
+invalid-group	v	(?ms-i)
+invalid-group		(?i)
+invalid-group	u	(?i)
+invalid-group	v	(?i)
+invalid-group		(?I:a)
+invalid-group	u	(?I:a)
+invalid-group	v	(?I:a)
+invalid-group		(?d:a)
+invalid-group	u	(?d:a)
+invalid-group	v	(?d:a)
+invalid-group		(?g:a)
+invalid-group	u	(?g:a)
+invalid-group	v	(?g:a)
+invalid-group		(?u:a)
+invalid-group	u	(?u:a)
+invalid-group	v	(?u:a)
+invalid-group		(?y:a)
+invalid-group	u	(?y:a)
+invalid-group	v	(?y:a)
+invalid-group		(?-1:a)
+invalid-group	u	(?-1:a)
+invalid-group	v	(?-1:a)
+invalid-group		(?1-:a)
+invalid-group	u	(?1-:a)
+invalid-group	v	(?1-:a)
+invalid-group		(?i-1:a)
+invalid-group	u	(?i-1:a)
+invalid-group	v	(?i-1:a)
+invalid-group		(?\u0069:a)
+invalid-group	u	(?\u0069:a)
+invalid-group	v	(?\u0069:a)
+invalid-group		(?iͥ:a)
+invalid-group	u	(?iͥ:a)
+invalid-group	v	(?iͥ:a)
+invalid-group		(?s‍:a)
+invalid-group	u	(?s‍:a)
+invalid-group	v	(?s‍:a)
+invalid-group		(?-I:a)
+invalid-group	u	(?-I:a)
+invalid-group	v	(?-I:a)
+invalid-group		(?İ-:a)
+invalid-group	u	(?İ-:a)
+invalid-group	v	(?İ-:a)
+invalid-group		(?ſ-:a)
+invalid-group	u	(?ſ-:a)
+invalid-group	v	(?ſ-:a)
+invalid-group		(?-i-m:a)
+invalid-group	u	(?-i-m:a)
+invalid-group	v	(?-i-m:a)
+invalid-group		(?-Q:a)
+invalid-group	u	(?-Q:a)
+invalid-group	v	(?-Q:a)
+invalid-group		(?Q-:a)
+invalid-group	u	(?Q-:a)
+invalid-group	v	(?Q-:a)
+invalid-group		(?\u{0073}-s:a)
+invalid-group	u	(?\u{0073}-s:a)
+invalid-group	v	(?\u{0073}-s:a)
+invalid-group		(?s-\u{0073}:a)
+invalid-group	u	(?s-\u{0073}:a)
+invalid-group	v	(?s-\u{0073}:a)
+invalid-group		(?M-:a)
+invalid-group	u	(?M-:a)
+invalid-group	v	(?M-:a)
+invalid-group		(?-S:a)
+invalid-group	u	(?-S:a)
+invalid-group	v	(?-S:a)
+invalid-group		(?s‌-:a)
+invalid-group	u	(?s‌-:a)
+invalid-group	v	(?s‌-:a)
+invalid-group		(?s﻿:a)
+invalid-group	u	(?s﻿:a)
+invalid-group	v	(?s﻿:a)
+invalid-group		(?s‎:a)
+invalid-group	u	(?s‎:a)
+invalid-group	v	(?s‎:a)
+invalid-group		(?-d:a)
+invalid-group	u	(?-d:a)
+invalid-group	v	(?-d:a)
+invalid-group		(?-g:a)
+invalid-group	u	(?-g:a)
+invalid-group	v	(?-g:a)
+invalid-group		(?-u:a)
+invalid-group	u	(?-u:a)
+invalid-group	v	(?-u:a)
+invalid-group		(?-y:a)
+invalid-group	u	(?-y:a)
+invalid-group	v	(?-y:a)
+invalid-group		(?i-ms
+invalid-group	u	(?i-ms
+invalid-group	v	(?i-ms
+ok	v	[a&&b]
+ok	v	[\w&&\d]
+ok	v	[[a][b]]
+ok	v	[[a]--[b]]
+ok	v	[[a]&&[b]]
+ok	v	[a&&b&&c]
+ok	v	[a--b--c]
+ok	v	[a&b]
+ok	v	[a-b&c]
+ok	v	[a[]]
+ok	v	[[[a]]]
+ok	v	[^[^a]]
+ok	v	[\x00-\x10]
+ok	v	[\u{1F600}-\u{1F602}]
+ok	v	[\p{L}--\p{Lu}]
+ok	v	[\d&&[0-5]]
+ok	v	[[a-z]--[aeiou]]
+ok	v	[a-z[0-9]]
+ok	v	[[]]
+ok	v	[^[]]
+mixed-class-set-operators	v	[a&&b--c]
+mixed-class-set-operators	v	[ab&&c]
+mixed-class-set-operators	v	[a&&bc]
+mixed-class-set-operators	v	[a--b&&c]
+mixed-class-set-operators	v	[a--bc]
+mixed-class-set-operators	v	[a&&b[c]]
+mixed-class-set-operators	v	[[a]&&[b]--[c]]
+mixed-class-set-operators	v	[a&&[b]c]
+invalid-class-set-operation	v	[a-z&&b]
+invalid-class-set-operation	v	[a&&b-z]
+invalid-class-set-operation	v	[a-z--b]
+invalid-class-set-operation	v	[&&a]
+invalid-class-set-operation	v	[a&&]
+invalid-class-set-operation	v	[a&&&b]
+invalid-class-set-operation	v	[a--]
+invalid-class-set-operation	v	[a----b]
+invalid-class-set-operation	v	[a&&&&b]
+invalid-class-set-operation	v	[a-\q{b}]
+invalid-class-set-operation	v	[a-[b]]
+invalid-class-set-operation	v	[[a]--]
+invalid-class-set-operation	v	[--]
+class-range-out-of-order	u	[\u{1F602}-\u{1F600}]
+class-range-out-of-order	v	[\u{1F602}-\u{1F600}]
+unterminated-class	v	[[[a]]
+unterminated-class	v	[a&&b
+invalid-class-set-character	v	[##]
+invalid-class-set-character	v	[$$]
+invalid-class-set-character	v	[%%]
+invalid-class-set-character	v	[**]
+invalid-class-set-character	v	[++]
+invalid-class-set-character	v	[,,]
+invalid-class-set-character	v	[..]
+invalid-class-set-character	v	[::]
+invalid-class-set-character	v	[;;]
+invalid-class-set-character	v	[<<]
+invalid-class-set-character	v	[==]
+invalid-class-set-character	v	[>>]
+invalid-class-set-character	v	[??]
+invalid-class-set-character	v	[@@]
+invalid-class-set-character	v	[a^^]
+invalid-class-set-character	v	[``]
+invalid-class-set-character	v	[~~]
+invalid-class-set-character	v	[}]
+invalid-class-set-character	v	[\d-a]
+invalid-class-set-character	v	[a!!b]
+invalid-class-set-character	v	[a||b]
+ok	v	[\(]
+ok	v	[\)]
+ok	v	[\{]
+ok	v	[\}]
+ok	v	[\/]
+ok	v	[\|]
+ok	v	[\[]
+ok	v	[\*]
+ok	v	[\+]
+ok	v	[\?]
+ok	v	[a!]
+ok	v	[&]
+ok	v	[!]
+ok	v	[a&&\&]
+invalid-escape	v	[\q]
+invalid-unicode-escape	v	[\u{110000}]
+invalid-escape	v	\q{a}
+ok	v	[\q{}]
+ok	v	[\q{a|bc|}]
+ok	v	[\q{abc}]
+ok	v	[^\q{a}]
+ok	v	[^\q{a|b}]
+ok	v	[\q{\}}]
+ok	v	[^[a]--\q{ab}]
+ok	v	[^\q{ab}&&a]
+ok	v	[^\p{RGI_Emoji}&&a]
+ok	v	[\p{RGI_Emoji}--\q{x}]
+ok	v	[\q{abc|d}a-z]
+ok	v	[\q{\u{1F600}\u{1F601}}]
+ok	v	[^\q{\u{1F600}}]
+negated-may-contain-strings	v	[^\q{ab}]
+negated-may-contain-strings	v	[^\q{}]
+negated-may-contain-strings	v	[^\q{a|}]
+negated-may-contain-strings	v	[^[\q{ab}]]
+negated-may-contain-strings	v	[[^\q{ab}]]
+negated-may-contain-strings	v	[^\q{ab}--a]
+negated-may-contain-strings	v	[^\q{ab}&&\q{cd}]
+negated-may-contain-strings	v	[^a\q{bc}]
+negated-may-contain-strings	v	[^\p{RGI_Emoji}--a]
+negated-may-contain-strings	v	[^[\p{RGI_Emoji}]]
+invalid-class-set-character	v	[\q{a&&b}]
+invalid-class-set-character	v	[\q{a-b}]
+invalid-class-set-character	v	[\q{a(}]
+invalid-class-set-character	v	[\q{a]
+invalid-class-set-character	v	[\q{[}]
+unterminated-class	v	[\q{a}
+unterminated-class	v	[\q{a
+ok	g	a
+ok	i	a
+ok	m	^a$
+ok	s	a.b
+ok	y	a
+ok	gimsy	a
+ok	gu	\u{61}
+ok	iu	a
+ok	yu	a
+ok	d	a
+ok	dg	a
+ok	du	a
+ok	d	(?<a>x)
+unterminated-group	d	(
+ok	gv	a
+ok	dv	a
+invalid-flags	gg	a
+invalid-flags	uv	a
+invalid-flags	x	a
+invalid-flags	G	a
+invalid-flags	ii	a
+invalid-flags	gimsuyy	a
+invalid-flags	vu	a
+invalid-flags	dd	a
+invalid-flags	uv	(
+nothing-to-repeat	i	*
+lone-bracket	gm	]
+invalid-escape	iu	\a
+ok	gi	(?<a>x)
+ok	ms	(?<=a)
+ok	g	(?i:a)

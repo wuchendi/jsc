@@ -622,3 +622,235 @@ fn global_object_by_run_time_key_opens_the_gates() {
         same(src, expected);
     }
 }
+
+/// Programs that cannot create a `RegExp` carry none of the engine: no
+/// `RegExp` builtin body, no engine helper, no regexp data and none of the
+/// engine's strings (design/regexp.md §3.8). A literal, the `RegExp` global
+/// or the global object brings it in, and those programs run.
+#[test]
+fn programs_without_regexp_drop_the_engine() {
+    let engine_texts = [
+        "Invalid regular expression: /",
+        "Invalid flags supplied to RegExp constructor '",
+        "Method RegExp.prototype.",
+    ];
+    let plain = compile_with("console.log('hi')", options(false)).expect("compiles");
+    for text in engine_texts {
+        assert!(!carries(&plain, text), "plain program carries `{text}`");
+    }
+    for src in [
+        "console.log(/a/.test('a'))",
+        "console.log(new RegExp('a').test('a'))",
+        "console.log(typeof globalThis.RegExp)",
+        "console.log('xa'.search('a'))",
+        "console.log('xa'.match('a').index)",
+        "console.log([...'aa'.matchAll('a')].length)",
+    ] {
+        let wasm = compile_with(src, options(false)).expect("compiles");
+        assert!(
+            carries(&wasm, engine_texts[0]),
+            "`{src}` lacks the engine strings"
+        );
+        assert!(
+            plain.len() + 20_000 < wasm.len(),
+            "`{src}`: {} vs {}",
+            plain.len(),
+            wasm.len()
+        );
+    }
+    same("/a(b)?/.exec('xab')[1]", "b");
+    same("new RegExp('a', 'g').flags", "g");
+    same("String(globalThis.RegExp('x+', 'y'))", "/x+/y");
+    same("'a.b'.search('.') + 'x'.match('x').index", "0");
+    // `replace` / `replaceAll` / `split` with primitive arguments run the
+    // string algorithms: no `RegExp` is created, so the gate stays closed.
+    let strings =
+        "console.log('ab'.replace('a', 'b') + 'ab'.replaceAll('b', 'c') + 'a,b'.split(','))";
+    let strings_wasm = compile_with(strings, options(false)).expect("compiles");
+    for text in engine_texts {
+        assert!(
+            !carries(&strings_wasm, text),
+            "`{strings}` carries `{text}`"
+        );
+    }
+    // Naming a `test` / `exec` method elsewhere keeps no `RegExp` body: the
+    // holder rule keys them on `%RegExp.prototype%` being held. The calls go
+    // through a parameter so they stay dynamic; the program must not name
+    // `globalThis`, which holds the global object and so opens the gate.
+    let methods = "function call(p) { return p.test() + p.exec() } \
+                   console.log(call({ test() { return 1 }, exec() { return 2 } }))";
+    let held_wasm = compile_with(methods, options(false)).expect("compiles");
+    for text in engine_texts {
+        assert!(!carries(&held_wasm, text), "`{methods}` carries `{text}`");
+    }
+    let (held, named) = (
+        held_wasm.len(),
+        size(&format!("{methods}; console.log(typeof RegExp)"), false),
+    );
+    assert!(
+        held + 20_000 < named,
+        "the holder rule keeps the engine out: {held} vs {named}"
+    );
+    same(
+        "const o = { test() { return 1 }, exec() { return 2 } }; o.test() + o.exec()",
+        "3",
+    );
+}
+
+/// The Unicode property tables (passive segments 1-3: `GC`, `SC`, `SCX`,
+/// `BINARY`, `EMOJI_STRINGS`, `NAMES`) ship only with the engine: a program
+/// that cannot create a `RegExp` carries none of them; a program whose
+/// engine can compile a pattern with `\p` / `\P` or the `v` flag does
+/// (design/regexp.md §3.8, Q6 (a); DESIGN.md §6.4), and property programs
+/// run on them.
+#[test]
+fn regexp_tables_ship_with_the_engine() {
+    let plain = compile_with("console.log('hi')", options(false)).expect("compiles");
+    let strings =
+        compile_with("console.log('ab'.replace('a', 'b'))", options(false)).expect("compiles");
+    for text in TABLE_TEXTS {
+        assert!(!carries(&plain, text), "plain program carries `{text}`");
+        assert!(!carries(&strings, text), "string program carries `{text}`");
+    }
+    for src in [
+        r"console.log(/\p{Lu}/u.test('A'))",
+        r"console.log(/\p{RGI_Emoji}/v.test('a'))",
+        "console.log(new RegExp('a').test('a'))",
+    ] {
+        let wasm = compile_with(src, options(false)).expect("compiles");
+        for text in TABLE_TEXTS {
+            assert!(carries(&wasm, text), "`{src}` lacks `{text}`");
+        }
+        assert!(
+            plain.len() + 60_000 < wasm.len(),
+            "`{src}` carries the tables: {} vs {}",
+            plain.len(),
+            wasm.len()
+        );
+    }
+    same(r"/^\p{Lu}\p{scx=Grek}$/u.test('Aα')", "true");
+    same(r"/^[\p{RGI_Emoji}--\q{x}]$/v.test('\u{1F600}')", "true");
+}
+
+/// Bytes of `NAMES` (a property name, a property of strings).
+const TABLE_TEXTS: [&str; 2] = ["Script_Extensions", "RGI_Emoji_ZWJ_Sequence"];
+
+/// The property tables and their loaders ship only when the program can
+/// need them (DESIGN.md §6.4): a literal with `\p` / `\P` or the `v` flag,
+/// or a pattern that is not a literal's reaching the compiler — the `RegExp`
+/// constructor (by name, or as a literal's `constructor`), `RegExpCreate`
+/// (`match` / `matchAll` / `search`), or `@@split`'s species construction
+/// over the `source` / `flags` of any receiver. A program whose patterns are
+/// all table-free literals carries none of the table bytes (≥ 60 KB less)
+/// and runs, `i` and named groups included (the fold segment stays).
+#[test]
+fn regexp_property_tables_only_when_needed() {
+    let lean = compile_with("console.log(/a/.test('a'))", options(false)).expect("compiles");
+    for text in TABLE_TEXTS {
+        assert!(!carries(&lean, text), "`/a/` program carries `{text}`");
+    }
+    for (src, expected) in [
+        ("/a/.test('a')", "true"),
+        (r"/^(?<x>[a-z]+)\s\k<x>$/iu.test('Ab aB')", "true"),
+        (r"/\u{1F600}|\w/u.exec('x')[0]", "x"),
+        ("'a-b'.replace(/-/g, '+')", "a+b"),
+    ] {
+        same(src, expected);
+        let wasm = compile_with(&format!("console.log({src})"), options(false)).expect("compiles");
+        for text in TABLE_TEXTS {
+            assert!(!carries(&wasm, text), "`{src}` carries `{text}`");
+        }
+    }
+    // (completion source for `same`, printing program, expected output)
+    for (src, printed, expected) in [
+        (
+            r"/\p{L}/u.test('a')",
+            r"console.log(/\p{L}/u.test('a'))",
+            "true",
+        ),
+        (
+            r"/\P{L}/u.test('a')",
+            r"console.log(/\P{L}/u.test('a'))",
+            "false",
+        ),
+        (
+            "/[a--b]/v.test('a')",
+            "console.log(/[a--b]/v.test('a'))",
+            "true",
+        ),
+        (
+            r#"new RegExp("\\p{L}", "u").test("a")"#,
+            r#"console.log(new RegExp("\\p{L}", "u").test("a"))"#,
+            "true",
+        ),
+        (
+            r#"const s = ["\\p{", "L}"].join(""); "a".search(new RegExp(s, "u"))"#,
+            r#"const s = ["\\p{", "L}"].join(""); console.log("a".search(new RegExp(s, "u")))"#,
+            "0",
+        ),
+        (
+            r#"/a/.constructor("\\p{L}", "u").test("b")"#,
+            r#"console.log(/a/.constructor("\\p{L}", "u").test("b"))"#,
+            "true",
+        ),
+        (
+            r#""ab".split({ __proto__: /x/, source: "\\p{L}", flags: "u" }).length"#,
+            r#"console.log("ab".split({ __proto__: /x/, source: "\\p{L}", flags: "u" }).length)"#,
+            "3",
+        ),
+    ] {
+        same(src, expected);
+        let wasm = compile_with(printed, options(false)).expect("compiles");
+        for text in TABLE_TEXTS {
+            assert!(carries(&wasm, text), "`{src}` lacks `{text}`");
+        }
+        assert!(
+            lean.len() + 60_000 < wasm.len(),
+            "`{src}` carries the tables: {} vs {}",
+            lean.len(),
+            wasm.len()
+        );
+    }
+}
+
+/// A run-time member key leaves the module whole, and opens the `RegExp`
+/// gate with it: `"xa"[k]("a")` can reach `String.prototype.search`, which
+/// runs the real engine (design/regexp.md §3.8); so does reflection under a
+/// run-time key (`Object.getOwnPropertyDescriptor`, `Reflect.get`). A key
+/// that is never a string (a number literal, `i | 0`) opens neither.
+#[test]
+fn dynamic_member_key_opens_the_regexp_gate() {
+    let engine = "Invalid regular expression: /";
+    let src = r#"let k = "sea" + "rch"; console.log("xa"[k]("a"))"#;
+    let wasm = compile_with(src, options(false)).expect("compiles");
+    assert!(carries(&wasm, engine), "`{src}` lacks the engine strings");
+    same(r#"let k = "sea" + "rch"; "xa"[k]("a")"#, "1");
+    // Reflection that hands out a property chosen by a run-time key leaves
+    // the module whole too, and opens the gate with it.
+    for (src, expected) in [
+        (
+            r#"const d = Object.getOwnPropertyDescriptor(String.prototype, "sea" + "rch");
+               d.value.call("xa", "a")"#,
+            "1",
+        ),
+        (
+            r#"Reflect.get(String.prototype, "sea" + "rch").call("xa", "a")"#,
+            "1",
+        ),
+    ] {
+        same(src, expected);
+    }
+    for src in [
+        r#"const d = Object.getOwnPropertyDescriptor(String.prototype, "sea" + "rch"); console.log(d.value.call("xa", "a"))"#,
+        r#"console.log(Reflect.get(String.prototype, "sea" + "rch").call("xa", "a"))"#,
+    ] {
+        let wasm = compile_with(src, options(false)).expect("compiles");
+        assert!(carries(&wasm, engine), "`{src}` lacks the engine strings");
+    }
+    let indexed = "const arr = [1, 2]; let i = 1; console.log(arr[0] + arr[i | 0])";
+    let indexed_wasm = compile_with(indexed, options(false)).expect("compiles");
+    assert!(
+        !carries(&indexed_wasm, engine),
+        "`{indexed}` carries the engine strings"
+    );
+}

@@ -15,6 +15,14 @@
 //!   internal ones), and every callable intrinsic so installed or on the
 //!   prototype chain of a kept one.
 //!
+//! The builtins installed on `%RegExp%`, `%RegExp.prototype%` and
+//! `%RegExpStringIteratorPrototype%` follow the holder rule
+//! (design/regexp.md §3.8): their entries count (by key, symbol or
+//! accessor) only once the holder itself is held — the global `RegExp` is
+//! looked up, a kept body names the holder (literal lowering, `RegExpAlloc`,
+//! `[@@matchAll]`'s iterator), or the program is left whole — so a program
+//! that cannot create a `RegExp` keeps no engine code (DESIGN.md §6.4).
+//!
 //! In a program that cannot reach binary data (`Helpers::has_binary` false)
 //! none of these realm rules applies to a binary-data builtin or to an entry
 //! of, or naming, a binary-data constructor or prototype ([`Entry::is_binary`]):
@@ -41,7 +49,7 @@ use wasmparser::{BinaryReader, FunctionBody, Operator};
 
 use super::realm::{self, Builtin, Entry, Intrinsic, Key, Value};
 use super::roots::{classify_is_numeric, never_string};
-use super::{Helpers, IMPORT_FUNC_COUNT, IrNode, StrOffsets};
+use super::{Helpers, IMPORT_FUNC_COUNT, IrNode, ObjectBuiltinOp, PropKey, StrOffsets};
 use crate::ir::KEY_SECOND;
 
 /// What the emission of one body (or one family of bodies) used.
@@ -92,7 +100,8 @@ pub(super) fn note_intrinsic(intrinsic: Intrinsic) {
 }
 
 /// Record the conversion of the run-time value `key` to a property key,
-/// unless inside [`quiet`].
+/// unless inside [`quiet`]. Every call site is mirrored, at IR level, by
+/// [`dynamic_key`]: a new site must be added there too.
 pub(super) fn note_key(key: &IrNode) {
     if QUIET.get() == 0 && !constant_key(key) {
         USES.with_borrow_mut(|uses| uses.dynamic_key = true);
@@ -102,7 +111,8 @@ pub(super) fn note_key(key: &IrNode) {
 /// Record that the runtime body being emitted returns, or changes the
 /// attributes of, a property its caller picks by a run-time key: a
 /// descriptor read, a `defineProperty`, the property list of
-/// `JSON.stringify`.
+/// `JSON.stringify`. Every call site is mirrored, at IR level, by
+/// [`runtime_key`]: a new site must be added there too.
 pub(super) fn note_runtime_key() {
     USES.with_borrow_mut(|uses| uses.runtime_key = true);
 }
@@ -114,7 +124,8 @@ pub(super) fn note_runtime_key() {
 /// keys and no builtin is enumerable, but a proxy's `ownKeys` and
 /// `getOwnPropertyDescriptor` traps can list any key of its target as
 /// enumerable, whose value the `[[Get]]` then forwards: a use only while the
-/// program can hold a proxy (DESIGN.md §6.11).
+/// program can hold a proxy (DESIGN.md §6.11). Every call site is mirrored,
+/// at IR level, by [`runtime_key`]: a new site must be added there too.
 pub(super) fn note_listed_values(helpers: Helpers<'_>) {
     if helpers.proxies() {
         note_runtime_key();
@@ -125,6 +136,96 @@ pub(super) fn note_listed_values(helpers: Helpers<'_>) {
 /// record.
 pub(super) fn constant_key(node: &IrNode) -> bool {
     matches!(node, IrNode::Str(_)) || classify_is_numeric(node) || never_string(node)
+}
+
+/// Whether the emission of the user node `node` converts a key that is not a
+/// [`constant_key`] ([`note_key`]), which leaves the program whole: a
+/// computed member read, write, compound assignment, method call, `super`
+/// member, `in`, `delete`, object-literal or class entry, or an explicit
+/// `ToPropertyKey`. Compile-time gates that must open whenever the realm can
+/// be reached by a name no body mentions share it (design/regexp.md §3.8).
+/// Outside emission it assumes `BigInt`s reachable, so it is never narrower
+/// than the record made at emission.
+pub(super) fn dynamic_key(node: &IrNode) -> bool {
+    let entries = |entries: &[(PropKey, IrNode)]| {
+        entries.iter().any(|(key, _)| match key {
+            PropKey::Computed(key) | PropKey::HiddenComputed(key) => !constant_key(key),
+            _ => false,
+        })
+    };
+    match node {
+        IrNode::Index { index: key, .. }
+        | IrNode::IndexSet { index: key, .. }
+        | IrNode::IndexOpSet { index: key, .. }
+        | IrNode::MethodCallUser { key, .. }
+        | IrNode::SuperGet { key, .. }
+        | IrNode::SuperSet { key, .. }
+        | IrNode::ObjectHas { key, .. }
+        | IrNode::ObjectDelete { key, .. }
+        | IrNode::ToPropertyKey(key) => !constant_key(key),
+        IrNode::Object { entries: e, .. } | IrNode::DefineProps { entries: e, .. } => entries(e),
+        _ => false,
+    }
+}
+
+/// The realm keys of the builtins whose bodies call [`note_runtime_key`]
+/// whatever the gates: `Object.defineProperty`, `defineProperties` and
+/// `create` (both through `ObjectDefineProperties`),
+/// `getOwnPropertyDescriptor(s)`, `__lookupGetter__` / `__lookupSetter__`,
+/// and `JSON.stringify` (its builtin calls `__json_rep`).
+const RUNTIME_KEY_NAMES: [&str; 8] = [
+    "defineProperty",
+    "defineProperties",
+    "create",
+    "getOwnPropertyDescriptor",
+    "getOwnPropertyDescriptors",
+    "__lookupGetter__",
+    "__lookupSetter__",
+    "stringify",
+];
+
+/// The realm keys of the `Reflect` functions that call [`note_runtime_key`]
+/// (only while `%Reflect%` can be held: otherwise their bodies are stubs).
+const REFLECT_RUNTIME_KEY_NAMES: [&str; 3] = ["defineProperty", "get", "getOwnPropertyDescriptor"];
+
+/// The realm keys of the builtins that call [`note_listed_values`] (a use
+/// only while the program can hold a proxy): `JSON.parse`, `Object.assign`.
+const LISTED_VALUES_NAMES: [&str; 2] = ["parse", "assign"];
+
+/// Whether the user node `node` can keep a body that calls
+/// [`note_runtime_key`] or [`note_listed_values`], which leaves the program
+/// whole: it names the realm key of such a builtin (a member or property key
+/// or a string; a builtin of those reachable no other way, as no runtime
+/// body names one), or lowers to such code (`JSON.stringify`'s
+/// `__json_rep`; with proxies, the inline `Object.values` / `entries`,
+/// `CopyDataProperties`'s `__copy_data`, the inline `JSON.parse`). A guarded
+/// builtin call ([`IrNode::ProtoGuard`], e.g. `Reflect.get(o, k)`, which
+/// lowers so for `get`'s `Map` fast path) holds its method name as text, not
+/// as an [`IrNode::Str`]: it names its key unless it is a
+/// [`constant_key_call`]. `reflect` and `proxies` are the program's
+/// `Reflect` and `Proxy` gates. A sound superset of the shaker's record: it
+/// ignores the unkept-builtin exemption, and the constant-key-callee one
+/// outside a guarded call (design/regexp.md §3.8).
+pub(super) fn runtime_key(node: &IrNode, reflect: bool, proxies: bool) -> bool {
+    let named = |is: &dyn Fn(&str) -> bool| {
+        RUNTIME_KEY_NAMES.iter().any(|name| is(name))
+            || (reflect && REFLECT_RUNTIME_KEY_NAMES.iter().any(|name| is(name)))
+            || (proxies && LISTED_VALUES_NAMES.iter().any(|name| is(name)))
+    };
+    match node {
+        IrNode::Str(s) => named(&|name| s == name),
+        IrNode::ProtoGuard { key, args, .. } => {
+            !constant_key_call(key.as_str(), args) && named(&|name| key == name)
+        }
+        IrNode::JsonStringify { .. } => true,
+        IrNode::ObjectBuiltin {
+            op: ObjectBuiltinOp::Values | ObjectBuiltinOp::Entries,
+            ..
+        }
+        | IrNode::CopyDataProperties { .. }
+        | IrNode::JsonParse { .. } => proxies,
+        _ => false,
+    }
 }
 
 /// Whether `o.method(args)` is a constant-key call: `method` is one of
@@ -342,6 +443,15 @@ pub(super) fn shake(
     // Without binary data no binary realm entry or builtin is a root.
     let binary = helpers.has_binary();
     let live = |entry: &Entry| binary || !entry.is_binary();
+    // The holder rule's entries (design/regexp.md §3.8).
+    let held = |entry: &Entry| {
+        matches!(
+            entry.intrinsic,
+            Intrinsic::RegExp
+                | Intrinsic::RegExpPrototype
+                | Intrinsic::RegExpStringIteratorPrototype
+        )
+    };
     let mut shaker = Shaker {
         bodies,
         uses,
@@ -358,21 +468,22 @@ pub(super) fn shake(
     for function in [settlers, settlers + 1, helpers.start()] {
         shaker.keep(function);
     }
-    // The builtins no string key installs.
+    // The builtins no string key installs (the `RegExp` ones all live on a
+    // holder, below).
     for builtin in Builtin::ALL {
         let named = registry
             .iter()
             .any(|entry| matches!(entry.key, Key::Str(_)) && entry.value == Value::Method(builtin))
             || realm::intrinsics().any(|intrinsic| intrinsic.call() == Some(builtin));
-        if !named && (binary || !builtin.is_binary()) {
+        if !named && (binary || !builtin.is_binary()) && !builtin.is_regexp() {
             shaker.keep_builtin(builtin);
         }
     }
+    let unconditional = |entry: &Entry| {
+        matches!(entry.key, Key::Symbol(_)) || matches!(entry.value, Value::Accessor { .. })
+    };
     for entry in &registry {
-        if live(entry)
-            && (matches!(entry.key, Key::Symbol(_))
-                || matches!(entry.value, Value::Accessor { .. }))
-        {
+        if live(entry) && !held(entry) && unconditional(entry) {
             shaker.obtain_value(entry.value);
         }
     }
@@ -380,11 +491,23 @@ pub(super) fn shake(
     loop {
         shaker.drain();
         for entry in &registry {
+            if !live(entry) {
+                continue;
+            }
+            // A holder's entries count once the holder is held.
+            if held(entry) {
+                if !shaker.intrinsics.contains(&entry.intrinsic) {
+                    continue;
+                }
+                if unconditional(entry) {
+                    shaker.obtain_value(entry.value);
+                    continue;
+                }
+            }
             let Key::Str(key) = entry.key else { continue };
-            if live(entry)
-                && strings
-                    .peek(key)
-                    .is_some_and(|offset| shaker.strings.contains(&offset))
+            if strings
+                .peek(key)
+                .is_some_and(|offset| shaker.strings.contains(&offset))
             {
                 shaker.obtain_value(entry.value);
             }

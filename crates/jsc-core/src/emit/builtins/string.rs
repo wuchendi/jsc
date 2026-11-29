@@ -23,8 +23,9 @@ enum Coerce {
     Number,
 }
 
-/// The coercions of `op`'s first two arguments (`concat`, `matchAll`,
-/// `replace` and `replaceAll` coerce in their own bodies).
+/// The coercions of `op`'s first two arguments (`concat`, `match`,
+/// `matchAll`, `search`, `replace` and `replaceAll` coerce in their own
+/// bodies).
 fn coercions(op: StringOp) -> [Coerce; 2] {
     match op {
         StringOp::IndexOf
@@ -44,7 +45,7 @@ fn coercions(op: StringOp) -> [Coerce; 2] {
         | StringOp::PadEnd => [Coerce::Number, Coerce::None],
         StringOp::Split => [Coerce::OptString, Coerce::Number],
         StringOp::LocaleCompare => [Coerce::String, Coerce::None],
-        StringOp::Normalize | StringOp::Search | StringOp::Match => {
+        StringOp::Normalize => {
             [Coerce::OptString, Coerce::None]
         }
         StringOp::ToUpperCase
@@ -55,6 +56,8 @@ fn coercions(op: StringOp) -> [Coerce; 2] {
         | StringOp::TrimStart
         | StringOp::TrimEnd
         | StringOp::Concat
+        | StringOp::Search
+        | StringOp::Match
         | StringOp::MatchAll
         | StringOp::Replace
         | StringOp::ReplaceAll
@@ -202,22 +205,6 @@ const NOT_STRING_VALUE_OF: CalleeErrorText<'static> = [
     "TypeError: String.prototype.valueOf requires that 'this' be a String",
 ];
 
-/// The `TypeError` of `search` / `match` with a pattern holding `RegExp` syntax.
-const SEARCH_REGEXP: CalleeErrorText<'static> = [
-    "String.prototype.search does not support RegExp patterns yet",
-    "TypeError: String.prototype.search does not support RegExp patterns yet",
-];
-const MATCH_REGEXP: CalleeErrorText<'static> = [
-    "String.prototype.match does not support RegExp patterns yet",
-    "TypeError: String.prototype.match does not support RegExp patterns yet",
-];
-
-/// The `TypeError` of `matchAll`, whose result is a `RegExp` string iterator.
-const MATCH_ALL_REGEXP: CalleeErrorText<'static> = [
-    "String.prototype.matchAll needs RegExp, which is not supported yet",
-    "TypeError: String.prototype.matchAll needs RegExp, which is not supported yet",
-];
-
 /// The `TypeError` of `includes` / `startsWith` / `endsWith` with an
 /// `IsRegExp` argument.
 const REGEXP_INCLUDES: CalleeErrorText<'static> = [
@@ -302,9 +289,6 @@ const STRING_LENGTH: [&str; 2] = ["Invalid string length", "RangeError: Invalid 
 /// units (`2^29 - 24`, as V8).
 pub(in crate::emit) const MAX_STRING_LENGTH: f64 = 536_870_888.0;
 
-/// The own keys of a `match` result besides its element.
-const MATCH_KEYS: [&str; 3] = ["index", "input", "groups"];
-
 /// `StrWhiteSpaceChar` (`WhiteSpace` ∪ `LineTerminator`) as inclusive
 /// code-unit ranges: the set `trim` / `trimStart` / `trimEnd` strip.
 const WHITESPACE: [(i32, i32); 10] = [
@@ -320,19 +304,12 @@ const WHITESPACE: [(i32, i32); 10] = [
     (0xFEFF, 0xFEFF),
 ];
 
-/// The units of `RegExp` pattern syntax: a `search` / `match` string pattern
-/// holding one needs the absent `RegExp`; one without matches its own text.
-const REGEXP_SYNTAX: &[u8] = b"\\^$.*+?()[]{}|";
-
 /// The static strings of this family.
 pub(super) fn strings() -> impl Iterator<Item = &'static str> {
     OPS.into_iter()
         .flat_map(nullish_text)
         .chain(NOT_STRING_TO_STRING)
         .chain(NOT_STRING_VALUE_OF)
-        .chain(SEARCH_REGEXP)
-        .chain(MATCH_REGEXP)
-        .chain(MATCH_ALL_REGEXP)
         .chain(REGEXP_INCLUDES)
         .chain(REGEXP_STARTS_WITH)
         .chain(REGEXP_ENDS_WITH)
@@ -345,7 +322,6 @@ pub(super) fn strings() -> impl Iterator<Item = &'static str> {
         .chain(NULLISH_TO_OBJECT)
         .chain(REPEAT_COUNT)
         .chain(STRING_LENGTH)
-        .chain(MATCH_KEYS)
         .chain(["", " ", "raw"])
 }
 
@@ -379,8 +355,9 @@ pub(super) fn emit_this_value(
 /// The generic `String.prototype.<op>(a0, a1)`: `ToString(this)` (a
 /// `null`/`undefined` receiver throws), the argument coercions of
 /// [`coercions`] in [`coercion_order`], `repeat`'s count check, then the
-/// code-unit body ([`emit_units`]); `match` builds its result array.
-/// `concat`, `matchAll`, `replace` and `replaceAll` continue in their own bodies after the receiver. Before
+/// code-unit body ([`emit_units`]). `concat`, `match`, `matchAll`,
+/// `search`, `replace` and `replaceAll` continue in their own bodies after
+/// the receiver. Before
 /// `ToString(this)`, an object first argument of `match` / `matchAll` /
 /// `replace` / `replaceAll` / `search` / `split` with the method's
 /// well-known symbol is called instead ([`emit_dispatch`]); after it,
@@ -393,7 +370,7 @@ pub(super) fn emit_method(
     helpers: Helpers<'_>,
 ) {
     let frame = frame.snapshot(function, method_arg_reads(op));
-    let (s, a0, a1, r) = (frame.i64(0), frame.i64(1), frame.i64(2), frame.i64(3));
+    let (s, a0, a1) = (frame.i64(0), frame.i64(1), frame.i64(2));
     let count = frame.f64(0);
     if op == StringOp::Concat {
         // The spread argument array, before `ToString(this)` can republish it.
@@ -402,8 +379,8 @@ pub(super) fn emit_method(
     emit_receiver(op, function, frame, strings, helpers);
     match op {
         StringOp::Concat => return emit_concat(function, frame, s, helpers),
-        StringOp::MatchAll => {
-            return throw_type_error(function, frame, MATCH_ALL_REGEXP, strings, helpers);
+        StringOp::Match | StringOp::MatchAll | StringOp::Search => {
+            return emit_create_invoke(op, function, frame, strings, helpers);
         }
         StringOp::Replace | StringOp::ReplaceAll => {
             return emit_replace(op, function, frame, strings, helpers);
@@ -466,12 +443,6 @@ pub(super) fn emit_method(
         throw_range_error(function, frame, STRING_LENGTH, None, strings, helpers);
         wasm!(function; End, End);
     }
-    if matches!(op, StringOp::Search | StringOp::Match) {
-        // `RegExpCreate(undefined)` is the empty pattern.
-        wasm!(function; LocalGet(a0), I64Const(UNDEFINED_BITS), I64Eq, If(BlockType::Empty));
-        push_str(function, strings, "");
-        wasm!(function; LocalSet(a0), End);
-    }
     if let Some(upper) = case_upper(op) {
         emit_case_map(upper, function, frame, strings, helpers);
         return;
@@ -488,10 +459,6 @@ pub(super) fn emit_method(
         return;
     }
     emit_units(op, function, frame, strings, helpers);
-    if op == StringOp::Match {
-        wasm!(function; LocalSet(r));
-        emit_match_result(function, frame, s, a0, r, strings, helpers);
-    }
 }
 
 /// The receiver of [`emit_method`] into i64 temp 0: `this`, a
@@ -680,31 +647,6 @@ fn not_callable_text(symbol: WellKnown) -> CalleeErrorText<'static> {
     }
 }
 
-/// Push i32 `1` when `IsRegExp` of the object in i64 `v`:
-/// `ToBoolean(Get(v, @@match))` (no object has `[[RegExpMatcher]]`); the
-/// `@@match` value is left in i64 `m`. A throw returns.
-fn emit_is_regexp(
-    function: &mut FnBuilder<'_>,
-    frame: Frame,
-    v: u32,
-    m: u32,
-    strings: &StrOffsets,
-    helpers: Helpers<'_>,
-) {
-    wasm!(function;
-        LocalGet(v), I32Const(realm::symbol_addr(WellKnown::Match, helpers)),
-        Call(helpers.symbol_get()), LocalSet(m),
-    );
-    return_if_pending(function);
-    let truthy = IrNode::ConvertCall {
-        op: ConvertOp::ToBoolean,
-        arg: Box::new(IrNode::Local(m)),
-        radix: None,
-    };
-    emit_node(&truthy, function, frame.scratch(), strings, helpers);
-    wasm!(function; I64Const(TRUE_BITS), I64Eq);
-}
-
 /// `includes` / `startsWith` / `endsWith`: an object first argument that
 /// `IsRegExp` throws `text`.
 fn emit_refuse_regexp(
@@ -719,7 +661,7 @@ fn emit_refuse_regexp(
     wasm!(function; LocalSet(a0));
     emit_is_object(function, a0);
     wasm!(function; If(BlockType::Empty));
-    emit_is_regexp(function, frame, a0, m, strings, helpers);
+    super::regexp::emit_is_regexp(function, frame, a0, m, strings, helpers);
     wasm!(function; If(BlockType::Empty));
     throw_type_error(function, frame, text, strings, helpers);
     wasm!(function; End, End);
@@ -755,7 +697,7 @@ fn emit_dispatch(
         let locals = i32_locals(frame);
         let (fv, g) = (Str::at(frame, &locals, 0), Str::at(frame, &locals, 3));
         let [from, at, j, ok] = [locals[9], locals[10], locals[11], locals[12]];
-        emit_is_regexp(function, frame, a0, m, strings, helpers);
+        super::regexp::emit_is_regexp(function, frame, a0, m, strings, helpers);
         wasm!(function;
             If(BlockType::Empty),
             LocalGet(a0), I32Const(static_key(strings, FLAGS_KEY)), Call(helpers.get),
@@ -806,6 +748,56 @@ fn emit_dispatch(
     wasm!(function; Return, End, End);
 }
 
+/// `match` / `matchAll` / `search` past [`emit_dispatch`] (a primitive or
+/// `undefined` first argument) over `S` = the string in i64 temp 0
+/// (§22.1.3.13, .14, .21): `rx = RegExpCreate(regexp, undefined)` (`"g"`
+/// for `matchAll`; `undefined` is the empty pattern) — a pattern or flags
+/// `SyntaxError` stays pending — then `Invoke(rx, symbol, «S»)`: the
+/// `Get` of the method on the fresh `RegExp` is observable, so a patched
+/// `%RegExp.prototype%` method is called. With the `RegExp` gate closed
+/// the whole builtin is a gated-off stub (`builtins::gated_off`).
+fn emit_create_invoke(
+    op: StringOp,
+    function: &mut FnBuilder<'_>,
+    frame: Frame,
+    strings: &StrOffsets,
+    helpers: Helpers<'_>,
+) {
+    let (s, a0, rx, m) = (frame.i64(0), frame.i64(1), frame.i64(2), frame.i64(3));
+    let symbol = if op == StringOp::Search {
+        WellKnown::Search
+    } else if op == StringOp::MatchAll {
+        WellKnown::MatchAll
+    } else {
+        WellKnown::Match
+    };
+    frame.arg(function, 0);
+    wasm!(function;
+        LocalSet(a0),
+        I64Const(intrinsic_bits(Intrinsic::RegExpPrototype, helpers)), Call(helpers.rx_alloc()),
+        LocalSet(rx),
+    );
+    return_if_pending(function);
+    wasm!(function; LocalGet(rx), LocalGet(a0));
+    if op == StringOp::MatchAll {
+        push_str(function, strings, GLOBAL_FLAG);
+    } else {
+        wasm!(function; I64Const(UNDEFINED_BITS));
+    }
+    wasm!(function; Call(helpers.rx_init()), LocalSet(rx));
+    return_if_pending(function);
+    wasm!(function;
+        LocalGet(rx), I32Const(realm::symbol_addr(symbol, helpers)), Call(helpers.symbol_get()),
+        LocalSet(m),
+    );
+    return_if_pending(function);
+    emit_is_function(function, m, helpers);
+    wasm!(function; I32Eqz, If(BlockType::Empty));
+    throw_type_error(function, frame, not_callable_text(symbol), strings, helpers);
+    wasm!(function; End);
+    push_call(function, frame, m, rx, &[CallArg::Val(s)], helpers);
+}
+
 /// Throw a `RangeError` with `text` (`[message, stack]`), followed by the
 /// jsval in i64 local `value` when given.
 fn throw_range_error(
@@ -828,41 +820,8 @@ fn throw_range_error(
     emit_throw_error(&error, function, frame.scratch(), strings, helpers);
 }
 
-/// The `match` result of the `RegExp`-free pattern in `p` at the index in `r`
-/// over the string in `s`: `null` for `-1`, else `[p]` with the own data
-/// properties `index`, `input` and `groups` (`undefined`).
-fn emit_match_result(
-    function: &mut FnBuilder<'_>,
-    frame: Frame,
-    s: u32,
-    p: u32,
-    r: u32,
-    strings: &StrOffsets,
-    helpers: Helpers<'_>,
-) {
-    let result = frame.x64(0);
-    wasm!(function;
-        LocalGet(r), I64Const((-1.0f64).to_bits().cast_signed()), I64Eq,
-        If(BlockType::Empty), I64Const(NULL_BITS), Return, End,
-    );
-    let array = IrNode::Array(vec![IrNode::Local(p)]);
-    emit_node(&array, function, frame.scratch(), strings, helpers);
-    wasm!(function; LocalSet(result));
-    for (key, value) in MATCH_KEYS.into_iter().zip([r, s]) {
-        wasm!(function;
-            LocalGet(result), I32WrapI64, I32Const(static_key(strings, key)), LocalGet(value),
-            I32Const(abi::ATTRS_DEFAULT.cast_signed()), Call(helpers.define),
-        );
-    }
-    wasm!(function;
-        LocalGet(result), I32WrapI64, I32Const(static_key(strings, MATCH_KEYS[2])),
-        I64Const(UNDEFINED_BITS), I32Const(abi::ATTRS_DEFAULT.cast_signed()), Call(helpers.define),
-        LocalGet(result),
-    );
-}
-
 /// Append the string in i64 `v` to the string in i64 `acc`.
-fn append(function: &mut FnBuilder<'_>, acc: u32, v: u32, helpers: Helpers<'_>) {
+pub(super) fn append(function: &mut FnBuilder<'_>, acc: u32, v: u32, helpers: Helpers<'_>) {
     wasm!(function;
         LocalGet(acc), I32WrapI64, LocalGet(v), I32WrapI64, Call(helpers.concat),
         I64ExtendI32U, I64Const(HEAP_BITS), I64Or, LocalSet(acc),
@@ -931,10 +890,10 @@ fn mem16() -> MemArg {
 /// The i32 views of a string: its block base `p`, width `w` (`0` one-byte,
 /// `1` two-byte) and length `n` in code units.
 #[derive(Clone, Copy)]
-struct Str {
-    p: u32,
-    w: u32,
-    n: u32,
+pub(super) struct Str {
+    pub(super) p: u32,
+    pub(super) w: u32,
+    pub(super) n: u32,
 }
 
 impl Str {
@@ -948,7 +907,7 @@ impl Str {
     }
 
     /// Set the views from the string jsval in i64 `v`.
-    fn open(self, function: &mut FnBuilder<'_>, v: u32) {
+    pub(super) fn open(self, function: &mut FnBuilder<'_>, v: u32) {
         wasm!(function; LocalGet(v), I32WrapI64, LocalSet(self.p));
         emit_str_two_byte(function, self.p);
         wasm!(function; LocalSet(self.w), LocalGet(self.p));
@@ -957,7 +916,7 @@ impl Str {
     }
 
     /// Push the code unit at the index `index` pushes.
-    fn unit(self, function: &mut FnBuilder<'_>, index: impl Fn(&mut FnBuilder<'_>)) {
+    pub(super) fn unit(self, function: &mut FnBuilder<'_>, index: impl Fn(&mut FnBuilder<'_>)) {
         wasm!(function; LocalGet(self.w), If(BlockType::Result(ValType::I32)), LocalGet(self.p));
         index(function);
         wasm!(function; I32Const(1), I32Shl, I32Add, I32Load16U(mem16()), Else, LocalGet(self.p));
@@ -966,7 +925,7 @@ impl Str {
     }
 
     /// Push the code unit at the index in i32 local `i`.
-    fn unit_at(self, function: &mut FnBuilder<'_>, i: u32) {
+    pub(super) fn unit_at(self, function: &mut FnBuilder<'_>, i: u32) {
         emit_str_unit(function, self.p, i, self.w);
     }
 
@@ -1045,7 +1004,7 @@ fn emit_relative(function: &mut FnBuilder<'_>, x: u32, n: u32) {
 /// Push `ToUint16` / `ToUint32` (`modulus` `2^16` / `2^32`) of the number
 /// jsval in i64 `v` as an i32: the truncated value modulo `modulus`, exact
 /// for every double (`x` is f64 scratch); `NaN` and the infinities are `0`.
-fn emit_to_uint(function: &mut FnBuilder<'_>, v: u32, modulus: f64, x: u32) {
+pub(super) fn emit_to_uint(function: &mut FnBuilder<'_>, v: u32, modulus: f64, x: u32) {
     wasm!(function;
         LocalGet(v), F64ReinterpretI64, F64Trunc, LocalTee(x),
         LocalGet(x), F64Const(Ieee64::from(modulus)), F64Div, F64Floor,
@@ -1079,7 +1038,7 @@ fn emit_unit_in(
 /// i32 `dst` = a fresh canonical string of the units of `src` from the index
 /// `from` pushes, as many as `count` pushes (in range); `[dst, n, i]` are
 /// i32 scratch, `n` holding the count.
-fn emit_substring(
+pub(super) fn emit_substring(
     function: &mut FnBuilder<'_>,
     alloc: u32,
     src: Str,
@@ -1107,7 +1066,7 @@ fn emit_substring(
 
 /// [`emit_substring`] appended to the string in i64 `acc` (nothing for an
 /// empty range).
-fn emit_append_units(
+pub(super) fn emit_append_units(
     function: &mut FnBuilder<'_>,
     helpers: Helpers<'_>,
     acc: u32,
@@ -1287,9 +1246,7 @@ fn emit_units(
         | StringOp::Includes
         | StringOp::StartsWith
         | StringOp::EndsWith
-        | StringOp::LastIndexOf
-        | StringOp::Search
-        | StringOp::Match => emit_search(op, function, frame, strings, helpers),
+        | StringOp::LastIndexOf => emit_search(op, function, frame),
         StringOp::Split => emit_split(function, frame, helpers),
         StringOp::IsWellFormed | StringOp::ToWellFormed => {
             emit_well_formed(op, function, frame, helpers);
@@ -1594,15 +1551,8 @@ fn emit_pad(
 /// or `undefined` in i64 temp 2): `indexOf` / `includes` from the clamped
 /// position (default `0`); `startsWith` at it; `endsWith` ending at it
 /// (default the length); `lastIndexOf` at or before it (`NaN` and the
-/// default: the end); `search` / `match` from `0` after the `RegExp`-syntax
-/// check.
-fn emit_search(
-    op: StringOp,
-    function: &mut FnBuilder<'_>,
-    frame: Frame,
-    strings: &StrOffsets,
-    helpers: Helpers<'_>,
-) {
+/// default: the end).
+fn emit_search(op: StringOp, function: &mut FnBuilder<'_>, frame: Frame) {
     let locals = i32_locals(frame);
     let s = Str::at(frame, &locals, 0);
     let t = Str::at(frame, &locals, 3);
@@ -1611,27 +1561,6 @@ fn emit_search(
     let a1 = frame.i64(2);
     t.open(function, frame.i64(1));
     match op {
-        StringOp::Search | StringOp::Match => {
-            let text = if op == StringOp::Search {
-                SEARCH_REGEXP
-            } else {
-                MATCH_REGEXP
-            };
-            wasm!(function; I32Const(0), LocalSet(k));
-            count_loop(function, k, t.n, |function| {
-                t.unit_at(function, k);
-                wasm!(function; LocalSet(c));
-                emit_unit_in(
-                    function,
-                    c,
-                    REGEXP_SYNTAX.iter().map(|&b| (b.into(), b.into())),
-                );
-                wasm!(function; If(BlockType::Empty));
-                throw_type_error(function, frame, text, strings, helpers);
-                wasm!(function; End);
-            });
-            wasm!(function; I32Const(0), LocalSet(k));
-        }
         StringOp::EndsWith => {
             emit_int(function, a1, |f| wasm!(f; LocalGet(s.n)), k);
             emit_clamp(function, k, s.n);
@@ -1881,7 +1810,20 @@ fn emit_replace(
     to_string(function, v, helpers);
     append(function, acc, v, helpers);
     wasm!(function; Else);
-    emit_substitution(function, frame, helpers);
+    let tm = Str::at(frame, &locals, 6);
+    let sub = Substitution {
+        acc,
+        s: sv,
+        matched: t.p,
+        pos,
+        end,
+        template: tm,
+        template_value: replacer,
+        cursor: [locals[11], locals[12], locals[13]],
+        tmp,
+        captures: None,
+    };
+    emit_substitution(function, sub, helpers);
     wasm!(function; End);
     if op == StringOp::ReplaceAll {
         wasm!(function;
@@ -1904,20 +1846,66 @@ fn emit_replace(
     wasm!(function; LocalGet(acc));
 }
 
-/// Append `GetSubstitution` of the template string in i64 temp 2 for the
-/// match `[pos, end)` of [`emit_replace`] to its result: `$$` is `$`, `$&`
-/// the match, `` $` `` the units before it, `$'` those after it; every other
-/// `$` (a capture reference, with none captured, or `$<`) stays literal.
-fn emit_substitution(function: &mut FnBuilder<'_>, frame: Frame, helpers: Helpers<'_>) {
-    let acc = frame.x64(0);
-    let locals = i32_locals(frame);
-    let (sv, t, tm) = (
-        Str::at(frame, &locals, 0),
-        Str::at(frame, &locals, 3),
-        Str::at(frame, &locals, 6),
-    );
-    let [pos, end, k, lit, c] = [locals[9], locals[10], locals[11], locals[12], locals[13]];
-    let tmp = [locals[15], locals[16], locals[17]];
+/// The places of [`emit_substitution`] (`GetSubstitution`, §22.1.3.19.1).
+#[derive(Clone, Copy)]
+pub(super) struct Substitution {
+    /// The i64 string the replacement is appended to.
+    pub(super) acc: u32,
+    /// The views of `str`.
+    pub(super) s: Str,
+    /// The rooted i32 base of `matched`.
+    pub(super) matched: u32,
+    /// The i32 `position`.
+    pub(super) pos: u32,
+    /// The i32 end of the match, `min(position + len(matched), len(str))`.
+    pub(super) end: u32,
+    /// The views of the template string.
+    pub(super) template: Str,
+    /// The i64 local holding the template string.
+    pub(super) template_value: u32,
+    /// i32 scratch: the template cursor, the start of the pending literal
+    /// run and the unit after a `$`.
+    pub(super) cursor: [u32; 3],
+    /// i32 scratch of [`emit_append_units`].
+    pub(super) tmp: [u32; 3],
+    /// `captures` and `namedCaptures`; `None` on the String path (no
+    /// captures, `namedCaptures` `undefined`), whose `$n` and `$<` stay
+    /// literal.
+    pub(super) captures: Option<Captures>,
+}
+
+/// The `captures` and `namedCaptures` of a [`Substitution`].
+#[derive(Clone, Copy)]
+pub(super) struct Captures {
+    /// The i64 dense array of the captures (strings or `undefined`).
+    pub(super) list: u32,
+    /// The i32 number of captures.
+    pub(super) count: u32,
+    /// The i64 `namedCaptures`: `undefined` or an object.
+    pub(super) named: u32,
+    /// i64 scratch.
+    pub(super) v: u32,
+    /// i32 scratch: the capture index and the length of the reference.
+    pub(super) index: u32,
+    /// i32 scratch.
+    pub(super) span: u32,
+}
+
+/// Append `GetSubstitution(matched, str, position, captures,
+/// namedCaptures, template)` (§22.1.3.19.1) to `sub.acc`: `$$` is `$`, `$&`
+/// the match, `` $` `` the units before it, `$'` those after it; with
+/// captures, `$n` / `$nn` (1..=99, the two-digit form when it names a
+/// capture) is the capture (`undefined` is empty) and `$<name>` is
+/// `ToString(Get(namedCaptures, name))` (`undefined` is empty) when
+/// `namedCaptures` is an object and a `>` follows. Every other `$` stays
+/// literal.
+pub(super) fn emit_substitution(
+    function: &mut FnBuilder<'_>,
+    sub: Substitution,
+    helpers: Helpers<'_>,
+) {
+    let (acc, sv, tm, tmp) = (sub.acc, sub.s, sub.template, sub.tmp);
+    let [k, lit, c] = sub.cursor;
     let append_units = |function: &mut FnBuilder<'_>,
                         src: Str,
                         from: &dyn Fn(&mut FnBuilder<'_>),
@@ -1927,7 +1915,7 @@ fn emit_substitution(function: &mut FnBuilder<'_>, frame: Frame, helpers: Helper
     let when = |function: &mut FnBuilder<'_>, unit: u8| {
         wasm!(function; LocalGet(c), I32Const(unit.into()), I32Eq, If(BlockType::Empty));
     };
-    tm.open(function, frame.i64(2));
+    tm.open(function, sub.template_value);
     wasm!(function;
         I32Const(0), LocalSet(k), I32Const(0), LocalSet(lit),
         Block(BlockType::Empty), Loop(BlockType::Empty),
@@ -1948,7 +1936,7 @@ fn emit_substitution(function: &mut FnBuilder<'_>, frame: Frame, helpers: Helper
         );
     });
     when(function, b'&');
-    wasm!(function; LocalGet(acc), I32WrapI64, LocalGet(t.p), Call(helpers.concat));
+    wasm!(function; LocalGet(acc), I32WrapI64, LocalGet(sub.matched), Call(helpers.concat));
     box_heap(function);
     wasm!(function; LocalSet(acc), End);
     when(function, b'`');
@@ -1956,18 +1944,24 @@ fn emit_substitution(function: &mut FnBuilder<'_>, frame: Frame, helpers: Helper
         function,
         sv,
         &|f| wasm!(f; I32Const(0)),
-        &|f| wasm!(f; LocalGet(pos)),
+        &|f| wasm!(f; LocalGet(sub.pos)),
     );
     wasm!(function; End);
     when(function, b'\'');
-    append_units(function, sv, &|f| wasm!(f; LocalGet(end)), &|f| {
-        wasm!(f; LocalGet(sv.n), LocalGet(end), I32Sub);
+    append_units(function, sv, &|f| wasm!(f; LocalGet(sub.end)), &|f| {
+        wasm!(f; LocalGet(sv.n), LocalGet(sub.end), I32Sub);
     });
     wasm!(function;
         End,
         LocalGet(k), I32Const(2), I32Add, LocalTee(k), LocalSet(lit),
         Else,
-        LocalGet(k), I32Const(1), I32Add, LocalSet(k),
+    );
+    if let Some(caps) = sub.captures {
+        emit_capture_reference(function, sub, caps, helpers);
+    } else {
+        wasm!(function; LocalGet(k), I32Const(1), I32Add, LocalSet(k));
+    }
+    wasm!(function;
         End,
         Br(0),
         End, End,
@@ -1975,6 +1969,158 @@ fn emit_substitution(function: &mut FnBuilder<'_>, frame: Frame, helpers: Helper
     append_units(function, tm, &|f| wasm!(f; LocalGet(lit)), &|f| {
         wasm!(f; LocalGet(tm.n), LocalGet(lit), I32Sub);
     });
+}
+
+/// The `$n` / `$nn` / `$<name>` arm of [`emit_substitution`] at the `$` at
+/// the cursor (the unit after it in `c`): the pending literal run and the
+/// reference's replacement are appended and the cursor moves past it; a
+/// reference that names nothing leaves the `$` literal (the cursor steps
+/// one unit).
+fn emit_capture_reference(
+    function: &mut FnBuilder<'_>,
+    sub: Substitution,
+    caps: Captures,
+    helpers: Helpers<'_>,
+) {
+    let (acc, tm, tmp) = (sub.acc, sub.template, sub.tmp);
+    let [k, lit, c] = sub.cursor;
+    let (index, span, v) = (caps.index, caps.span, caps.v);
+    let flush = |function: &mut FnBuilder<'_>| {
+        emit_append_units(
+            function,
+            helpers,
+            acc,
+            tm,
+            |f| wasm!(f; LocalGet(lit)),
+            |f| wasm!(f; LocalGet(k), LocalGet(lit), I32Sub),
+            tmp,
+        );
+    };
+    // `index` = the capture `$n` / `$nn` names (`0`: none), `span` its
+    // length with the `$`.
+    let in_range = |function: &mut FnBuilder<'_>| {
+        wasm!(function;
+            LocalGet(index), I32Const(1), I32Sub, LocalGet(caps.count), I32LtU,
+        );
+    };
+    wasm!(function;
+        LocalGet(c), I32Const(i32::from(b'0')), I32Sub, I32Const(10), I32LtU,
+        If(BlockType::Empty),
+        I32Const(0), LocalSet(index),
+        LocalGet(k), I32Const(2), I32Add, LocalGet(tm.n), I32LtU,
+        If(BlockType::Empty),
+    );
+    tm.unit(function, |f| wasm!(f; LocalGet(k), I32Const(2), I32Add));
+    wasm!(function;
+        I32Const(i32::from(b'0')), I32Sub, LocalTee(span), I32Const(10), I32LtU,
+        If(BlockType::Empty),
+        LocalGet(c), I32Const(i32::from(b'0')), I32Sub, I32Const(10), I32Mul, LocalGet(span), I32Add,
+        LocalSet(index),
+        I32Const(3), LocalSet(span),
+    );
+    in_range(function);
+    wasm!(function;
+        I32Eqz, If(BlockType::Empty), I32Const(0), LocalSet(index), End,
+        End,
+        End,
+        LocalGet(index), I32Eqz,
+        If(BlockType::Empty),
+        LocalGet(c), I32Const(i32::from(b'0')), I32Sub, LocalSet(index),
+        I32Const(2), LocalSet(span),
+    );
+    in_range(function);
+    wasm!(function;
+        I32Eqz, If(BlockType::Empty), I32Const(0), LocalSet(index), End,
+        End,
+        LocalGet(index),
+        If(BlockType::Empty),
+    );
+    flush(function);
+    wasm!(function; LocalGet(caps.list), I32WrapI64);
+    emit_array_elems(function);
+    wasm!(function;
+        LocalGet(index), I32Const(1), I32Sub, I32Const(3), I32Shl, I32Add,
+        I64Load(elem_slot(0)), LocalTee(v), I64Const(UNDEFINED_BITS), I64Ne,
+        If(BlockType::Empty),
+    );
+    append(function, acc, v, helpers);
+    wasm!(function;
+        End,
+        LocalGet(k), LocalGet(span), I32Add, LocalTee(k), LocalSet(lit),
+        Else,
+        LocalGet(k), I32Const(1), I32Add, LocalSet(k),
+        End,
+        Else,
+    );
+    emit_named_reference(function, sub, caps, helpers);
+    wasm!(function; End);
+}
+
+/// The `$<name>` arm of [`emit_capture_reference`]: with `namedCaptures` an
+/// object and a `>` after the `$<`, the pending literal run and
+/// `ToString(Get(namedCaptures, name))` (`undefined` is empty) are appended
+/// and the cursor moves past the `>`; otherwise the `$` stays literal. A
+/// throw returns.
+fn emit_named_reference(
+    function: &mut FnBuilder<'_>,
+    sub: Substitution,
+    caps: Captures,
+    helpers: Helpers<'_>,
+) {
+    let (acc, tm, tmp) = (sub.acc, sub.template, sub.tmp);
+    let [k, lit, c] = sub.cursor;
+    let (gt, v) = (caps.span, caps.v);
+    wasm!(function;
+        I32Const(-1), LocalSet(gt),
+        LocalGet(c), I32Const(i32::from(b'<')), I32Eq,
+        LocalGet(caps.named), I64Const(UNDEFINED_BITS), I64Ne, I32And,
+        If(BlockType::Empty),
+        LocalGet(k), I32Const(2), I32Add, LocalSet(caps.index),
+        Block(BlockType::Empty), Loop(BlockType::Empty),
+        LocalGet(caps.index), LocalGet(tm.n), I32GeU, BrIf(1),
+    );
+    tm.unit_at(function, caps.index);
+    wasm!(function;
+        I32Const(i32::from(b'>')), I32Eq,
+        If(BlockType::Empty), LocalGet(caps.index), LocalSet(gt), Br(2), End,
+        LocalGet(caps.index), I32Const(1), I32Add, LocalSet(caps.index),
+        Br(0),
+        End, End,
+        End,
+        LocalGet(gt), I32Const(-1), I32Eq,
+        If(BlockType::Empty),
+        LocalGet(k), I32Const(1), I32Add, LocalSet(k),
+        Else,
+    );
+    emit_append_units(
+        function,
+        helpers,
+        acc,
+        tm,
+        |f| wasm!(f; LocalGet(lit)),
+        |f| wasm!(f; LocalGet(k), LocalGet(lit), I32Sub),
+        tmp,
+    );
+    emit_substring(
+        function,
+        helpers.alloc,
+        tm,
+        |f| wasm!(f; LocalGet(k), I32Const(2), I32Add),
+        |f| wasm!(f; LocalGet(gt), LocalGet(k), I32Sub, I32Const(2), I32Sub),
+        tmp,
+    );
+    wasm!(function; LocalGet(caps.named), LocalGet(tmp[0]));
+    box_heap(function);
+    wasm!(function; I32Const(1), Call(helpers.to_key), Call(helpers.get), LocalSet(v));
+    return_if_pending(function);
+    wasm!(function; LocalGet(v), I64Const(UNDEFINED_BITS), I64Ne, If(BlockType::Empty));
+    to_string(function, v, helpers);
+    append(function, acc, v, helpers);
+    wasm!(function;
+        End,
+        LocalGet(gt), I32Const(1), I32Add, LocalTee(k), LocalSet(lit),
+        End,
+    );
 }
 
 /// `String.fromCharCode(...codeUnits)` / `String.fromCodePoint(...codePoints)`:

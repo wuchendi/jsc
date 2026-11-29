@@ -1099,6 +1099,50 @@ fn emit_render_object(strings: &StrOffsets, helpers: Helpers<'_>, leaves: &LeafS
     );
     render_wrapper(&mut f, strings, helpers, (p, depth, class, first, prim));
     wasm!(f; Return, End);
+    // A `RegExp` (design/regexp.md §6.6): `/source/flags` (the source
+    // escaped as the `source` getter does), then own enumerable properties.
+    if helpers.regexp() {
+        wasm!(f; LocalGet(class), I32Const(i32::from(abi::CLASS_REGEXP)), I32Eq, If(BlockType::Empty));
+        lit(&mut f, strings, helpers, "/");
+        wasm!(f;
+            LocalGet(p), I64Load(m64(abi::REGEXP_SOURCE_OFFSET)), I32WrapI64,
+            Call(helpers.rx_escape()), Call(helpers.out_str()),
+        );
+        lit(&mut f, strings, helpers, "/");
+        wasm!(f;
+            LocalGet(p), I64Load(m64(abi::REGEXP_FLAGS_OFFSET)), I32WrapI64,
+            Call(helpers.out_str()),
+        );
+        props_call(
+            &mut f,
+            strings,
+            helpers,
+            (p, depth, first),
+            0,
+            OPEN_TRAILING,
+        );
+        wasm!(f; LocalGet(first), I32Eqz, If(BlockType::Empty));
+        lit(&mut f, strings, helpers, CLOSE_OBJECT);
+        wasm!(f; End, Return, End);
+        // A RegExp String Iterator (`CLASS_ITERATOR` kind 22, design/regexp.md
+        // §6.6): `Object [RegExp String Iterator] {}`.
+        wasm!(f;
+            LocalGet(class), I32Const(i32::from(abi::CLASS_ITERATOR)), I32Eq,
+            If(BlockType::Result(I32)),
+            LocalGet(p), I32Load8U(m8(abi::OBJ_PREFIX_SIZE + 12)), I32Const(22), I32Eq,
+            Else, I32Const(0), End,
+            If(BlockType::Empty),
+        );
+        lit(
+            &mut f,
+            strings,
+            helpers,
+            super::builtins::RX_ITER_RENDER_HEAD,
+        );
+        props_call(&mut f, strings, helpers, (p, depth, first), 0, OPEN_OBJECT);
+        close_list(&mut f, strings, helpers, first, "{}", CLOSE_OBJECT);
+        wasm!(f; Return, End);
+    }
     // The prototype's `constructor`, named other than `Object`.
     wasm!(f;
         LocalGet(p), I64Load(m64(abi::OBJ_PROTO_OFFSET)), Call(helpers.heap_object()), LocalTee(e),

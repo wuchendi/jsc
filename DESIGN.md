@@ -135,13 +135,18 @@ jsc/
 │   │   │   │   ├── arity.rs           # uniform-ABI K scan
 │   │   │   │   ├── scope.rs           # scope stack, binding resolution, TDZ guard
 │   │   │   │   └── generator.rs       # generator / async state-machine CFG
+│   │   │   ├── regexp/            # regex pattern parser: ES2025 grammar, early errors, flags
+│   │   │   │   ├── mod.rs             # `parse(pattern, flags)`, one function per production
+│   │   │   │   └── syntax.rs          # `SyntaxIssue`: the one reason table (ids + messages)
 │   │   │   ├── emit/              # IR -> wasm
 │   │   │   │   ├── mod.rs             # module builder, globals, Helpers index table
 │   │   │   │   ├── registry.rs        # the helper roster: groups, signatures and bodies in function-index order
 │   │   │   │   ├── sections.rs        # type / function sections, globals, data segment
 │   │   │   │   ├── props.rs           # property tables, interning, __get/__set/...
 │   │   │   │   ├── realm.rs           # realm image: intrinsics registry, Builtin roster
-│   │   │   │   ├── builtins/          # builtin bodies by family (array, string, json, ...)
+│   │   │   │   ├── builtins/          # builtin bodies by family (array, string, json, regexp, ...)
+│   │   │   │   ├── regexp/            # guest RegExp engine: validate, parse, compile, vm, data (tables, loaders, names)
+│   │   │   │   ├── regexp_data.rs     # generated regexp Unicode tables (passive segments)
 │   │   │   │   ├── convert.rs         # ToPrimitive, ToString, `+`, relational, join
 │   │   │   │   ├── expr.rs  stmt.rs   # node / statement emission
 │   │   │   │   ├── libm.rs            # Math transcendentals (musl/msun port)
@@ -159,6 +164,9 @@ jsc/
 │   ├── jsc/                   # binary: clap CLI (src/main.rs) + CLI integration tests
 │   ├── jsc-test262/           # test262 conformance runner (§10)
 │   └── jsc-wasm/              # wasm-bindgen boundary: `compile(src, options?) -> Uint8Array`
+├── tools/unicode-tables/      # generates emit/unicode_data.rs + emit/regexp_data.rs (`--check` in CI)
+│   ├── src/  main.rs  case.rs  norm.rs  regexp.rs  regexp/{props,strings,ucd}.rs
+│   └── data/                  # vendored UCD 17.0.0 / Emoji 17.0 files it reads (version-asserted; LICENSE: Unicode-3.0)
 ├── packages/jsc/              # @cdlab/jsc: compile() + run() in JS, WASI preview-1 polyfill
 │   └── src/  index.ts  wasi.ts
 ├── apps/jsc-web/              # browser playground (Vite + React + CodeMirror)
@@ -302,7 +310,8 @@ jsval, or the **construct marker** `-(n + 1)` when the callee runs under `new`
 | then | `__to_primitive`, `__to_string`, `__add`, `__compare`, `__array_join`, `__to_object`, `__json_rep`, `__json_indent`, `__json_revive`, and the rest of §6.2 up to the private-name helpers |
 | then | the renderer helpers (§6.2), then `_start` |
 | then | the Unicode helpers (`emit/unicode.rs`), the `Math` helpers (`emit/libm.rs`), the promise engine (`emit/promise_engine.rs`, §6.7), then the allocator helpers (`emit/gc.rs`, §5.6) |
-| last | `__stack_overflow` (§6.6), `__map_hash`, `__map_reindex` (§5.2) |
+| then | `__stack_overflow` (§6.6), `__map_hash`, `__map_reindex` (§5.2), the rest of the extra helpers, the binary-data helpers, the `BigInt` kernels |
+| last | the RegExp engine (`emit/regexp/`, §6.2): `__rx_compile`, `__rx_flags`, `__rx_match`, `__rx_canon`, `__rx_class_has`, `__rx_load_fold`, `__rx_validate`, then the object helpers (`emit/builtins/regexp.rs`): `__rx_alloc`, `__rx_init`, `__rx_exec`, `__rx_exec_generic`, `__rx_literal`, `__rx_escape`, then the table loaders `__rx_load_props`, `__rx_load_strings`, `__rx_load_names`, then `__rx_name` |
 
 The helper roster is `emit/registry.rs`: groups in this order, each helper one
 `(member, signature, body)` row or a family module's `TYPES` and
@@ -432,7 +441,12 @@ None is exported.
 | 44 | `$__kept_objects` | `i32` | the `KeepDuringJob` set: raw ref to an internal array handle, `0` until the first push (§6.7) |
 | 45 | `$__fin_jobs` | `i32` | pending finalization cleanup jobs: raw ref to a registry, linked through `job_next`, `0` = none (§6.7) |
 | 46 | `$__call_depth` | `i32` | active user-function calls, counted by the call-stack guard (§6.6) |
-| 47+ | module cells | `i64` | one cell pointer per module binding (`47 + slot`, §7.1), then one per tagged-template site (§7.4) |
+| 47 | `$__rx_fold` | `i32` | the RegExp `FOLD` table: raw ref to the `TYPE_RAW` block `__rx_load_fold` copies the passive segment into, `0` until loaded; a collector root (§5.7) |
+| 48 | `$__rx_stack` | `i32` | the RegExp backtrack stack: raw ref to a `TYPE_RAW` block, `0` = none; kept between matches up to 256 entries, dropped after a match that grew it; a collector root (§5.7) |
+| 49 | `$__rx_props` | `i32` | the RegExp property tables (`GC`, `SC`, `SCX`, `BINARY`): raw ref to the `TYPE_RAW` block `__rx_load_props` copies passive segment `1` into, `0` until loaded; a collector root (§5.7) |
+| 50 | `$__rx_strings` | `i32` | the RegExp properties of strings (`EMOJI_STRINGS`, segment `2`, `__rx_load_strings`), as `$__rx_props` |
+| 51 | `$__rx_names` | `i32` | the RegExp property names (`NAMES`, segment `3`, `__rx_load_names`), as `$__rx_props` |
+| 52+ | module cells | `i64` | one cell pointer per module binding (`52 + slot`, §7.1), then one per tagged-template site (§7.4) |
 | after the cells | `$__gc_stress_count` | `i32` | test-only `gc_stress` interval above `1`: collections run so far, saturating at `GC_STRESS_PREFIX` (§5.6); absent otherwise |
 
 **Exports.** Exactly `_start: () -> ()` and `memory` (§6.8).
@@ -486,6 +500,38 @@ The heap starts at the first 64 KiB page boundary after the static root list
 (the initial `$__heap_ptr`). Identical literals share one
 blob, so a literal costs no run-time allocation and its address is its
 interned property key.
+
+**Passive segments and the data count section.** The data section starts
+with the passive RegExp segments (design/regexp.md §3.8), before every active
+segment, so `memory.init` names them by a fixed index: segment `0` is
+`FOLD` (simple case folding runs, from the vendored `data/CaseFolding.txt`,
+Unicode 17.0.0) followed by `ID_START` / `ID_CONTINUE` (the non-ASCII
+identifier ranges of `unicode-id-start` 1.5.0, the crate behind swc's
+identifier rules, for the guest parser's group names and identity escapes),
+loaded by `__rx_load_fold` into `$__rx_fold`; segment `1` the property
+tables `GC`, `SC`, `SCX`, `BINARY` behind their offsets (`__rx_load_props`,
+`$__rx_props`); segment `2` `EMOJI_STRINGS`, the properties of strings
+(`__rx_load_strings`, `$__rx_strings`); segment `3` `NAMES`, the property
+names, values and aliases (`__rx_load_names`, `$__rx_names`). The property
+and string tables come from the vendored UCD 17.0.0 / Emoji 17.0 files of
+`tools/unicode-tables/data/` (design/regexp.md §5.8; encodings in the
+module doc of `emit/regexp/data.rs`, ≈ 85 KB in all, ≤ 112 KiB by
+`regexp_tables_within_budget`); all are generated into `emit/regexp_data.rs`
+by `tools/unicode-tables`. Each loader on first use allocates a
+`TYPE_RAW` block, `memory.init`s the segment into it, stores the block in
+its global and `data.drop`s the segment. The data section is
+built after the shake: a segment whose loader body was shaken is written with
+zero bytes, so the segment count never depends on it, and the data count
+section (required by `memory.init`) precedes the code section. A program
+that cannot create a `RegExp` carries none of the four segments
+(design/regexp.md Q6 (a)). Segment `0` ships with every `RegExp` program;
+segments `1`–`3` and their loaders only when the engine can compile a
+pattern with `\p` / `\P` or the `v` flag (the tables gate, §6.4): otherwise
+the guest parsers' and compiler's property and `v`-mode paths are emitted
+as `unreachable`, the loaders lose their only callers and are shaken, and
+the three segments are written with zero bytes (≈ 76 KB saved by a
+literal-only program such as `/a/.test(s)`). No layout address depends on
+the RegExp tables.
 
 ### 4.3 Calling convention
 
@@ -653,9 +699,18 @@ holds the generator state `0` suspended-start, `1` suspended-yield, `2`
 running, `3` completed; the underlying iterator at `32`, its `next` at
 `40`, the counter or remaining limit (`f64`) at `48`, the callback at `56`,
 a `flatMap`'s inner iterator at `64` (`undefined` while none is open) and
-its `next` at `72`); no host reads the payload), `9` `CLASS_BIGINT` (a BigInt
+its `next` at `72`); `22` a RegExp String Iterator (48 bytes,
+design/regexp.md §6.5: `[[IteratingRegExp]]` at `16`, the state bits `u8`
+at `29` — `1` `[[Global]]`, `2` `[[Unicode]]`, `4` done, `8` running —
+`[[IteratedString]]` at `32`, `undefined` at `40`); no host reads the payload), `9` `CLASS_BIGINT` (a BigInt
 wrapper, created only by `ToObject`, `[[BigIntData]]` at
-`WRAPPER_VALUE_OFFSET`).
+`WRAPPER_VALUE_OFFSET`), `10` `CLASS_REGEXP` (a `RegExp` instance, 40
+bytes, design/regexp.md §3.7: own-table entry 0 is always `lastIndex`
+(writable, non-enumerable, non-configurable); `[[OriginalSource]]: i64` at
+`16` (`REGEXP_SOURCE_OFFSET`), `[[OriginalFlags]]: i64` at `24`, the raw
+program block ref `u32` at `32` (`0` = `[[RegExpMatcher]]` absent, only
+between `RegExpAlloc` and `RegExpInitialize`) and the eight flag bits `u32`
+at `36` (`d=1 g=2 i=4 m=8 s=16 u=32 v=64 y=128`)).
 
 Notes per kind:
 
@@ -1133,8 +1188,8 @@ and never nests (`$__gc_busy`).
   | root | treatment |
   |---|---|
   | shadow stack `[$__sp + 8, SS_SIZE)` | jsvals |
-  | `$exc_value`, `$cf_value` (loop-target codes are numbers), `$__this`, `$__new_target`, `$__spread_args`, the module cells (tagged-template sites included) | jsvals |
-  | `$__job_head`, `$__job_tail`, `$__rejected_head`, `$__kept_objects` (§6.7); `$__out_buf`, `$__path_buf`, `$__refs_buf` (§6.9) | raw refs |
+  | `$exc_value`, `$cf_value` (loop-target codes are numbers), `$__this`, `$__new_target`, `$__spread_args`, the module cells (tagged-template sites included, and the regular expression literal sites, each caching its compiled program block boxed as a heap jsval) | jsvals |
+  | `$__job_head`, `$__job_tail`, `$__rejected_head`, `$__kept_objects` (§6.7); `$__out_buf`, `$__path_buf`, `$__refs_buf` (§6.9); `$__rx_fold`, `$__rx_props`, `$__rx_strings`, `$__rx_names` (the table blocks their loaders copy from the passive segments) and `$__rx_stack` (the regexp backtrack stack, kept after a match only at its first size; design/regexp.md §3.4, §3.8) | raw refs |
   | every registry on `$__fin_jobs` (linked through `job_next`) | raw refs: a queued cleanup job keeps its registry, its `cleanup` and its held values alive |
   | the intern table | weak; only its own `TYPE_RAW` block (at `$__intern_base - 8`, once grown onto the heap) is marked |
   | the static root list (§4.2) | each block's fields are traced every pass; the block itself is never marked. Static strings, symbols and accessors are immutable and not listed. The `Symbol.for` registry is an intrinsic, so registered symbols stay alive, as the spec requires |
@@ -1159,7 +1214,8 @@ and never nests (`$__gc_busy`).
   | `1` `TYPE_ARRAY` | raw `elems @20` |
   | `2` `TYPE_OBJECT` classes `0` ordinary, `1` error, `2` arguments, `6` global | prefix only (an inline table is reached through `props`) |
   | `2` classes `3` / `4` / `5` / `7` / `9` wrappers | jsval `@16` |
-  | `2` class `8` iterators | jsval `@16`; kinds `>= 16` (the `Iterator.from` wrapper `16`, the lazy helpers `17..=21`, the async-from-sync iterator `32`) also jsvals `@32`, `@40`; helpers also `@56`, `@64`, `@72` (`@24`, `@28` and a helper's `f64 @48` are not references) |
+  | `2` class `10` `RegExp` | jsvals `[[OriginalSource]] @16`, `[[OriginalFlags]] @24`, raw program block `@32` (a `TYPE_RAW` leaf: group names are units inside it); emitted only in a program that can create a `RegExp` (§6.4) |
+  | `2` class `8` iterators | jsval `@16`; kinds `>= 16` (the `Iterator.from` wrapper `16`, the lazy helpers `17..=21`, the RegExp String Iterator `22`, the async-from-sync iterator `32`) also jsvals `@32`, `@40`; helpers also `@56`, `@64`, `@72` (`@24`, `@28` and a helper's `f64 @48` are not references) |
   | `3` `TYPE_FUNCTION` | jsval `env @24` (a bound function's `[target, boundThis, ...args]` array, a settler's resolving record) |
   | `4` `TYPE_ENV` | jsval slots `@8 + 8k`, `k < count @4`: closure envs, generator frames, async-generator request records, promise reaction / job / thenable-job records, resolving-function records, `Array.fromAsync` state |
   | `5` `TYPE_CELL` | jsval `@4` (unaligned) |
@@ -1273,6 +1329,7 @@ function-index order:
 | promise engine (§6.7), after the Unicode and libm helpers | `__promise_new(proto)`, `__promise_enqueue(rec)`, `__promise_react(p, on_f, on_r, result, kind)`, `__promise_settle(p, state, v)`, `__promise_then(p, on_f, on_r)`, `__promise_resolve(v)`, `__promise_reject(v)`, `__promise_finally(p, on_finally)`, `__run_job(rec)`, `__drain()`, `__first_unhandled()`, `__promise_await(v)`, `__promise_resolving(p)`, `__async_spawn(gen)`, `__async_drive(gen, result, sent)` |
 | allocator and collector (§5.6, §5.7), after the promise engine | `__alloc_small(class)`, `__gc_take_pages(k)`, `__gc_release_pages(base, k)`, `__gc_sweep()`, `__gc_collect()`, `__gc_visit(ref)`, `__gc_trace(block)`, `__gc_drain()`, `__alloc_fixed(size)` |
 | binary data (`emit/binary.rs`, `Group::Binary`, below), after the extra helpers | `__ab_alloc(size)`, `__render_binary(p, depth)` (§6.9), `__dv_length(view)`, `__ta_length(o)`, `__ta_oob(o)`, `__ta_validate(o, name)`, `__ta_canonical(key)` (§6.3), `__ta_get(o, i)`, `__ta_set(o, i, n)`, `__ta_set_value(o, i, v)`, `__ta_index_get(o, k)`, `__ta_index_set(o, k, v)` (§6.3), `__raw_load(addr, kind, swap)`, `__raw_store(addr, kind, n, swap)`, `__f16_encode(x)`, `__f16_decode(h)` |
+| RegExp engine (`emit/regexp/`, `Group::Regexp`, design/regexp.md §3), the last group | `__rx_compile(src, flags)` — validate and compile a pattern string under a flags string into a program block (`0` with the `SyntaxError` or out of memory pending); `__rx_flags(flags)` — the flag bits (`d g i m s u v y` = `1 … 128`), `-1` when invalid; `__rx_match(prog, s, at, caps)` — run a program on a string from unit index `at`, `1` with the capture slots in `caps` (a `TYPE_RAW` block of `2 · ncap + nregs` i32 slots: the captures' `(start, end)`, `-1` unset, then the loop registers), `0` on failure or with the backtrack-stack `RangeError` / out of memory pending; `__rx_canon(cp, mode)` — `Canonicalize` (`mode` `1`: simple case folding over `FOLD`, `0`: the non-unicode `toUppercase` rule), a leaf; `__rx_class_has(prog, class, cp)` — binary search of a class's ranges, a leaf; `__rx_load_fold()` — the block of segment `0` (§4.2), and likewise `__rx_load_props()`, `__rx_load_strings()`, `__rx_load_names()` for segments `1`–`3` (called by the property-escape resolution and the class compiler); `__rx_validate(src, bits)` — the guest port of the compile-time parser: `0`, a `SyntaxIssue` message key, or `1` when out of memory; then the object helpers of `emit/builtins/regexp.rs` (design/regexp.md §3.2): `__rx_alloc(proto)` — `RegExpAlloc`, a `CLASS_REGEXP` object (§5.2) whose own `lastIndex` is already `0` (the `Set` of `RegExpInitialize` on a fresh object is unobservable), program `0`; `__rx_init(r, pattern, flags)` — `RegExpInitialize`: `ToString` of both (`undefined` is `""`), `__rx_compile`, the slots; `__rx_exec(r, s)` — `RegExpBuiltinExec` (§7.9 `RegExp` row): the array of captures with `index`, `input`, `groups` or `null`; `__rx_exec_generic(r, s)` — `RegExpExec`: `Get(R, "exec")` always, the intact `%RegExp.prototype.exec%` on a `RegExp` runs `__rx_exec` directly, another callable is called and must return an object or `null`; `__rx_literal(cell, src, flags)` — a literal's evaluation: the program its module cell caches (compiled on first use), a fresh `RegExp` over `%RegExp.prototype%`; `__rx_escape(src)` — `EscapeRegExpPattern` (`/` outside a class and line terminators escaped, the empty pattern `(?:)`), shared by `source` and the renderer; `__rx_name(src, start, end, space)` — the id of a property name (units `start .. end` of the pattern) in a `NAMES` namespace, `-1` when absent, a leaf shared by `__rx_validate` and the guest parser (`NAMES` loaded by the caller). The Symbol methods (`emit/builtins/regexp_symbols.rs`) share inline emitters rather than helpers: `read_flags` (`ToString(Get(rx, "flags"))` and its `g` / `u`-or-`v` bits), `last_index_to_length`, `set_last_index` (a strict `Set`), `advance_string_index` (`AdvanceStringIndex`), `species_constructor` (`SpeciesConstructor(rx, %RegExp%)`) `[@@replace]` / `[@@split]` (the same file, part 2) also use them; their replacement templates go through the `GetSubstitution` emitter the String `replace` / `replaceAll` share (`string.rs` `emit_substitution`) |
 
 The string helpers work on code units at either width: `__concat` makes a
 two-byte result iff either operand is two-byte (widening the one-byte side)
@@ -1284,6 +1341,90 @@ width); `__str_index` is the fresh one-unit string at an index;
 `__json_escape` writes a lone surrogate as `\udxxx` (lowercase hex). Every
 helper that builds a string narrows a two-byte result whose units are all
 `<= 0xFF` (§5.2).
+
+**RegExp engine** (`emit/regexp/`). `__rx_compile` first asks
+`__rx_validate`, a routine-by-routine port of the compile-time parser
+(`crates/jsc-core/src/regexp`, the full grammar including named groups,
+`\p` syntax and the `v`-mode set grammar), so a constructor and a literal
+reject exactly the same patterns with the same `SyntaxIssue`; property names
+and values resolve through the generated `NAMES` table in both (the Rust
+parser reads `emit/regexp_data.rs`, the guest `__rx_name`), exact names and
+aliases only. It then reads
+the accepted pattern as code points under `u` / `v` and as code units otherwise
+and builds a 16-byte node
+buffer in a `TYPE_RAW` block (open groups are kept in the buffer; a first
+pass counts the capturing groups and records each group name, decoded to
+UTF-16 units, with its number), then compiles it with an explicit frame
+stack into a program block: header (`bits`, `ncap`, `nregs`, `names`, `code`,
+`code_len`, `classes`, `strings` at offsets `8 … 39`), the name table (per
+distinct name in first-appearance order its units and the ascending list of
+the groups sharing it, a duplicate named group having several; `names` = `0`
+without named groups), the class pool (per
+class a count and sorted, merged `(lo, hi)` pairs, canonicalized under `i`),
+the string-set pool of the `v`-mode classes with strings (`strings` = `0`
+without any: per set its end, then `(n, code points)` entries longest first,
+an `n = 1` entry standing for the class's single code points before the
+empty string), then the code (one opcode word, operands after it; the
+instruction set is listed in `emit/regexp/mod.rs`). The block holds no heap
+reference. Class
+escapes, `.`, `^` / `$` (with `m`), `\b` / `\B`, backreferences, lookahead,
+greedy and lazy quantifiers are X1 (outside `u` a class range with a class
+escape end is the union of its three atoms, as the compile-time parser
+accepts it); lookbehind is X3: its body is compiled right to left (each
+sequence reversed, a group's end `SAVE` before its start) and its character,
+class, single-character loop and backreference instructions carry the
+opcode's `dir` bit (`OP_BACKWARD`), so they read the character ending at the
+position (under `u` a surrogate pair ending there is one character) and move
+left; a nested lookahead reads forward again. Named groups and `\k<name>`
+are X3: a reference resolves through the name table, so it may precede its
+group (an unset group matches empty, as for `\N`), and a duplicate name's
+`BACKREF` operand names its group list (`BACKREF_LIST`): the first
+participating group is compared (at most one participates). Modifiers
+`(?ims-ims:…)` are X3: the compiler tracks the `i` / `m` / `s` bits per
+frame, so a modifiers group's literals and classes are canonicalized (and
+its `.` compiled) for its own bits; it emits `MOD bits` at the group's entry
+and `MOD` with the enclosing bits at its exit, and the VM's `MOD` replaces
+the bits that `CHAR`, `CLASS` / `NCLASS`, `BACKREF`, `^` / `$` and `\b` /
+`\B` read (with `i` under `u` also the extended word characters) after
+pushing a mode entry with the previous ones, which backtracking (and a
+negative lookaround) undoes like a capture write. The `d` flag is X3:
+`RegExpBuiltinExec` adds `indices` after `groups` (§22.2.7.8: a
+`[start, end]` pair per capture, `undefined` when unset, and its own
+`groups` of pairs, null-prototype, or `undefined` without named groups).
+Property escapes and the `v` flag are X4 (design/regexp.md §5.8, §5.9): a
+`\p{…}` / `\P{…}` is a class item naming its kind (`General_Category` value,
+`Script`, `Script_Extensions`, binary property, property of strings) and id;
+the compiler decodes its ranges from the property tables (`scx = X` is the
+`SC` runs of `X` minus every `SCX` range plus the `SCX` ranges whose set
+holds `X`; `Assigned` the complement of `Cn`) and a property of strings
+also pushes its strings. A `v`-mode class is a postfix program over (ranges,
+strings) sets — union by concatenation, intersection and subtraction between
+marks, a nested `[^…]` complemented over `U+0000 ..= U+10FFFF`, `\q{…}`
+strings — evaluated on a range scratch and a string stack. Under `i` outside
+`v` the whole class gets its case images once (a `\P{…}` complements first);
+under `v` every operand gets them before any complement or set operation,
+and strings are folded, so a complement leaves out every character whose
+canonical form is in the operand (`MaybeSimpleCaseFolding`). A class whose
+set holds strings compiles to `CLASS_STR class set`: the strings longest
+first, then the single code points, then the empty string, each later entry
+a choice (one backtrack entry at a time); backward inside a lookbehind.
+Invalid patterns raise `SyntaxError: Invalid regular
+expression: /<source>/<flags>: <message>`, invalid flags `SyntaxError:
+Invalid flags supplied to RegExp constructor '<flags>'` — the texts of
+`SyntaxIssue::render`, the messages from its table (`regexp/syntax.rs`).
+The `{n,m}` order check compares the exact decimal values; the program
+stores the bounds saturated. `__rx_match` is a loop over `pc`
+whose backtrack stack (`$__rx_stack`) holds 12-byte entries `(kind << 28 |
+pc, pos, aux)`: choices, undo records for capture and register writes and
+for `MOD` (the trail), the greedy / lazy single-character loop entries, and
+lookaround marks; a successful positive lookaround compacts the entries above
+its mark to their undo records (atomic but undoable), a negative one undoes them, so
+its captures are unset afterwards. Before each instruction the
+stack has room for the most entries one instruction pushes; growing it (from
+256 entries, doubling through `__alloc`) is its only allocation and the only
+place its frame is pushed. Past 4 Mi entries (`REGEXP_STACK_LIMIT`) it throws
+`RangeError: Maximum call stack size exceeded`; there is no step budget.
+Nothing in the engine recurses on the wasm stack.
 
 A helper is a non-allocating leaf, and so not a safepoint for its callers,
 only when `emit/roots.rs::helper_graph` declares it and all its callees are
@@ -1740,6 +1881,78 @@ realm image's binary intrinsic blocks, with their key and method-name
 strings, remain, as the data segments are not shaken. With the gate open
 shaking is unchanged.
 
+**RegExp intrinsics and gate** (design/regexp.md §3.8, §6.1). `%RegExp%`
+(a `CONSTRUCTOR | SELF_ALLOC` `TYPE_FUNCTION`, `length` 2, a non-writable
+`prototype`, `escape`, `get [@@species]`; the global `RegExp`) and
+`%RegExp.prototype%` (an ordinary object, not a `RegExp`: `constructor`,
+`exec`, the `dotAll` / `flags` / `global` / `hasIndices` / `ignoreCase` /
+`multiline` / `source` / `sticky` getters, `test`, `toString`, the
+`unicode` / `unicodeSets` getters, then `[@@match]`, `[@@matchAll]`,
+`[@@replace]`, `[@@search]`, `[@@split]`) and `%RegExpStringIteratorPrototype%` (hidden, over
+`%IteratorPrototype%`: `next` and `@@toStringTag` `"RegExp String
+Iterator"`) follow `%BigInt.prototype%` at the end of the image; none has a
+dirty bit, and there is no `compile` and no legacy static. The gate `sections.rs::program_has_regexp` (`Helpers::regexp`)
+is open iff the IR has a regular expression literal (`IrNode::RegExp`),
+names `RegExp` (a `GlobalGet` / `GlobalSet` or an `IrNode::Str`), names
+`match`, `matchAll` or `search` (an `IrNode::Str`: a member or property key
+or a string — those `String.prototype` methods `RegExpCreate` a primitive
+argument, §7.9), holds the global object, or meets any condition that
+leaves the module whole (§4.2), under which `search` is reachable by a name
+no body mentions: it converts a member key that may be a string at run time
+(`shake.rs::dynamic_key`: `"xa"[k]("a")`; a key that is never a string,
+such as `arr[0]` or `arr[i | 0]`, does not count), or it can keep a body
+that hands out a property chosen by a run-time key (`shake.rs::runtime_key`,
+an IR mirror of every `note_runtime_key` / `note_listed_values` site: it
+names `defineProperty`, `defineProperties`, `create`,
+`getOwnPropertyDescriptor(s)`, `__lookupGetter__` / `__lookupSetter__` or
+`stringify`; `get` while `%Reflect%` can be held, also as the method of a
+guarded builtin call whose key argument is not a constant (`Reflect.get(o,
+k)` lowers to an `IrNode::ProtoGuard` for `get`'s `Map` fast path and holds
+`get` as text, not as an `IrNode::Str`); `parse` or `assign`, an
+inline `Object.values` / `entries`, `JSON.parse` or an object spread / rest
+while a proxy can be held);
+`replace` / `replaceAll` / `split` never create a `RegExp` and leave it
+closed. With it closed the `RegExp` builtin bodies and `String.prototype`'s
+`match` / `matchAll` / `search` are `unreachable` stubs
+(`builtins::gated_off`), the collector and renderer carry no `CLASS_REGEXP`
+arm, and neither the engine's static strings nor the `RegExp`
+`__prop_throw` fragments (modes `52..=59`) are interned. An open gate also
+forces `has_accessors`: a `RegExp`'s `source`, `flags` and flag getters
+live on `%RegExp.prototype%`, so `__get` needs its accessor dispatch even
+when the program builds no accessor of its own. With it open,
+runtime shaking applies the **holder rule**: an entry owned by `%RegExp%`,
+`%RegExp.prototype%` or `%RegExpStringIteratorPrototype%` (a method by its
+key, the Symbol methods, the getters, the species accessor, `prototype` /
+`constructor`) counts only once its holder is held — the global `RegExp` is
+looked up, a kept body names the holder (a literal's `__rx_literal`, the
+constructor's `RegExpAlloc`, the `RegExpCreate` of `String.prototype.match`
+/ `matchAll` / `search`, `[@@matchAll]`'s iterator), or the program is
+left whole — so a `test` / `exec` key looked up on a program's own
+objects keeps no engine. No other builtin follows the rule.
+
+**The RegExp tables gate** (`RegExpGate::Literals` / `Open`,
+`program_needs_regexp_tables`). An open gate is split by whether the
+engine can compile a pattern with `\p` / `\P` or the `v` flag — the only
+patterns that read the property, string and name tables (passive segments
+`1`–`3`, §4.2). It can when a regular expression literal has one
+(`regexp::PatternInfo::uses_properties_or_v`, the compile-time parser's
+record), or when a pattern source or flags that are not a literal's can
+reach `__rx_compile`: every opening condition of the `RegExp` gate except
+the literal itself (the name `RegExp`, `match` / `matchAll` / `search`,
+the global object, a run-time key — so `new RegExp(s, f)`, `RegExpCreate`,
+subclassing and `new RegExp(/[a]/, "v")` all count), plus the names
+`constructor` (`/a/.constructor(s, "u")`) and `split` (a member or property
+key, a string, or a guarded `split` call): `[@@split]`'s
+`SpeciesConstructor` defaults to `%RegExp%` and constructs from the
+`source` / `flags` of any receiver (`"a".split({ __proto__: /x/, source:
+s, flags: "u" })`), as `[@@matchAll]` does under the name `matchAll`.
+Otherwise (`Literals`) every compiled pattern is a literal's source under
+its own flags; a valid source with a `\p` escape has the `u` or `v` flag,
+so none reads the tables, and the guest parsers' property and `v`-mode
+paths and the compiler's property decoding, set operations and string
+pool are `unreachable`. Segment `0` (`FOLD`, identifiers) is not gated:
+`i` and group names need it.
+
 **Global declarations.** Top-level `var`s and function declarations are
 global-object properties. A program that never observes the global object —
 no `globalThis` in any form and no top-level `this` — cannot tell, so they
@@ -1814,7 +2027,7 @@ held a symbol key costs one `HAS_SYMBOL_KEYS` test per level:
 | `@@toStringTag` | `Object.prototype.toString` (§7.9) |
 | `@@species` | `ArraySpeciesCreate` (§7.9), `SpeciesConstructor` in `Promise.prototype.then` / `finally` (§6.7) |
 | `@@isConcatSpreadable` | `Array.prototype.concat` (§7.9) |
-| `@@match`, `@@matchAll`, `@@replace`, `@@search`, `@@split` | the String methods given an object argument, and `IsRegExp` (§7.9) |
+| `@@match`, `@@matchAll`, `@@replace`, `@@search`, `@@split` | the String methods given an object argument, `match` / `matchAll` / `search` on the `RegExpCreate`d pattern otherwise, and `IsRegExp` (§7.9) |
 | `@@unscopables` | nothing (`with` is rejected); `Array.prototype[@@unscopables]` exists |
 
 **Guarded fast paths.** Specializations are optimizations over the generic
@@ -2121,6 +2334,15 @@ call site's check (§5.6). The rules:
 - wrappers as `[Number: 1]` / `[String: 'ab']` / `[Boolean: true]` /
   `[Symbol: Symbol(a)]` / `[BigInt: 1n]`, from their `[[PrimitiveValue]]` (a String wrapper's
   virtual indices are not listed);
+- a `RegExp` (`CLASS_REGEXP`, emitted only in a program that can create
+  one, §6.4) as `/source/flags`: `[[OriginalSource]]` escaped as the
+  `source` getter does (`__rx_escape`: `/` outside a class and line
+  terminators escaped, `(?:)` when empty) and `[[OriginalFlags]]`, then its
+  own enumerable properties (`/a/g { x: 1 }`; `lastIndex` is not
+  enumerable); a match result is an ordinary array with its `index`,
+  `input` and `groups` (`[ ll, index: 2, input: hello, groups: undefined ]`);
+  a RegExp String Iterator (`CLASS_ITERATOR` kind `22`, same gate) as
+  `Object [RegExp String Iterator] {}`;
 - `Map(N)` / `Set(N)`, `Promise { 42 }` / `Promise { <pending> }` /
   `Promise { <rejected> r }`, dates as ISO 8601 UTC (`Invalid Date` for a
   `NaN` time value);
@@ -4116,6 +4338,10 @@ lowering, so unreached code is checked too; spanned):
   the block, and lexical redeclarations (the block is a function-like scope:
   its top-level function declarations are var-scoped). swc reports several of
   these first, with its own messages.
+- `` `await` expressions are not allowed in arrow function parameters ``: an
+  arrow (async or not) whose parameters contain an `AwaitExpression` outside
+  nested functions and arrows (`async () => { (a = await x) => {} }`, where
+  `await` parses as one), ES2025 §15.3.1 `Contains`.
 
 swc's parser itself rejects `#constructor` (`Classes can't have a private
 field named '#constructor'.`), `super.#x`, and a private name as an object
@@ -4354,7 +4580,7 @@ extra ones ignored). Inline code is only a guarded fast path over them.
 | `Object` | `Object(v)` / `new Object(v)` (ToObject), `Object.keys`, `Object.values`, `Object.entries`, `Object.defineProperty`, `defineProperties`, `getOwnPropertyDescriptor`, `getOwnPropertyDescriptors`, `getOwnPropertyNames`, `getOwnPropertySymbols`, `preventExtensions`, `isExtensible`, `seal`, `isSealed`, `freeze`, `isFrozen` (§6.3; primitives: the setters return them, `isExtensible` is `false`, `isSealed` / `isFrozen` are `true`), `create`, `getPrototypeOf`, `setPrototypeOf`, `assign`, `hasOwn`, `is`, `fromEntries` (over any iterable; a bad entry closes its iterator); `Object.prototype.hasOwnProperty`, `isPrototypeOf`, `propertyIsEnumerable`, `toString` (`[object Tag]`: a string `@@toStringTag` on the receiver's chain, else the builtin tag; `Map`, `Set`, `WeakMap`, `WeakSet`, `WeakRef`, `FinalizationRegistry`, `Promise`, `Generator`, `AsyncGenerator`, `Symbol`, `Math`, `JSON` and the Array / String / Map / Set Iterator prototypes own a configurable-only `@@toStringTag`), `toLocaleString`, `valueOf`, the `__proto__` accessor, `__defineGetter__`, `__defineSetter__`, `__lookupGetter__`, `__lookupSetter__` |
 | `Function` | `Function.prototype.call`, `apply` (`CreateListFromArrayLike`: arrays, `arguments`, any object with `length`), `bind` (bound function exotic objects, §5.5), `toString` (always the `NativeFunction` form `function name() { [native code] }`: no source text is kept; the name is omitted unless it is an `IdentifierName`, optionally after `get `/`set `); `%Function.prototype%` `length`/`name`, `caller`/`arguments` `%ThrowTypeError%` accessors, `[@@hasInstance]` (`OrdinaryHasInstance`; non-writable, non-enumerable, non-configurable); `Function(..)` throws `TypeError` |
 | `Array` | `Array(n)` / `new Array(..)`, `Array.isArray`, `Array.of`, `Array.from(items, mapFn, thisArg)` (any iterable through its iterator, closed when `mapFn` or the define throws; else an array-like; `this` constructed when a constructor), `Array.fromAsync(items, mapFn, thisArg)` (the same over an async or sync iterable or an array-like, every element and mapped value awaited, §7.8); `push` / `pop` (variadic), `map`, `filter`, `forEach`, `reduce`, `reduceRight` (with or without an initial value; callbacks receive `(element, index, array)` and `thisArg`; every callback of the higher-order methods gets all its specified arguments — `reduce` / `reduceRight` `(acc, element, index, array)`, `sort` comparators `(a, b)` — the first `K` positionally and, when there are more, all of them in the spread argument array (§4.3): the inline loop allocates it once and refills it per call, and only when some user function gathers its arguments (a rest parameter or `arguments`) or the callback is a builtin, so other callbacks keep the plain `K`-slot call), `find`, `findIndex`, `findLast`, `findLastIndex`, `some`, `every`, `at`, `indexOf`, `lastIndexOf`, `includes`, `join`, `slice`, `concat`, `flat`, `flatMap`, `keys`, `values` (also `[@@iterator]`), `entries` (Array Iterators over `ToObject(this)`, re-reading `length` per step), `toString`, `toLocaleString` (`Invoke(element, "toLocaleString")` per element; `null` / `undefined` / holes are empty), and the mutating `splice`, `sort(comparefn)` (a stable bottom-up merge sort; `undefined`s last, holes after them), `reverse`, `shift`, `unshift`, `fill`, `copyWithin`, and the change-by-copy `with`, `toReversed`, `toSorted(comparefn)` (the same stable sort), `toSpliced` (each reads every index by `Get`, so holes become `undefined`, and returns a plain `ArrayCreate` array, never a species instance) — every method generic over array-likes; `map` / `filter` / `slice` / `splice` / `concat` / `flat` / `flatMap` create their result by `ArraySpeciesCreate` (`constructor[@@species]`; `%Array%`, `%Map%`, `%Set%` and `%Promise%` have the builtin `get [Symbol.species]` returning `this`), `concat` spreads the items `IsConcatSpreadable` accepts (`@@isConcatSpreadable`, else `IsArray`), and `Array.prototype[@@unscopables]` is the spec's `null`-prototype list |
-| `String` | `String(v)`, `new String(v)` (wrapper, virtual indices §5.3); `String.fromCharCode`, `String.fromCodePoint` (`RangeError` for a non-code-point; lone surrogates allowed), `String.raw` (over any `{ raw: array-like }`); `at`, `charAt`, `charCodeAt`, `codePointAt`, `concat`, `endsWith`, `includes`, `indexOf`, `isWellFormed`, `lastIndexOf`, `localeCompare` (code-unit order, not locale collation), `normalize` (all four forms; an unknown form is a `RangeError`), `padEnd`, `padStart`, `repeat` (a result past `MAX_STRING_LENGTH` code units is a `RangeError`, as for `padStart` / `padEnd`), `slice`, `split`, `startsWith`, `substring`, `toLowerCase`, `toUpperCase` (full Unicode default case mapping — `SpecialCasing`, `Final_Sigma` — per well-formed run, lone surrogates passed through, in the guest from static tables, `emit/unicode.rs`; a result past `MAX_STRING_LENGTH` code units is a `RangeError`), `toLocaleLowerCase`, `toLocaleUpperCase` (no locale data: the same mappings), `toWellFormed`, `trim`, `trimEnd`, `trimStart` (JS whitespace, one table), `toString`, `valueOf`, `[@@iterator]` (a String Iterator stepping one code point per `next` — a lead and trail surrogate pair is one two-unit string, a lone surrogate its own unit — through `__str_iter_next`); `search`, `match`, `matchAll`, `replace`, `replaceAll`, `split` call an object argument's `@@search` / `@@match` / `@@matchAll` / `@@replace` / `@@split` method with `(O, …)` before `ToString(this)` (`matchAll` / `replaceAll` first require an `IsRegExp` argument's `flags` to hold `g`), and `includes` / `startsWith` / `endsWith` throw a `TypeError` for an `IsRegExp` argument (`ToBoolean(arg[@@match])`); `search`, `match`, `replace`, `replaceAll` with string patterns (`$$`, `$&`, `` $` ``, `$'` substitutions; function replacers get `(match, position, string)`; the RegExp-syntax check of a `search` / `match` pattern runs in the guest); `.length`, indexing. Every generic method is `RequireObjectCoercible(this)` then `ToString(this)`; all run in the guest on code units (`emit/builtins/string.rs`; `normalize` over the generated Unicode tables of `emit/unicode.rs`: full decomposition, canonical ordering, then canonical composition for NFC / NFKC), surrogate pairs combined by `codePointAt` / `fromCodePoint` / `isWellFormed` |
+| `String` | `String(v)`, `new String(v)` (wrapper, virtual indices §5.3); `String.fromCharCode`, `String.fromCodePoint` (`RangeError` for a non-code-point; lone surrogates allowed), `String.raw` (over any `{ raw: array-like }`); `at`, `charAt`, `charCodeAt`, `codePointAt`, `concat`, `endsWith`, `includes`, `indexOf`, `isWellFormed`, `lastIndexOf`, `localeCompare` (code-unit order, not locale collation), `normalize` (all four forms; an unknown form is a `RangeError`), `padEnd`, `padStart`, `repeat` (a result past `MAX_STRING_LENGTH` code units is a `RangeError`, as for `padStart` / `padEnd`), `slice`, `split`, `startsWith`, `substring`, `toLowerCase`, `toUpperCase` (full Unicode default case mapping — `SpecialCasing`, `Final_Sigma` — per well-formed run, lone surrogates passed through, in the guest from static tables, `emit/unicode.rs`; a result past `MAX_STRING_LENGTH` code units is a `RangeError`), `toLocaleLowerCase`, `toLocaleUpperCase` (no locale data: the same mappings), `toWellFormed`, `trim`, `trimEnd`, `trimStart` (JS whitespace, one table), `toString`, `valueOf`, `[@@iterator]` (a String Iterator stepping one code point per `next` — a lead and trail surrogate pair is one two-unit string, a lone surrogate its own unit — through `__str_iter_next`); `search`, `match`, `matchAll`, `replace`, `replaceAll`, `split` call an object argument's `@@search` / `@@match` / `@@matchAll` / `@@replace` / `@@split` method with `(O, …)` before `ToString(this)` (`matchAll` / `replaceAll` first require an `IsRegExp` argument's `flags` to hold `g`), and `includes` / `startsWith` / `endsWith` throw a `TypeError` for an `IsRegExp` argument (`IsRegExp`, shared with the `RegExp` constructor: `ToBoolean(arg[@@match])` unless that is `undefined`, then whether `arg` is a `RegExp`); `search`, `match`, `matchAll` with any other argument (`undefined` the empty pattern) `RegExpCreate` it (`matchAll` with flags `"g"`; a pattern error is a `SyntaxError`) after `ToString(this)` and `Invoke` the new `RegExp`'s `@@search` / `@@match` / `@@matchAll` with `S`, so a patched `%RegExp.prototype%` method is called; `replace`, `replaceAll` with string patterns (`GetSubstitution`, shared with `RegExp.prototype[@@replace]`: `$$`, `$&`, `` $` ``, `$'`; with no captures and `namedCaptures` `undefined`, `$n` / `$nn` / `$<name>` stay literal; function replacers get `(match, position, string)`); `.length`, indexing. Every generic method is `RequireObjectCoercible(this)` then `ToString(this)`; all run in the guest on code units (`emit/builtins/string.rs`; `normalize` over the generated Unicode tables of `emit/unicode.rs`: full decomposition, canonical ordering, then canonical composition for NFC / NFKC), surrogate pairs combined by `codePointAt` / `fromCodePoint` / `isWellFormed` |
 | `Number` / `Boolean` | `Number(v)`, `Boolean(v)`, wrappers via `new`; `Number.isInteger`, `isSafeInteger`, `isFinite`, `isNaN` (no coercion), `Number.parseFloat` / `parseInt` (the global functions); `EPSILON`, `MAX_SAFE_INTEGER`, `MIN_SAFE_INTEGER`, `MAX_VALUE`, `MIN_VALUE`, `NaN`, `POSITIVE_INFINITY`, `NEGATIVE_INFINITY`; `Number.prototype.toString(radix)`, `toFixed`, `toExponential`, `toPrecision`, `toLocaleString` (= `toString()`), `valueOf`; `Boolean.prototype.toString`, `valueOf` |
 | `Math` | `sumPrecise(items)` (any iterable of numbers, else a `TypeError` after closing it; summed exactly in a fixed-point limb accumulator and rounded once; `NaN` / opposite infinities give `NaN`, no value or only `-0` gives `-0`), and every ES2025 function: `floor`, `ceil`, `round`, `trunc`, `abs`, `sqrt`, `sign`, `min`, `max`, `hypot` (variadic), `pow`, `clz32`, `fround`, `imul`, `f16round` (ES2026; binary16 through the guest `__f16_encode` / `__f16_decode`, §6.2) in wasm; `cbrt`, `log`, `log2`, `log10`, `log1p`, `exp`, `expm1`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh` as guest helpers (`emit/libm.rs`, a port of the `libm` crate's musl/msun algorithms, so results are the same on every host); `random` on the host (§6.1); `E`, `LN10`, `LN2`, `LOG10E`, `LOG2E`, `PI`, `SQRT1_2`, `SQRT2` |
 | `JSON` | `JSON.stringify(value, replacer, space)` (replacer function or property list, `space` number/string (a string's first 10 code units), `toJSON`, wrappers unwrapped, functions and symbols skipped, cycles throw, a lone surrogate written as `\udxxx`), `JSON.parse(text, reviver)` (in-wasm recursive descent, `\uXXXX` escapes incl. lone surrogates, reviver walk) |
@@ -4365,6 +4591,7 @@ extra ones ignored). Inline code is only a guarded fast path over them.
 | `Date` | `new Date()`, `new Date(value)` (a Date's time value, else `ToPrimitive(value)`: a string is parsed as by `Date.parse`, anything else `ToNumber`), `new Date(year, month[, date, hours, minutes, seconds, ms])` (UTC fields: `MakeDay` / `MakeTime`, `TimeClip`), `Date()` (current time as a string), `Date.now()`, `Date.UTC(year[, month, ..])`, `Date.parse(string)` (`ToString`, then a guest-side parser of exactly the Date Time String Format — `YYYY[-MM[-DD]]` or `±YYYYYY` (not `-000000`), optional `THH:mm[:ss[.sss]]` and `Z` / `±HH:mm`, range-checked fields, `24:00` only as `24:00:00.000`; date-only forms are UTC, a date-time without offset is local time = UTC — and the `toString` (`Www Mmm DD YYYY HH:mm:ss GMT±hhmm[ (..)]`) / `toUTCString` outputs; anything else is `NaN`, the result `TimeClip`ped); `getTime`, `valueOf`, `getFullYear`, `getMonth`, `getDate`, `getDay`, `getHours`, `getMinutes`, `getSeconds`, `getMilliseconds`, the `getUTC*` twins, `getTimezoneOffset` (`0`), Annex B `getYear`; `setMilliseconds`, `setSeconds`, `setMinutes`, `setHours`, `setDate`, `setMonth`, `setFullYear`, the `setUTC*` twins (same body, distinct functions), `setTime`, Annex B `setYear` (`thisTimeValue` first, then `ToNumber` of every argument in order, then a `NaN` time value returns `NaN` unstored — `setFullYear` / `setYear` start from `+0` — else `TimeClip` is stored and returned); `toISOString` (`RangeError` on an invalid date; expanded `±YYYYYY` years), `toJSON`, `toString` (`Thu Jan 01 1970 00:00:00 GMT+0000 (Coordinated Universal Time)`), `toDateString` (`Thu Jan 01 1970`), `toTimeString` (`00:00:00 GMT+0000 (Coordinated Universal Time)`), `toUTCString` (`Thu, 01 Jan 1970 00:00:00 GMT`; Annex B `toGMTString` is the same function object), `toLocaleString` / `toLocaleDateString` / `toLocaleTimeString` (the `toString` / `toDateString` / `toTimeString` texts) — the string forms sign a negative year and pad it to four digits (`-0001`) and render an invalid date as `Invalid Date` —, `[@@toPrimitive]` (configurable only) — local time is UTC (`LocalTZA = 0`), computed in wasm |
 | `Symbol` | `Symbol(desc)` (a fresh symbol; `new Symbol()` throws `TypeError`, though `Symbol` is a constructor for `IsConstructor`), `Symbol.for` / `Symbol.keyFor` (the hidden registry; `keyFor` of a non-symbol throws), the 13 well-known symbols (non-writable, non-enumerable, non-configurable); `Symbol.prototype.toString` (`Symbol(desc)`), `valueOf`, the `description` getter (a program that names `description` compiles the accessor dispatch of `__get`), `[@@toPrimitive]`, `[@@toStringTag]` `"Symbol"` (both configurable only), each over `thisSymbolValue` (a symbol or a `CLASS_SYMBOL` wrapper) |
 | `BigInt` | §6.10: `BigInt(v)` (a number must be integral, else `RangeError`; strings in every `StringIntegerLiteral` radix, else `SyntaxError`; `new BigInt()` throws `TypeError`, though `BigInt` is a constructor for `IsConstructor`), `BigInt.asIntN` / `asUintN`; `BigInt.prototype.toString(radix)`, `toLocaleString` (`toString()`, no locale data), `valueOf`, `@@toStringTag`; `Number(1n)`; every arithmetic, bitwise, shift, relational, equality and update operator on BigInts (§7.2) |
+| `RegExp` | design/regexp.md (stage X1): regular expression literals (early errors at compile time, §8; each evaluation a fresh object over its site's cached program, §6.2 `__rx_literal`) and `RegExp(pattern, flags)` / `new RegExp(..)` (`IsRegExp`: `@@match`, else a `RegExp`; a call returns a regexp pattern whose `constructor` is `%RegExp%` when `flags` is `undefined`; a `RegExp` pattern gives its `[[OriginalSource]]` and, for `undefined` flags, `[[OriginalFlags]]`, a regexp-like one its `source` / `flags`; `GetPrototypeFromConstructor(new.target)`; pattern and flag errors are `SyntaxError`s with the literal's text), `get RegExp[@@species]`, `RegExp.escape` (a non-string a `TypeError`; a leading ASCII letter or decimal digit `\xHH`, `SyntaxCharacter` and `/` backslashed, the `ControlEscape` units `\t \n \v \f \r`, the other punctuators, white space, line terminators and lone surrogates `\xHH` / `\uHHHH` in lowercase hex, everything else copied); `exec` (`RegExpBuiltinExec`: `lastIndex = ToLength(Get(R, "lastIndex"))` on every call, `0` without `g` / `y`; the scan advances one unit, one code point under `u`; `g` / `y` store the match end and reset `lastIndex` to `0` on failure with a strict `Set`; the result array has `index`, `input`, `groups`: `undefined` without named groups, else a null-prototype object with one property per distinct name in first-appearance order, the participating group's text or `undefined`; with `d` then `indices`: a `[start, end]` pair per capture, `undefined` when unset, with `groups` holding the pairs by name, or `undefined`), `test` (`RegExpExec`, honouring a user `exec`, whose result must be an object or `null`), `toString` (generic), `source` (`EscapeRegExpPattern`), the generic `flags` getter (`dgimsuvy` from the eight getters) and the flag getters (on `%RegExp.prototype%` itself `undefined`, `source` `"(?:)"`, `flags` `""`; any other non-`RegExp` a `TypeError`); the Symbol methods, generic over an object `this` (else `TypeError`) and running `RegExpExec` with every `lastIndex` / `flags` / `exec` access in spec order: `[@@match]` (`flags` from `ToString(Get(rx, "flags"))`; without `g` one `RegExpExec`; with `g` `lastIndex = 0`, then each match's `ToString(result[0])` collected, an empty one advancing `lastIndex` by `AdvanceStringIndex` — a code point when `flags` holds `u` or `v` — and `null` when nothing matched), `[@@matchAll]` (`SpeciesConstructor(R, %RegExp%)`, `Construct(C, «R, flags»)`, the `ToLength`ed `lastIndex` copied onto the matcher, a RegExp String Iterator whose `next` yields each match — once without `g` — advancing past empty matches, completes on `null` or a throw, and throws `TypeError` on a foreign receiver or while running) `[@@search]` (`lastIndex` set to `0` and restored only when not already `SameValue`; the result's `index` or `-1`), `[@@replace]` (generic `this`; `flags = ToString(Get(rx, "flags"))`; with `g` `lastIndex` is reset and every `RegExpExec` result collected, an empty match advancing `lastIndex` by `AdvanceStringIndex`; each result's `length`, `0`, `index` (clamped), captures and `groups` are read in that order; a callable gets `(matched, …captures, position, S[, groups])`, else `GetSubstitution` with `$n` / `$nn` (the two-digit form when it names a capture) and `$<name>` (`ToString(Get(ToObject(groups), name))`, literal when `groups` is `undefined`); results before the previous match's end are skipped), `[@@split]` (`C = SpeciesConstructor(rx, %RegExp%)`, `splitter = Construct(C, «rx, flags + "y"»)` — `y` only when missing; a `RegExp` pattern whose new flags keep its `d i m s u v` bits reuses its program, so the intact `%RegExp%` does not recompile —, `lim = ToUint32(limit)` after the construction, `undefined` `2^32 − 1`; the sticky splitter is retried at each position, captures spliced in, an empty string `[]` when the splitter matches it, else `[S]`). The engine (§6.2): flags `d g i m s u v y`; lookahead and lookbehind, named groups and duplicate named groups with `\k<name>`, modifiers `(?ims-ims:…)` (X3); property escapes `\p{…}` / `\P{…}` (`General_Category`, `Script`, `Script_Extensions`, the 53 binary properties, and under `v` the seven properties of strings; exact names and aliases, Unicode 17.0.0) and the `v` flag (set operations `&&` / `--`, nested classes, `\q{…}`, classes with strings matched longest first) (X4); a backtrack stack past 4 Mi entries throws `RangeError: Maximum call stack size exceeded`. Not provided: `RegExp.prototype.compile` and the legacy statics (Annex B) |
 | errors | §7.7 |
 | generators | `%GeneratorPrototype%` `next`, `return`, `throw` |
 | iterators | `%IteratorPrototype%[@@iterator]`, `%AsyncIteratorPrototype%[@@asyncIterator]` (both return `this`); the `next` of the Array, String, Map and Set Iterator prototypes (a receiver that is not an iterator of the family throws `TypeError: next method called on incompatible receiver`); `Iterator` (abstract: calling it, or `new` with `new.target === Iterator`, throws `TypeError`; a subclass constructs), `Iterator.prototype` (`%IteratorPrototype%`, non-writable) with `constructor` (`%Iterator%`) and `@@toStringTag` (`"Iterator"`) accessors whose setters are `SetterThatIgnoresPrototypeProperties` (a `TypeError` on a non-object or on `Iterator.prototype` itself; an own data property on any other receiver); `Iterator.from(O)` (`GetIteratorFlattenable`: strings are iterated, other primitives throw `TypeError`; an iterator inheriting `Iterator.prototype` is returned as is, any other is wrapped in a `CLASS_ITERATOR` object of kind `16` over `%WrapForValidIteratorPrototype%`, whose `next` / `return` forward to the wrapped record, `next` read once); the lazy helpers `Iterator.prototype.map` / `filter` / `take` / `drop` / `flatMap` (`this` must be an object; the argument is validated first — a non-callable callback is a `TypeError`, a `take` / `drop` limit goes through `ToNumber` and `NaN` or a negative integer is a `RangeError` — closing `this` on failure; then `next` is read once and a helper object is returned without stepping). A helper's `next` steps the underlying iterator only on demand; a throwing callback, or a `flatMap` result that is not an object (a string included) or not iterable, closes the underlying iterator; `take` closes it once the limit is reached; a `next` / `return` while the helper runs throws `TypeError`; `return()` closes the underlying iterator (and a `flatMap`'s open inner one first) and completes the helper. The eager helpers `reduce` / `toArray` / `forEach` / `some` / `every` / `find` validate `this` and the callback the same way, read `next` once and consume the iterator, passing a counter as the callback's last argument (`reduce` without an initial value starts from the first value with counter `1`, and throws `TypeError` on an empty iterator); a throwing callback closes the iterator under its throw, `some` / `every` / `find` close it on an early result, and a throw from `next` or a result's `value` propagates without closing. A program that names `Iterator`, `constructor`, `getPrototypeOf` or `setPrototypeOf` compiles the accessor dispatch of `__get` / `__set` |
@@ -4400,9 +4627,25 @@ without its `\r`. A span-less error prints its bare message. Because
 is recovered with `downcast_ref`.
 
 Representative messages: `cannot assign to constant binding: c`,
-`regular expression literals are not supported`, `with statements are not supported`,
+`Invalid regular expression: /a{2,1}/: numbers out of order in {} quantifier`,
+`with statements are not supported`,
 `async generator functions are unsupported`, `Invalid left-hand side in
 assignment`, `private name #x is not defined`.
+
+**Regular expression literals** are checked at compile time
+(`codegen/early.rs`) by `jsc_core::regexp::parse`, the full ES2025 pattern
+grammar with Annex B off (design/regexp.md §4). A pattern or flag error is a
+spanned early error over the whole literal, `Invalid regular expression:
+/<source>/<flags>: <reason>` (`Invalid flags supplied to RegExp constructor
+'<flags>'` for `u` with `v`; swc's lexer reports unknown, repeated and escaped
+flags first). An unknown property name or value in `\p{…}` / `\P{…}` is the
+`Invalid property name` early error. The reasons are `regexp::SyntaxIssue` (`regexp/syntax.rs`), each with a
+stable id and message shared with the guest parser's `SyntaxError`s; the
+corpus `tests/regexp_syntax_corpus.txt` pins both. A line terminator (U+2028 /
+U+2029, which swc's lexer lets through, or CR / LF) in a literal's body or
+flags is a spanned `Invalid regular expression: missing /`
+(`RegularExpressionNonTerminator`); it is a literal-only rule, so `new
+RegExp("\u2028")` is valid.
 
 **Run-time errors** carry no source span:
 
@@ -4468,7 +4711,14 @@ Errors are printed to stderr.
   `flag:async`: a raw source leaves no place to prepend `$DONE`.
   `WeakMap`, `WeakSet`, `WeakRef`, `FinalizationRegistry` and
   `symbols-as-weakmap-keys` are not listed (phase 4), nor is `BigInt`
-  (phase 5b, §6.10); `host-gc-required`
+  (phase 5b, §6.10); of the RegExp features (design/regexp.md §8.1)
+  `regexp-dotall` is eligible since stage X1, `regexp-lookbehind`,
+  `regexp-named-groups`, `regexp-duplicate-named-groups`,
+  `regexp-match-indices` and `regexp-modifiers` since X3,
+  `regexp-unicode-property-escapes`, `regexp-v-flag` and `RegExp.escape`
+  since X4, while the Annex B features `regexp-legacy-features` and
+  `legacy-regexp` stay listed;
+  `host-gc-required`
   stays, because a test cannot force a collection without a host hook
   (`$262.gc`), which jsc does not provide.
 - **Assembly** (`assemble.rs`). `raw` tests run byte-for-byte; all others are
@@ -4523,8 +4773,8 @@ Errors are printed to stderr.
   | `968dd97` | 19243 | 30014 | 47665 |
   | `eee36ef` | 19378 | 30014 | 47665 |
 
-  The current metric is its last row: **33555 / 36963 eligible tests pass
-  (≈ 90.8 %)**; `baseline.txt` holds the same 33555 paths. The drop in
+  The current metric is its last row: **35988 / 38229 eligible tests pass
+  (≈ 94.1 %)**; `baseline.txt` holds the same 35988 paths. The drop in
   rate at `d0f5e6a` is the 3180 newly eligible `async` tests (84 pass); at
   `15be3e0` the 3620 tests including `propertyHelper.js` became eligible
   (1413 pass).
@@ -4566,7 +4816,7 @@ not run it.
 - `cargo clippy --all-targets --workspace` (deny-warnings from the workspace lints)
 - `cargo test --doc --workspace`
 - `cargo shear`
-- `cargo run -p unicode-tables -- --check` (`emit/unicode_data.rs` matches the generator)
+- `cargo run -p unicode-tables -- --check` (`emit/unicode_data.rs` and `emit/regexp_data.rs` match the generator)
 - `cargo deny check`
 
 **Job `test`** (matrix of 4): `cargo nextest run --workspace --no-fail-fast
@@ -4687,8 +4937,9 @@ Each item below is current behaviour of this tree.
   variable or another non-literal, non-arithmetic expression, `a[i]` in a
   loop included, and on any use of `JSON.stringify`, `Object.create`,
   `Object.defineProperty` / `defineProperties` or descriptor reflection:
-  such a module carries the whole runtime. The Unicode tables
-  and the realm image are in every module.
+  such a module carries the whole runtime. Each of these also opens the
+  `RegExp` gate (§6.4), so it carries the regexp engine too. The
+  Unicode tables and the realm image are in every module.
 - The call-stack guard (§6.6) counts user-function calls only. Recursion
   inside the runtime that depends on data depth (`JSON.parse` /
   `JSON.stringify` nesting, the console renderer, a chain of proxies whose
@@ -4704,9 +4955,7 @@ Each item below is current behaviour of this tree.
   comparison and every guest `String.prototype` method are exact for any
   text, lone surrogates included. `localeCompare` is code-unit order, not
   locale collation, and the `toLocale*Case` methods use no locale data;
-  there are no ropes, so `s = s + x` in a loop is `O(n^2)`. `search` / `match` / `matchAll` interpret a string
-  pattern as RegExp source: a pattern with RegExp syntax throws a
-  `TypeError`, and `matchAll` (a RegExp string iterator) always throws one.
+  there are no ropes, so `s = s + x` in a loop is `O(n^2)`.
 - Symbol-keyed properties work on every object, and `@@iterator`,
   `@@toPrimitive`, `@@toStringTag`, `@@hasInstance`, `@@species`
   (`ArraySpeciesCreate`, and `SpeciesConstructor` in
@@ -4718,13 +4967,18 @@ Each item below is current behaviour of this tree.
 - `Symbol.iterator` and the other `Symbol.*` statics are not folded at
   compile time: a sealed `Symbol` compiles to the intrinsic's address, and the
   member is an ordinary `__get` on it.
-- Not available: `RegExp` (literals and constructor),
-  `Intl`, `eval`.
+- Not available: `Intl`, `eval`.
   The `Function` constructor throws `TypeError`.
 - A BigInt holds at most `2^24` bits (`RangeError: Maximum BigInt size
   exceeded`, §6.10.1; V8 allows `2^30`), and `BigInt.prototype.toLocaleString` ignores its locales
   and options (no `Intl`): the 6 locale tests of
   `intl402/BigInt/prototype/toLocaleString` fail (§6.10).
+- `RegExp` (design/regexp.md) has no Annex B pattern grammar (`/]/`, `/{/`,
+  `\a` and octal escapes are `SyntaxError`s), no `RegExp.prototype.compile`
+  and no legacy statics (`RegExp.$1`, `RegExp.lastMatch`, ...; the features
+  `regexp-legacy-features` and `legacy-regexp` stay denied, §10). A match
+  whose backtrack stack passes 4 Mi entries throws `RangeError: Maximum call
+  stack size exceeded`.
 - The builtin library is exactly §7.9.
 - Binary data has no `SharedArrayBuffer` or `Atomics` (no shared memory
   or agents; the features stay denied and the spec's
@@ -4764,17 +5018,17 @@ Each item below is current behaviour of this tree.
   `String` / `Number` exotic object: `String.prototype.valueOf()` throws
   `TypeError`, and `Object.prototype.toString.call(Number.prototype)` is
   `"[object Object]"`.
-- The remaining test262 failures of the phase-3 built-in families (347 of
-  built-ins/{Array 50, String 158, Function 133, Math 1, Number 4,
+- The remaining test262 failures of the phase-3 built-in families (185 of
+  built-ins/{Array 22, String 27, Function 130, Math 1, Number 4,
   AggregateError 1}; NativeErrors has none; counted at `61f46be` from the CI
   per-test results, after phase 5a removed the `void`, tagged-template and
-  `for-in` head causes; a few tests those causes hid now stop at `RegExp` or
-  the `Function` constructor; minus the 14 `Array.fromAsync` tests the spec
-  thenable assimilation fixes), by cause and owner:
+  `for-in` head causes; a few tests those causes hid now stop at the
+  `Function` constructor; minus the 14 `Array.fromAsync` tests the spec
+  thenable assimilation fixes and the 162 `RegExp` tests phase 5b
+  unblocked), by cause and owner:
 
   | cause | owner | Array | String | Function | Math | Number | AggregateError |
   |---|---|---|---|---|---|---|---|
-  | `RegExp` | phase 5b | 28 | 131 | 3 | | | |
   | `Function` constructor | unsupported (§14 open decisions) | | 4 | 124 | | | 1 |
   | `eval` / `Proxy` / `ArrayBuffer` | `eval` unsupported; the rest phase 5b | 21 | 19 | 4 | 1 | | |
   | `String.prototype` / `Number.prototype` are not exotic (above) | object model | | 3 | | | 4 | |
@@ -4828,6 +5082,9 @@ Each item below is current behaviour of this tree.
 - Case-mapping tables are Unicode 17.0.0 (Rust std) and normalization tables
   Unicode 18.0.0 (`icu_normalizer` 2.4.0), so behaviour can differ only on code
   points new in 18.0.
+- The RegExp tables (case folding, the identifier rules, property escapes,
+  properties of strings) are the vendored UCD 17.0.0 / Emoji 17.0 files of
+  `tools/unicode-tables/data/` (§4.2).
 - An `Error` whose `name` or `message` is a non-string object closing a cycle
   gets no `<ref *N>` marker.
 - The renderer's `Error` `name` / `message` lookup materializes a lazy
@@ -4935,7 +5192,8 @@ steps.
 - All remaining early errors.
 - ES modules: `import`/`export` across files, bundled at compile time into one
   module.
-- `RegExp`; `BigInt` (phase 5b, done: §6.10).
+- `RegExp` (phase 5b, done: design/regexp.md, §6.2, §7.9); `BigInt`
+  (phase 5b, done: §6.10).
 - Binary data: `ArrayBuffer`, typed arrays (incl. `Float16Array` and the
   BigInt kinds), `DataView`, `Math.f16round`, `Uint8Array` base64 / hex
   (phase 5b, done: §5.2, §6.2, §6.3, §7.9).
@@ -4964,6 +5222,3 @@ steps.
   interpreter.
 - `Intl`: unsupported, or an optional module.
 - Sloppy mode: strict mode only, permanently or not.
-- `RegExp` engine: written for the guest, or an existing engine compiled in
-  (decide before phase 5).
-  Proposed design: `design/regexp.md` (a guest engine, awaiting approval).

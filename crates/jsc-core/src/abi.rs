@@ -155,6 +155,32 @@ pub(crate) const CLASS_ITERATOR: u8 = 8;
 /// [`WRAPPER_VALUE_OFFSET`].
 pub(crate) const CLASS_BIGINT: u8 = 9;
 
+/// [`TYPE_OBJECT`] `class` byte: a `RegExp` instance (design/regexp.md §3.7),
+/// a [`REGEXP_BLOCK_SIZE`]-byte block. Own table entry 0 is always
+/// `lastIndex` (writable, non-enumerable, non-configurable); the payload is
+/// `[[OriginalSource]]` @[`REGEXP_SOURCE_OFFSET`], `[[OriginalFlags]]`
+/// @[`REGEXP_FLAGS_OFFSET`], the raw program block ref
+/// @[`REGEXP_PROGRAM_OFFSET`] (`0` = `[[RegExpMatcher]]` absent) and the
+/// eight flag bits @[`REGEXP_BITS_OFFSET`].
+pub(crate) const CLASS_REGEXP: u8 = 10;
+
+/// Offset of a `RegExp` instance's `[[OriginalSource]]` string jsval.
+pub(crate) const REGEXP_SOURCE_OFFSET: u32 = OBJ_PREFIX_SIZE;
+
+/// Offset of a `RegExp` instance's `[[OriginalFlags]]` string jsval.
+pub(crate) const REGEXP_FLAGS_OFFSET: u32 = OBJ_PREFIX_SIZE + 8;
+
+/// Offset of a `RegExp` instance's `u32` program block ref (a `TYPE_RAW`
+/// leaf, `0` before `RegExpInitialize`).
+pub(crate) const REGEXP_PROGRAM_OFFSET: u32 = OBJ_PREFIX_SIZE + 16;
+
+/// Offset of a `RegExp` instance's `u32` flag bits (`d=1 g=2 i=4 m=8 s=16
+/// u=32 v=64 y=128`, design/regexp.md §4.3).
+pub(crate) const REGEXP_BITS_OFFSET: u32 = OBJ_PREFIX_SIZE + 20;
+
+/// Byte size of a `RegExp` instance block.
+pub(crate) const REGEXP_BLOCK_SIZE: u32 = OBJ_PREFIX_SIZE + 24;
+
 /// Offset of a wrapper object's `[[PrimitiveValue]]` jsval (an `i64`) from
 /// its base, right after the object-family prefix.
 pub(crate) const WRAPPER_VALUE_OFFSET: u32 = OBJ_PREFIX_SIZE;

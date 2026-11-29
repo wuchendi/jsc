@@ -25,10 +25,10 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use wasm_encoder::{
-    BlockType, CodeSection, ConstExpr, DataSection, ElementSection, Elements, EntityType,
-    ExportKind, ExportSection, Function, FunctionSection, GlobalSection, GlobalType, Ieee64,
-    ImportSection, Instruction, MemArg, MemorySection, MemoryType, Module, RefType, TableSection,
-    TableType, TypeSection, ValType,
+    BlockType, CodeSection, ConstExpr, DataCountSection, DataSection, ElementSection, Elements,
+    EntityType, ExportKind, ExportSection, Function, FunctionSection, GlobalSection, GlobalType,
+    Ieee64, ImportSection, Instruction, MemArg, MemorySection, MemoryType, Module, RefType,
+    TableSection, TableType, TypeSection, ValType,
 };
 
 use builder::{FnBuilder, LocalClass, Sink, TempClass};
@@ -250,11 +250,32 @@ const FIN_JOBS_GLOBAL: u32 = 45;
 /// entry and every return counts it down.
 const CALL_DEPTH_GLOBAL: u32 = 46;
 
+/// The `RegExp` fold table (`$__rx_fold`, raw `i32` ref to a `TYPE_RAW` block,
+/// init 0 = not loaded): `__rx_load_fold` copies the passive `FOLD` segment
+/// into a block on first use (design/regexp.md §3.8). A collector root.
+const RX_FOLD_GLOBAL: u32 = 47;
+/// The `RegExp` backtrack stack (`$__rx_stack`, raw `i32` ref to a `TYPE_RAW`
+/// block, init 0 = none): `__rx_match` grows it on demand and drops it
+/// after a match that grew it past its first size (design/regexp.md §3.4).
+/// A collector root.
+const RX_STACK_GLOBAL: u32 = 48;
+/// The `RegExp` property tables (`$__rx_props`, raw `i32` ref to a `TYPE_RAW`
+/// block, init 0 = not loaded): `__rx_load_props` copies the passive
+/// properties segment into a block on first use (design/regexp.md §3.8). A
+/// collector root.
+const RX_PROPS_GLOBAL: u32 = 49;
+/// The `RegExp` properties of strings (`$__rx_strings`, as
+/// [`RX_PROPS_GLOBAL`]), loaded by `__rx_load_strings`. A collector root.
+const RX_STRINGS_GLOBAL: u32 = 50;
+/// The `RegExp` property names (`$__rx_names`, as [`RX_PROPS_GLOBAL`]),
+/// loaded by `__rx_load_names`. A collector root.
+const RX_NAMES_GLOBAL: u32 = 51;
+
 /// The wasm global index of module cell `0` (`IrNode::ModuleCell`); module cell
 /// `n` is global `MODULE_CELL_GLOBAL_BASE + n` (i64 cell pointers, appended after
-/// the renderer, RNG, promise-engine and collector globals and set in `main`'s
-/// prologue).
-const MODULE_CELL_GLOBAL_BASE: u32 = 47;
+/// the renderer, RNG, promise-engine, collector and `RegExp` globals and set in
+/// `main`'s prologue).
+const MODULE_CELL_GLOBAL_BASE: u32 = 52;
 
 /// An array hole (see [`abi::HOLE`]): the element-slot bit pattern of a
 /// missing element. Every element read maps it to `undefined`.
@@ -534,7 +555,7 @@ const NULLISH_ERROR_STRS: [&str; 9] = [
 
 /// The `(prefix, suffix)` fragments `__prop_throw` wraps around `String(key)`
 /// for each keyed `TypeError` mode, indexed by mode.
-const PROP_KEYED_MSGS: [(i32, &str, &str); 35] = [
+const PROP_KEYED_MSGS: [(i32, &str, &str); 38] = [
     (
         PROP_THROW_READ_ONLY,
         "Cannot assign to read only property '",
@@ -686,6 +707,21 @@ const PROP_KEYED_MSGS: [(i32, &str, &str); 35] = [
         "Cannot freeze array buffer views with elements",
         "",
     ),
+    (
+        PROP_THROW_RX_METHOD,
+        "Method RegExp.prototype.",
+        " called on incompatible receiver",
+    ),
+    (
+        PROP_THROW_RX_GETTER,
+        "RegExp.prototype.",
+        " getter called on incompatible receiver",
+    ),
+    (
+        PROP_THROW_RX_EXEC_RESULT,
+        "exec result must be an object or null",
+        "",
+    ),
 ];
 /// The `.message` and `.stack` of the `RangeError` `__array_set_length` raises
 /// for a `length` write whose value is not a valid array length.
@@ -819,6 +855,29 @@ const PROP_THROW_TA_SEAL: i32 = 47;
 /// `__prop_throw`'s `mode` argument: `Object.freeze` of a typed array with
 /// elements (the `key` is the empty string).
 const PROP_THROW_TA_FREEZE: i32 = 48;
+/// `__prop_throw`'s `mode` argument: a `RegExp.prototype` method (the `key`,
+/// its name: `exec`, `test`, `toString`) on an incompatible receiver
+/// (design/regexp.md §6.3, §6.4). Modes `52..=59` belong to the `RegExp`
+/// workstream (`49..=51` stay unused): `52` this, `53`
+/// [`PROP_THROW_RX_GETTER`], `54` [`PROP_THROW_RX_EXEC_RESULT`], `55..=59`
+/// reserved for the later `RegExp` stages. Their fragments are interned only
+/// in a program that can create a `RegExp` ([`Helpers::regexp`]), by
+/// `builtins::regexp_strings`.
+const PROP_THROW_RX_METHOD: i32 = 52;
+/// `__prop_throw`'s `mode` argument: a `RegExp.prototype` getter (the `key`,
+/// its property name: `flags`, `source`, `global`, ..) on a receiver that is
+/// neither a `RegExp` nor (for `source` and the flag getters)
+/// `%RegExp.prototype%`.
+const PROP_THROW_RX_GETTER: i32 = 53;
+/// `__prop_throw`'s `mode` argument: a user `exec` (`RegExpExec`) whose
+/// result is neither an object nor `null` (the `key` is the empty string).
+const PROP_THROW_RX_EXEC_RESULT: i32 = 54;
+
+/// Whether `mode` is one of the `RegExp` workstream's `__prop_throw` modes
+/// (`52..=59`).
+const fn is_regexp_prop_mode(mode: i32) -> bool {
+    52 <= mode && mode <= 59
+}
 /// The fragment `__private_in` splices between `#x` and `String(o)`.
 const PRIVATE_IN_MID: &str = "' in ";
 
@@ -1021,6 +1080,27 @@ enum BigIntGate {
     /// No `BigInt` can exist.
     Closed,
     /// A `BigInt` may exist.
+    Open,
+}
+
+/// The design/regexp.md §3.8 reachability gate: whether the program can
+/// create a `RegExp` — a regular expression literal, the name `RegExp` (an
+/// identifier, a member or property name, a string) or the global object —
+/// and whether the engine can compile a pattern that reads the property
+/// tables (DESIGN.md §6.4). When closed, the `RegExp` builtins are
+/// `unreachable` stubs, the collector and the renderer carry no
+/// `CLASS_REGEXP` arm and no engine string is interned.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RegExpGate {
+    /// No `RegExp` can exist.
+    Closed,
+    /// A `RegExp` may exist, but the engine only ever compiles the source
+    /// and flags of a literal, none with `\p` / `\P` or the `v` flag: the
+    /// guest compiler's property and `v`-mode paths are `unreachable`, so
+    /// the property, string and name tables (passive segments 1-3) and
+    /// their loaders are shaken out.
+    Literals,
+    /// A `RegExp` may exist and any pattern may reach the compiler.
     Open,
 }
 
@@ -1230,6 +1310,9 @@ struct Helpers<'a> {
     /// Whether the program can produce a `BigInt` (DESIGN.md §6.10.9
     /// reachability gate; see [`Helpers::bigints`]).
     bigint_gate: BigIntGate,
+    /// Whether the program can create a `RegExp` (design/regexp.md §3.8
+    /// reachability gate; see [`Helpers::regexp`]).
+    regexp_gate: RegExpGate,
     /// Base address of the Unicode tables (see [`unicode`]).
     unicode: i32,
     /// Base address of the `__fn_info` table (see [`FnLayout`]). The static
@@ -1504,6 +1587,19 @@ impl Helpers<'_> {
     /// reachability gate, [`Self::bigint_gate`]).
     fn bigints(self) -> bool {
         self.bigint_gate == BigIntGate::Open
+    }
+
+    /// Whether the program can create a `RegExp` (design/regexp.md §3.8
+    /// reachability gate, [`Self::regexp_gate`]).
+    fn regexp(self) -> bool {
+        self.regexp_gate != RegExpGate::Closed
+    }
+
+    /// Whether the engine can compile a pattern with `\p` / `\P` or the `v`
+    /// flag ([`RegExpGate::Open`]): only then are the guest compiler's
+    /// property and `v`-mode paths emitted (DESIGN.md §6.4).
+    fn regexp_tables(self) -> bool {
+        self.regexp_gate == RegExpGate::Open
     }
 
     /// `__ab_alloc(size) -> block | 0` (see [`binary`]).
@@ -1784,6 +1880,8 @@ mod object;
 mod promise_engine;
 mod props;
 mod realm;
+mod regexp;
+pub(crate) mod regexp_data;
 mod registry;
 mod render;
 mod roots;
@@ -2043,15 +2141,18 @@ pub fn emit(program: &IrProgram, options: CompileOptions) -> Vec<u8> {
     for body in &bodies {
         code.function(body);
     }
-    module.section(&code);
 
-    // Data section (after code): the string-literal blobs and the intern table.
+    // Data section (after code; built first for the data count section that
+    // `memory.init` needs before the code): the passive RegExp segments,
+    // empty when their loader was shaken (design/regexp.md §3.8), the
+    // string-literal blobs and the intern table.
     let mut data = emit_data_section(
         &offsets,
         &intern,
         &program.functions,
         layout,
         helpers.bigints(),
+        regexp::passive_segments(&bodies, helpers),
     );
     data.active(
         0,
@@ -2059,6 +2160,8 @@ pub fn emit(program: &IrProgram, options: CompileOptions) -> Vec<u8> {
         gc::root_list(&static_roots),
     );
     libm::emit_data(&mut data);
+    module.section(&DataCountSection { count: data.len() });
+    module.section(&code);
     module.section(&data);
 
     module.finish()

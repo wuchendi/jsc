@@ -75,10 +75,10 @@ test262 is the primary metric. `crates/jsc-test262` runs the official suite at a
 
 - `scripts/test262-fetch.sh` checks out tc39/test262 into `.tmp/test262`.
 - Tests run against the official harness files in that checkout, unmodified: `"use strict";` + `sta.js` + `assert.js` + the test's includes + the test source, compiled and run as `jsc FILE`. Includes that do not compile make their tests ineligible.
-- `tests/test262/unsupported-features.txt` lists the feature tags that make a test ineligible (RegExp, SharedArrayBuffer, Atomics, Intl, Temporal, …). Tests flagged `module` or `noStrict` (and `raw` tests flagged `async`) are ineligible as well; other `async` tests run with the official `doneprintHandle.js` and pass on `Test262:AsyncTestComplete`.
+- `tests/test262/unsupported-features.txt` lists the feature tags that make a test ineligible (regexp-legacy-features, SharedArrayBuffer, Atomics, Intl, Temporal, …). Tests flagged `module` or `noStrict` (and `raw` tests flagged `async`) are ineligible as well; other `async` tests run with the official `doneprintHandle.js` and pass on `Test262:AsyncTestComplete`.
 - `tests/test262/baseline.txt` is the set of passing tests; `tests/test262/history.tsv` records `pass` / `eligible` / `total` per commit from a full run (`--history`).
 
-Current result (last row of `tests/test262/history.tsv`): **33555 pass / 36963 eligible (90.8%)**.
+Current result (last row of `tests/test262/history.tsv`): **35988 pass / 38229 eligible (94.1%)**.
 
 ```bash
 bash scripts/test262-fetch.sh
@@ -130,11 +130,12 @@ Details are in [DESIGN.md](DESIGN.md).
 
 - **Strict-mode semantics only.** Sloppy-mode constructs such as `with` or assigning an undeclared variable are compile errors.
 - **Memory.** A precise mark-sweep collector frees unreachable blocks; the heap is capped at 512 MiB, and exhausting it throws a catchable `RangeError: out of memory`.
-- **Missing built-ins.** No `RegExp` (regex literals are rejected), `SharedArrayBuffer` / `Atomics`, `Intl`, `eval` or the `Function` constructor; no ES modules.
+- **`RegExp` without Annex B.** `RegExp` is complete for ES2026 (every flag including `v`, `\p{…}` over Unicode 17.0.0, lookbehind, named groups, modifiers, `RegExp.escape`), but has no Annex B pattern grammar (`/]/`, `\a` or octal escapes are `SyntaxError`s), no `RegExp.prototype.compile` and no legacy statics such as `RegExp.$1`; a match that needs more than 4 Mi backtrack entries throws `RangeError`.
+- **Missing built-ins.** No `SharedArrayBuffer` / `Atomics`, `Intl`, `eval` or the `Function` constructor; no ES modules.
 
 ## Roadmap
 
-The remaining language features (ES modules, `RegExp`, …), performance work, and productization; see [DESIGN.md](DESIGN.md#14-roadmap).
+The remaining language features (ES modules, …), performance work, and productization; see [DESIGN.md](DESIGN.md#14-roadmap).
 
 ## License
 

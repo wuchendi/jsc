@@ -220,6 +220,22 @@ fn emit_node_inner(
         IrNode::ModuleCell(slot) => {
             function.instruction(&Instruction::GlobalGet(MODULE_CELL_GLOBAL_BASE + slot));
         }
+        IrNode::RegExp {
+            site,
+            source,
+            flags,
+        } => {
+            // `__rx_literal(cell, source, flags)` (design/regexp.md §3.5):
+            // the site's module cell caches the program; a failed compile
+            // (a parser parity bug) or an allocation failure is pending.
+            let at = |text: &JsStr| strings.get_str(text).copied().unwrap_or(HEAP_BASE);
+            function.instruction(&Instruction::GlobalGet(MODULE_CELL_GLOBAL_BASE + site));
+            function.instruction(&Instruction::I32WrapI64);
+            function.instruction(&Instruction::I32Const(at(source)));
+            function.instruction(&Instruction::I32Const(at(flags)));
+            function.instruction(&Instruction::Call(helpers.rx_literal()));
+            emit_propagate_if_pending(function, helpers);
+        }
         IrNode::IsHole(operand) => {
             // Compare the raw bits to the TDZ hole and box the i32 result as a
             // boolean jsval (the i32 scratch carries the cond past the two consts).

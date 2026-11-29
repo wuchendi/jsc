@@ -9,6 +9,17 @@ use registry::{Core, Group, Sig, Tail};
 /// all `i64`), so a single `call_indirect` type serves them all; user function
 /// `i` (0-based) is wasm function `i + 1`. The runtime helpers follow, declared
 /// by [`registry::declare`].
+/// The WASI import signatures, in import order.
+const IMPORT_SIGS: [Sig; IMPORT_FUNC_COUNT as usize] = {
+    use ValType::{I32, I64};
+    [
+        (&[I32, I32, I32, I32], &[I32]), // fd_write(fd, iovs, iovs_len, nwritten)
+        (&[I32, I64, I32], &[I32]),      // clock_time_get(id, precision, time)
+        (&[I32, I32], &[I32]),           // random_get(buf, buf_len)
+        (&[I32], &[]),                   // proc_exit(rval)
+    ]
+};
+
 pub(super) fn build_type_and_function_sections<'a>(
     program: &'a IrProgram,
     unwind: &'a RefCell<Unwind>,
@@ -19,7 +30,6 @@ pub(super) fn build_type_and_function_sections<'a>(
     Helpers<'a>,
     [u32; IMPORT_FUNC_COUNT as usize],
 ) {
-    use ValType::{I32, I64};
     let mut types = TypeSection::new();
     let mut functions = FunctionSection::new();
     types.ty().function([], [ValType::I64]); // type 0: main
@@ -108,9 +118,12 @@ pub(super) fn build_type_and_function_sections<'a>(
         gathers_arguments: program_any(program, |n| matches!(n, IrNode::SpreadArgsGlobal)),
         // A proxy trap runs user code at any property access, as a getter
         // does (DESIGN.md §6.11); a BigInt typed-array element read may run
-        // out of memory, leaving a `RangeError` pending (DESIGN.md §6.3).
+        // out of memory, leaving a `RangeError` pending (DESIGN.md §6.3); a
+        // `RegExp` reads its `source` / `flags` / flag getters off
+        // `%RegExp.prototype%` (design/regexp.md §6.4).
         has_accessors: program_has_accessors(program)
             || program_has_proxies(program)
+            || program_has_regexp(program)
             || (has_binary && program_has_bigint(program)),
         dirty_tracking: program_tests_dirty_bits(program),
         binary: if has_binary {
@@ -121,16 +134,11 @@ pub(super) fn build_type_and_function_sections<'a>(
         proxy_gate: proxy_gate(program),
         reflect_gate: reflect_gate(program),
         bigint_gate: bigint_gate(program),
+        regexp_gate: regexp_gate(program),
         unicode: layout.unicode,
         fn_info: layout.info,
     };
-    let signatures: [Sig; IMPORT_FUNC_COUNT as usize] = [
-        (&[I32, I32, I32, I32], &[I32]), // fd_write(fd, iovs, iovs_len, nwritten)
-        (&[I32, I64, I32], &[I32]),      // clock_time_get(id, precision, time)
-        (&[I32, I32], &[I32]),           // random_get(buf, buf_len)
-        (&[I32], &[]),                   // proc_exit(rval)
-    ];
-    let import_types = registry::declare(&mut types, &mut functions, fn_type, &signatures);
+    let import_types = registry::declare(&mut types, &mut functions, fn_type, &IMPORT_SIGS);
     let import_types = std::array::from_fn(|i| import_types.get(i).copied().unwrap_or(0));
 
     (types, functions, helpers, import_types)
@@ -258,19 +266,19 @@ pub(super) fn build_globals(
     // collection), `$__gc_reserve` (taken by the first collection), the
     // weak list heads `$__gc_weak`, `$__gc_weak_refs`, `$__gc_weak_regs` (1,
     // the empty list's sentinel), then `$__kept_objects` and `$__fin_jobs`
-    // (0, none).
+    // (0, none); then `$__call_depth` and the RegExp `$__rx_fold`,
+    // `$__rx_stack`, `$__rx_props`, `$__rx_strings` and `$__rx_names` (0).
     let budget = if gc.stress == 0 {
         abi::GC_MIN_BUDGET.cast_signed()
     } else {
         0
     };
-    for init in [budget, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0] {
+    for init in [
+        budget, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0,
+    ] {
         let (ty, init) = mut_i32(init);
         globals.global(ty, &init);
     }
-    // `$__call_depth` (i32, 0).
-    let (ty, init) = mut_i32(0);
-    globals.global(ty, &init);
     // The module-cell pointers (i64, index `MODULE_CELL_GLOBAL_BASE + n`), set in
     // `main`'s prologue before any user code runs.
     for _ in 0..gc.module_cells {
@@ -286,8 +294,9 @@ pub(super) fn build_globals(
     globals
 }
 
-/// Build the data section from the string-literal offset map: one active segment
-/// per literal, each a string block `[type][gc][flags][class][len:u32 LE][data]`
+/// Build the data section: first the `passive` `RegExp` segments (indices
+/// `0..`, design/regexp.md §3.8), then from the string-literal offset map one
+/// active segment per literal, each a string block `[type][gc][flags][class][len:u32 LE][data]`
 /// written at its compile-time offset in canonical form ([`str_data`]; `len`
 /// counts code units), its `flags` already `INTERNED`, plus `TWO_BYTE` for
 /// UTF-16 data and `ARRAY_INDEX` for a canonical index spelling, in ascending
@@ -301,10 +310,16 @@ pub(super) fn emit_data_section(
     functions: &[IrFunction],
     layout: FnLayout,
     bigints: bool,
+    passive: [Vec<u8>; 4],
 ) -> DataSection {
     let mut segments: Vec<(&JsStr, i32)> = offsets.iter().collect();
     segments.sort_by_key(|(_, offset)| *offset);
     let mut data = DataSection::new();
+    // The passive RegExp segments first: `memory.init` names them by index
+    // (design/regexp.md §3.8).
+    for bytes in passive {
+        data.passive(bytes);
+    }
     // The static out-of-memory line and its iovec.
     let line = abi::OOM_LINE.as_bytes();
     let mut oom = Vec::with_capacity(8 + line.len());
@@ -508,7 +523,17 @@ pub(super) fn collect_strings(program: &IrProgram) -> (StrOffsets, i32) {
         .chain(builtins::gated_strings(
             program_has_proxies(program),
             program_has_reflect(program),
-        ));
+        ))
+        .chain(
+            program_has_regexp(program)
+                .then(|| {
+                    regexp::strings()
+                        .chain(builtins::regexp_strings())
+                        .chain([builtins::TAG_REGEXP])
+                })
+                .into_iter()
+                .flatten(),
+        );
     for text in realm_strs {
         strs.add(text);
     }
@@ -1314,6 +1339,10 @@ pub(super) fn collect_node<'a>(node: &'a IrNode, strs: &mut Strs<'a>) {
             seed_prop_strs(strs);
             collect_node(value, strs);
         }
+        IrNode::RegExp { source, flags, .. } => {
+            strs.add_units(source);
+            strs.add_units(flags);
+        }
         IrNode::ErrorProto(_)
         | IrNode::Intrinsic(_)
         | IrNode::IteratorSymbol
@@ -1378,8 +1407,12 @@ fn seed_callee_error<'a>(text: CalleeErrorText<'a>, strs: &mut Strs<'a>) {
 /// Seed the member-store guard's [`PROP_ERROR_STRS`] so `__prop_throw` finds
 /// their `[len][utf8]` blobs in the data segment; see [`collect_node`].
 fn seed_prop_strs(strs: &mut Strs<'_>) {
+    // The RegExp modes' fragments are interned behind the RegExp gate
+    // (`builtins::regexp_strings`); `__prop_throw` never selects them in a
+    // program that cannot create a `RegExp`.
     let keyed = PROP_KEYED_MSGS
         .iter()
+        .filter(|&&(mode, _, _)| !is_regexp_prop_mode(mode))
         .flat_map(|&(_, prefix, suffix)| [prefix, suffix]);
     for s in PROP_ERROR_STRS.into_iter().chain(keyed) {
         strs.add(s);
@@ -1451,6 +1484,94 @@ fn program_has_proxies(program: &IrProgram) -> bool {
         }
         n => holds_global(n),
     })
+}
+
+/// Whether the program can create a `RegExp` (design/regexp.md §3.8): it has
+/// a regular expression literal or [`reaches_regexp`]. When not, the
+/// `RegExp` builtins are stubs, the collector and renderer carry no
+/// `CLASS_REGEXP` arm and none of the engine's static strings is interned.
+fn program_has_regexp(program: &IrProgram) -> bool {
+    let (reflect, proxies) = (program_has_reflect(program), program_has_proxies(program));
+    program_any(program, |n| {
+        matches!(n, IrNode::RegExp { .. }) || reaches_regexp(n, reflect, proxies)
+    })
+}
+
+/// Whether the user node `node` can make `%RegExp%` or `RegExpCreate`
+/// reachable without a regular expression literal: it names `RegExp` as a
+/// global, a member or property key or a string literal, names `match` /
+/// `matchAll` / `search` as a member or property key or a string literal
+/// (`String.prototype`'s methods `RegExpCreate` a primitive argument), it
+/// [`holds_global`] (which can find `RegExp` by a run-time key), or it
+/// converts a run-time member key ([`shake::dynamic_key`]) or can keep a
+/// builtin that hands out a property chosen by a run-time key
+/// ([`shake::runtime_key`]): exactly the conditions that leave the module
+/// whole, under which a builtin such as `search` is reachable by a name no
+/// body mentions (`"xa"[k]("a")`,
+/// `Object.getOwnPropertyDescriptor(String.prototype, k)`).
+fn reaches_regexp(node: &IrNode, reflect: bool, proxies: bool) -> bool {
+    shake::dynamic_key(node)
+        || shake::runtime_key(node, reflect, proxies)
+        || match node {
+            IrNode::Str(s) => ["RegExp", "match", "matchAll", "search"]
+                .iter()
+                .any(|&k| s == k),
+            IrNode::GlobalGet { global, .. } | IrNode::GlobalSet { global, .. }
+                if global.name == "RegExp" =>
+            {
+                true
+            }
+            n => holds_global(n),
+        }
+}
+
+/// The names under which a program that holds only literals can still hand
+/// the `RegExp` constructor a pattern source or flags of its choosing: the
+/// constructor itself (`/a/.constructor`), and `@@split` (reached by
+/// `String.prototype.split` or `Symbol.split`), whose `SpeciesConstructor`
+/// defaults to `%RegExp%` and reads the `source` and `flags` of any receiver
+/// (`"a".split({ __proto__: /a/, source: s, flags: "u" })`). `@@matchAll`'s
+/// `matchAll` is already one of [`reaches_regexp`]'s names.
+const REGEXP_SOURCE_NAMES: [&str; 2] = ["constructor", "split"];
+
+/// Whether the engine can compile a pattern with `\p` / `\P` or the `v` flag
+/// (DESIGN.md §6.4), so the property tables must ship: a regular expression
+/// literal has one (`PatternInfo::uses_properties_or_v`), or a pattern that
+/// is not a literal's can reach the compiler — [`reaches_regexp`], or a
+/// name of [`REGEXP_SOURCE_NAMES`] (a member or property key, a string, a
+/// guarded method call). Otherwise every compiled pattern is a literal's
+/// source under its own flags (a literal's `RegExp` recompiled by
+/// `new RegExp(re, flags)` needs the name `RegExp`): a valid source with a
+/// `\p` escape has the `u` or `v` flag, so none of them reads the tables.
+fn program_needs_regexp_tables(program: &IrProgram) -> bool {
+    let (reflect, proxies) = (program_has_reflect(program), program_has_proxies(program));
+    let source_name = |key: &str| REGEXP_SOURCE_NAMES.contains(&key);
+    program_any(program, move |n| match n {
+        IrNode::RegExp { source, flags, .. } => {
+            let pattern: Vec<u32> = source.as_units().iter().copied().map(u32::from).collect();
+            flags
+                .to_rust_string()
+                .and_then(|flags| crate::regexp::parse(&pattern, &flags).ok())
+                .is_none_or(|info| info.uses_properties_or_v)
+        }
+        IrNode::Str(s) if REGEXP_SOURCE_NAMES.iter().any(|&k| s == k) => true,
+        IrNode::ProtoGuard { key, .. } | IrNode::ProtoMethod { key, .. } if source_name(key) => {
+            true
+        }
+        n => reaches_regexp(n, reflect, proxies),
+    })
+}
+
+/// The [`RegExpGate`] of `program` ([`program_has_regexp`],
+/// [`program_needs_regexp_tables`]).
+fn regexp_gate(program: &IrProgram) -> RegExpGate {
+    if !program_has_regexp(program) {
+        RegExpGate::Closed
+    } else if program_needs_regexp_tables(program) {
+        RegExpGate::Open
+    } else {
+        RegExpGate::Literals
+    }
 }
 
 /// The [`ProxyGate`] of `program` ([`program_has_proxies`]).
