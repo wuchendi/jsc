@@ -613,3 +613,27 @@ fn all_keyed_over_many_keys_under_gc_stress() {
         "300 44850 k299\nfulfilled 7\n",
     );
 }
+
+// --- accessor dispatch: with and without a user accessor ----------------------------
+
+#[test]
+fn new_promise_statics_without_any_user_accessor() {
+    assert_output(
+        "Promise.try((a) => a * 2, 21).then((v) => console.log(v));
+         Promise.allKeyed({ a: 1, b: Promise.resolve(2) }).then((r) => console.log(r.a + r.b));
+         Promise.allSettledKeyed({ a: Promise.reject('r') }).then((r) => console.log(r.a.reason));",
+        "42\n3\nr\n",
+    );
+}
+
+#[test]
+fn new_promise_statics_with_a_user_getter() {
+    assert_output(
+        "const o = { get a() { return Promise.resolve('got'); }, b: 1 };
+         Promise.allKeyed(o).then((r) => console.log(r.a + r.b));
+         Promise.allSettledKeyed(o).then((r) => console.log(r.a.value));
+         const cb = { get f() { return () => 'try'; } };
+         Promise.try(cb.f).then((v) => console.log(v));",
+        "try\ngot1\ngot\n",
+    );
+}

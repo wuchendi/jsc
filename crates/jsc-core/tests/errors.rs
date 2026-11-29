@@ -1478,3 +1478,14 @@ fn is_error_descriptor_length_name() {
         true,
     );
 }
+
+/// `Error.isError` in a program with no user accessor, and in one with a
+/// user getter returning the error.
+#[test]
+fn is_error_with_and_without_a_user_accessor() {
+    assert_bool("Error.isError(new RangeError('x'))", true);
+    assert_bool(
+        "const o = { get e() { return new TypeError('t'); } }; Error.isError(o.e) && !Error.isError(o)",
+        true,
+    );
+}

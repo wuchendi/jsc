@@ -1923,7 +1923,10 @@ arm, and neither the engine's static strings nor the `RegExp`
 `__prop_throw` fragments (modes `52..=59`) are interned. An open gate also
 forces `has_accessors`: a `RegExp`'s `source`, `flags` and flag getters
 live on `%RegExp.prototype%`, so `__get` needs its accessor dispatch even
-when the program builds no accessor of its own. With it open,
+when the program builds no accessor of its own. (`program_has_accessors`
+likewise lists `allKeyed` / `allSettledKeyed` next to `assign`: like
+`Object.assign` they `[[Get]]` the value under every listed own key, which
+can be an accessor the program did not build.) With it open,
 runtime shaking applies the **holder rule**: an entry owned by `%RegExp%`,
 `%RegExp.prototype%` or `%RegExpStringIteratorPrototype%` (a method by its
 key, the Symbol methods, the getters, the species accessor, `prototype` /
