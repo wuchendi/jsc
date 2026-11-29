@@ -5,11 +5,10 @@
 # their failures are counted. Remove entries as support lands.
 
 # Regular expressions: the RegExp features of the later stages
-# (design/regexp.md §8.1); the core engine, flags `g i m s u y` and
-# `regexp-dotall` are implemented
+# (design/regexp.md §8.1); the core engine, flags `g i m s u y`,
+# `regexp-dotall` and `regexp-lookbehind` are implemented
 regexp-duplicate-named-groups
 regexp-legacy-features
-regexp-lookbehind
 regexp-match-indices
 regexp-modifiers
 regexp-named-groups

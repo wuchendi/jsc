@@ -110,9 +110,19 @@ fn assertions() {
     for p in ["^*", "$+", "\\b*", "\\B{2}", "(?=a)*", "(?!a)?", "(?=a){1}"] {
         err_all(p, S::NothingToRepeat);
     }
-    err("(?<=a)", "", S::UnsupportedLookbehind);
-    err("(?<!a)", "u", S::UnsupportedLookbehind);
+    for p in [
+        "(?<=a)",
+        "(?<!a)",
+        "a(?<!b)c",
+        "(?<=(a))\\1",
+        "(?<=(?=a)b)",
+        "(?=(?<!a)b)",
+    ] {
+        ok(p, "");
+        ok(p, "u");
+    }
     err("(?<=a)", "v", S::UnsupportedUnicodeSets);
+    err("(?<=(?<x>a))", "", S::UnsupportedNamedGroup);
     err("(?<=a)*", "", S::NothingToRepeat);
     err("(?<!a)+", "u", S::NothingToRepeat);
 }
@@ -690,7 +700,7 @@ fn reason_table_is_stable() {
         "Invalid flags supplied to RegExp constructor 'gg'"
     );
     assert_eq!(
-        S::UnsupportedLookbehind.render("(?<=a)", ""),
-        "regular expression /(?<=a)/: lookbehind assertions are not supported yet"
+        S::UnsupportedModifiers.render("(?i:a)", ""),
+        "regular expression /(?i:a)/: modifiers are not supported yet"
     );
 }

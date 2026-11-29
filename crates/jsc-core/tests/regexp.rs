@@ -4,7 +4,8 @@
 //! `Canonicalize` in both modes, flags `g i m s u y`, the backtrack-stack
 //! limit, literal sites, the constructor and the prototype getters; stage
 //! X2: the Symbol methods over `RegExpExec` (`@@replace` with the shared
-//! `GetSubstitution`) and the `RegExp` String Iterator.
+//! `GetSubstitution`) and the `RegExp` String Iterator; stage X3: lookbehind
+//! (backward matching).
 #![allow(clippy::expect_used)]
 
 mod common;
@@ -174,6 +175,92 @@ fn lookahead_atomic() {
              /(?=(a+))/.exec("baaabac").index,
            ])"#,
         r#"[["","aaa"],["aba","a"],["baaabaac","ba",null,"abaac"],2,1]"#,
+    );
+}
+
+/// A lookbehind body matches right to left ending at the position: its
+/// sequences run in reverse, a greedy loop takes the most characters
+/// leftward, a quantified group keeps its leftmost iteration, and captures
+/// of a positive lookbehind keep their values; a lookahead nested in it
+/// reads forward, a lookbehind nested in a lookahead backward. Under `u` a
+/// surrogate pair ending at the position is one character (§5.5, §3.4).
+#[test]
+fn lookbehind_backward_captures() {
+    assert_string(
+        r#"JSON.stringify([
+             /(?<=(c))def/.exec("abcdef"),
+             /(?<=(\w(\w)))def/.exec("abcdef"),
+             /(?<=(\w){3})def/.exec("abcdef"),
+             /(?<=(\d+)(\d+))$/.exec("1053"),
+             /(?<=^(\w+))def/.exec("abcdefdef"),
+             /(?<=((?:b\d{2})+))c/.exec("ab12b23b34c"),
+             /(?<=(bc)|(cd))./.exec("abcdef"),
+             /\D(?<=([ab]+))(\w)/.exec("abcdef"),
+             "abcdef".match(/(?<=b|c)\w/g),
+             "abcdef".match(/(?<=ab(?=c)\wd)\w\w/),
+             "abcdef".match(/(?<=a(?=([bc]{2}(?<!a{2}))d)\w{3})\w\w/),
+             "faaao".match(/^faaao?(?<=^f[oa]+(?=o))/),
+             "ab\ncd\nefg".match(/(?<=^)\w+(?<=$)/gm),
+             "abcdef".match(/(?<=$abc)def/),
+           ])"#,
+        r#"[["def","c"],["def","bc","c"],["def","a"],["","1","053"],["def","abc"],["c","b12b23b34"],["d","bc",null],["ab","a","b"],["c","d"],["ef"],["ef","bc"],["faaa"],["ab","cd","efg"],null]"#,
+    );
+    assert_string(
+        r#"JSON.stringify([
+             /(?<=(.))x/u.exec("\u{1F600}x")[1].length,
+             /(?<=(.))x/.exec("\u{1F600}x")[1].length,
+             /(?<=\uD83D.*)x/u.test("\u{1F600}x"),
+             /(?<=\uD83D.*)x/.test("\u{1F600}x"),
+             /(?<=[\u{1F600}]{2})x/u.exec("a\u{1F600}\u{1F600}x").index,
+             /(?<=\w+?)x/.exec("abx").index,
+           ])"#,
+        "[2,1,false,true,5,2]",
+    );
+}
+
+/// A backreference inside a lookbehind compares backward, ending at the
+/// position: it may name a group to its right (matched first) and is empty
+/// for one to its left (not yet matched); under `i` each pair is compared
+/// canonicalized, under `u` by code points (§5.3).
+#[test]
+fn backreference_inside_lookbehind() {
+    assert_string(
+        r#"JSON.stringify([
+             "abcCd".match(/(?<=\1(\w))d/i),
+             "abxxd".match(/(?<=\1([abx]))d/),
+             "ababc".match(/(?<=\1(\w+))c/),
+             "ababbc".match(/(?<=\1(\w+))c/),
+             "ababdc".match(/(?<=\1(\w+))c/),
+             "ababc".match(/(?<=(\w+)\1)c/),
+             "abb".match(/(.)(?<=(\1\1))/),
+             "abB".match(/(.)(?<=(\1\1))/i),
+             "aabAaBa".match(/((\w)\w)(?<=\1\2\1)/i),
+             "fababab".match(/(..)(?<=\1\1\1)/),
+             "abab".match(/(..)(?<=\1\1\1)/),
+             "foo".match(/^(f)oo(?<=^\1o+)$/i),
+             /(.)(?<=\1\1)/u.exec("a\u{1F600}\u{1F600}").index,
+           ])"#,
+        r#"[["d","C"],["d","x"],["c","ab"],["c","b"],null,["c","abab"],["b","b","bb"],["B","B","bB"],["aB","aB","a"],["ab","ab"],null,["foo","f"],3]"#,
+    );
+}
+
+/// A negative lookbehind succeeds only when its body cannot match ending at
+/// the position; its captures are `undefined` afterwards, and nothing it
+/// tried survives (§5.5).
+#[test]
+fn negative_lookbehind_clears_captures() {
+    assert_string(
+        r#"JSON.stringify([
+             "abcdef".match(/(?<!abc)\w\w\w/),
+             "abcdef".match(/(?<!abc)def/),
+             "abcdef".match(/(?<!a[a-z]{2})def/),
+             "abcdef".match(/(?<!(^|[ab]))\w{2}/),
+             "fno".match(/^f.o(?<!foo)$/),
+             "foo".match(/^f.o(?<!foo)$/),
+             /(?<!(a))b|(c)/.exec("abc"),
+             /(?<!x(a))b/.exec("ab"),
+           ])"#,
+        r#"[["abc"],null,null,["de",null],["fno"],null,["c",null,"c"],["b",null]]"#,
     );
 }
 

@@ -111,8 +111,6 @@ issues! {
     UnsupportedNamedGroup = "unsupported-named-group" => "named capture groups are not supported yet",
     /// `\k<name>` (stage X3).
     UnsupportedNamedReference = "unsupported-named-reference" => "named backreferences are not supported yet",
-    /// `(?<=…)` / `(?<!…)` (stage X3).
-    UnsupportedLookbehind = "unsupported-lookbehind" => "lookbehind assertions are not supported yet",
     /// `\p{…}` / `\P{…}` (stage X4).
     UnsupportedPropertyEscape = "unsupported-property-escape" => "Unicode property escapes are not supported yet",
     /// `(?ims-ims:…)` (stage X3).
@@ -134,7 +132,6 @@ impl SyntaxIssue {
                 | Self::UnsupportedUnicodeSets
                 | Self::UnsupportedNamedGroup
                 | Self::UnsupportedNamedReference
-                | Self::UnsupportedLookbehind
                 | Self::UnsupportedPropertyEscape
                 | Self::UnsupportedModifiers
         )

@@ -531,7 +531,6 @@ fn group_opening(a: &mut Asm<'_>, v: &Vx<'_>) {
     is_at(a, v, 1, b'!');
     wasm!(a; I32Or, I32And, If(BlockType::Empty));
     skip(a, v, 2);
-    not_supported(a, v, SyntaxIssue::UnsupportedLookbehind);
     wasm!(a; I32Const(0), LocalSet(l.gq));
     a.br(done);
     wasm!(a; End);

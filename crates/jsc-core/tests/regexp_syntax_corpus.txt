@@ -311,17 +311,17 @@ nothing-to-repeat	v	^?
 nothing-to-repeat		$*?
 nothing-to-repeat	u	$*?
 nothing-to-repeat	v	$*?
-unsupported-lookbehind		(?<=a)
-unsupported-lookbehind	u	(?<=a)
+ok		(?<=a)
+ok	u	(?<=a)
 unsupported-flag-v	v	(?<=a)
-unsupported-lookbehind		(?<!a)
-unsupported-lookbehind	u	(?<!a)
+ok		(?<!a)
+ok	u	(?<!a)
 unsupported-flag-v	v	(?<!a)
-unsupported-lookbehind		(?<=(a))\1
-unsupported-lookbehind	u	(?<=(a))\1
+ok		(?<=(a))\1
+ok	u	(?<=(a))\1
 unsupported-flag-v	v	(?<=(a))\1
-unsupported-lookbehind		a(?<!b)c
-unsupported-lookbehind	u	a(?<!b)c
+ok		a(?<!b)c
+ok	u	a(?<!b)c
 unsupported-flag-v	v	a(?<!b)c
 nothing-to-repeat		(?<=a)*
 nothing-to-repeat	u	(?<=a)*
@@ -1935,5 +1935,5 @@ nothing-to-repeat	i	*
 lone-bracket	gm	]
 invalid-escape	iu	\a
 unsupported-named-group	gi	(?<a>x)
-unsupported-lookbehind	ms	(?<=a)
+ok	ms	(?<=a)
 unsupported-modifiers	g	(?i:a)

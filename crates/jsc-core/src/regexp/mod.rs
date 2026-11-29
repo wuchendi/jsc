@@ -12,7 +12,7 @@
 //! stack, so pattern nesting never recurses on the compiler's stack.
 //!
 //! Constructs of later stages (the `d` and `v` flags, named groups and
-//! `\k<name>`, lookbehind, property escapes, modifiers) are parsed and
+//! `\k<name>`, property escapes, modifiers) are parsed and
 //! checked in full, then refused with a "not supported yet" issue, unless the
 //! pattern also has a real syntax error, which wins.
 
@@ -539,7 +539,6 @@ impl Parser {
         }
         if self.is('<') && (self.is_at(1, '=') || self.is_at(1, '!')) {
             self.pos += 2;
-            self.not_supported(SyntaxIssue::UnsupportedLookbehind);
             return Ok(false);
         }
         if self.is('<') {

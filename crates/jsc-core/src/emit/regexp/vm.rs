@@ -14,6 +14,10 @@
 //! the only place the frame is pushed (the `__array_push` cold-path
 //! pattern). Past [`REGEXP_STACK_LIMIT`] entries the match throws
 //! `RangeError: Maximum call stack size exceeded`. No step budget.
+//!
+//! An opcode's [`OP_BACKWARD`] bit (a lookbehind body) lands in `dir`: the
+//! reading instructions then take the character ending at `pos` and move
+//! left; a star entry rereads it from its instruction.
 
 use wasm_encoder::{BlockType, Function, Instruction, ValType};
 
@@ -22,12 +26,12 @@ use super::super::{emit_str_two_byte, helper_builder};
 use super::data::{FOLD_RECORD, fold_runs};
 use super::{
     Asm, BIT_IGNORE_CASE_UNICODE, BIT_UNICODE_MODE, COPY, ENTRY_SIZE, FLAG_I, FLAG_M, Input,
-    OP_ANY, OP_ANY_ALL, OP_BACKREF, OP_BOL, OP_CHAR, OP_CLASS, OP_CLEAR, OP_COUNT, OP_EOL, OP_JMP,
-    OP_LOOK, OP_LOOK_END, OP_MATCH, OP_NCLASS, OP_NWORDB, OP_POS_SET, OP_PROGRESS, OP_REG_SET,
-    OP_REPEAT, OP_REPEAT_LAZY, OP_SAVE, OP_SPLIT, OP_SPLIT_LAZY, OP_STAR, OP_STAR_LAZY, OP_WORDB,
-    PROG_BITS, PROG_CODE, PROG_NCAP, PROG_NREGS, RAW_DATA, REGEXP_STACK_INITIAL,
-    REGEXP_STACK_LIMIT, case_simple, is_line_terminator, m8, m32, m64, read_char, unicode_find,
-    unit,
+    OP_ANY, OP_ANY_ALL, OP_BACKREF, OP_BACKWARD, OP_BOL, OP_CHAR, OP_CLASS, OP_CLEAR, OP_COUNT,
+    OP_EOL, OP_JMP, OP_LOOK, OP_LOOK_END, OP_MASK, OP_MATCH, OP_NCLASS, OP_NWORDB, OP_POS_SET,
+    OP_PROGRESS, OP_REG_SET, OP_REPEAT, OP_REPEAT_LAZY, OP_SAVE, OP_SPLIT, OP_SPLIT_LAZY, OP_STAR,
+    OP_STAR_LAZY, OP_WORDB, PROG_BITS, PROG_CODE, PROG_NCAP, PROG_NREGS, RAW_DATA,
+    REGEXP_STACK_INITIAL, REGEXP_STACK_LIMIT, case_simple, is_line_terminator, m8, m32, m64,
+    read_char, read_char_back, unicode_find, unit,
 };
 
 /// Entry kind: resume at `pc` with position `pos`.
@@ -38,9 +42,9 @@ const UNDO: i32 = 1;
 const STAR: i32 = 2;
 /// Entry kind: a lazy [`OP_STAR_LAZY`] at `pc`, at `pos` after `aux` steps.
 const STAR_LAZY: i32 = 3;
-/// Entry kind: a positive lookahead's mark (position `pos`).
+/// Entry kind: a positive lookaround's mark (position `pos`).
 const LOOK_POS: i32 = 4;
-/// Entry kind: a negative lookahead's mark: resume at `pc` (after it) with
+/// Entry kind: a negative lookaround's mark: resume at `pc` (after it) with
 /// position `pos` when its body fails.
 const LOOK_NEG: i32 = 5;
 
@@ -70,6 +74,7 @@ struct Vm {
     pc: u32,
     pos: u32,
     op: u32,
+    dir: u32,
     x: u32,
     y: u32,
     z: u32,
@@ -191,6 +196,7 @@ pub(super) fn emit_match(helpers: Helpers<'_>, leaves: &LeafSet) -> Function {
         pc: raw(),
         pos: raw(),
         op: raw(),
+        dir: raw(),
         x: raw(),
         y: raw(),
         z: raw(),
@@ -209,7 +215,8 @@ pub(super) fn emit_match(helpers: Helpers<'_>, leaves: &LeafSet) -> Function {
     grow(&mut a, v, helpers);
     wasm!(a;
         LocalGet(v.code), LocalGet(v.pc), I32Const(2), I32Shl, I32Add, I32Load(m32(0)),
-        LocalSet(v.op),
+        LocalTee(v.op), I32Const(OP_BACKWARD), I32And, LocalSet(v.dir),
+        LocalGet(v.op), I32Const(OP_MASK), I32And, LocalSet(v.op),
         Block(BlockType::Empty),
     );
     let fail = a.label();
@@ -386,15 +393,27 @@ fn advance(a: &mut Asm<'_>, v: Vm, n: i32, labels: Labels) {
     a.br(labels.run);
 }
 
-/// Push `1` when the character at `pos` matches the single-character atom
-/// `op` / `arg` (i32 locals), setting `nxt` to the position after it.
+/// Push `1` when the character at `pos` (with `dir`, the one ending at
+/// `pos`) matches the single-character atom `op` / `arg` (i32 locals),
+/// setting `nxt` to the position past it.
 fn step(a: &mut Asm<'_>, v: Vm, op: u32, arg: u32, helpers: Helpers<'_>) {
     wasm!(a; Block(BlockType::Result(ValType::I32)));
     let done = a.label();
-    wasm!(a; LocalGet(v.pos), LocalGet(v.len), I32GeU, If(BlockType::Empty), I32Const(0));
+    wasm!(a;
+        LocalGet(v.dir), If(BlockType::Empty),
+        LocalGet(v.pos), I32Eqz, If(BlockType::Empty), I32Const(0),
+    );
+    a.br(done);
+    wasm!(a; End);
+    read_char_back(a, v.input(), v.pos, |a| wasm!(a; I32Const(0)), v.ch, v.nxt);
+    wasm!(a;
+        Else,
+        LocalGet(v.pos), LocalGet(v.len), I32GeU, If(BlockType::Empty), I32Const(0),
+    );
     a.br(done);
     wasm!(a; End);
     read_char(a, v.input(), v.pos, v.len, v.ch, v.nxt);
+    wasm!(a; End);
     wasm!(a; LocalGet(op), I32Const(OP_ANY), I32Eq, If(BlockType::Empty));
     is_line_terminator(a, v.ch);
     wasm!(a; I32Eqz);
@@ -576,7 +595,7 @@ fn emit_clear(a: &mut Asm<'_>, v: Vm, labels: Labels) {
 
 /// `BACKREF group`: compare the captured text character by character with
 /// the input (each side read as characters of the mode; canonicalized under
-/// `i`).
+/// `i`); with `dir` from the capture's end leftward, ending at `pos`.
 fn emit_backref(a: &mut Asm<'_>, v: Vm, labels: Labels, helpers: Helpers<'_>) {
     word(a, v, 1);
     wasm!(a; I32Const(1), I32Shl, LocalSet(v.x));
@@ -587,11 +606,9 @@ fn emit_backref(a: &mut Asm<'_>, v: Vm, labels: Labels, helpers: Helpers<'_>) {
         LocalTee(v.z), LocalGet(v.k), I32Or, I32Const(0), I32LtS, If(BlockType::Empty),
     );
     advance(a, v, 2, labels);
-    wasm!(a;
-        End,
-        LocalGet(v.pos), LocalSet(v.t),
-        Block(BlockType::Empty), Loop(BlockType::Empty),
-    );
+    wasm!(a; End, LocalGet(v.pos), LocalSet(v.t), LocalGet(v.dir), If(BlockType::Empty));
+    backref_backward(a, v, labels, helpers);
+    wasm!(a; End, Block(BlockType::Empty), Loop(BlockType::Empty));
     let (done, again) = (a.label() - 1, a.label());
     wasm!(a; LocalGet(v.k), LocalGet(v.z), I32GeU);
     a.br_if(done);
@@ -613,7 +630,32 @@ fn emit_backref(a: &mut Asm<'_>, v: Vm, labels: Labels, helpers: Helpers<'_>) {
     advance(a, v, 2, labels);
 }
 
-/// `LOOK_END`: find the innermost lookahead mark (every inner one is gone:
+/// A backward `BACKREF` (capture `k .. z`, `t` = `pos`): compare from the
+/// capture's end and the position leftward, then continue at the start.
+fn backref_backward(a: &mut Asm<'_>, v: Vm, labels: Labels, helpers: Helpers<'_>) {
+    wasm!(a; Block(BlockType::Empty), Loop(BlockType::Empty));
+    let (done, again) = (a.label() - 1, a.label());
+    wasm!(a; LocalGet(v.z), LocalGet(v.k), I32LeU);
+    a.br_if(done);
+    read_char_back(a, v.input(), v.z, |a| wasm!(a; LocalGet(v.k)), v.c2, v.n);
+    wasm!(a; LocalGet(v.t), I32Eqz);
+    a.br_if(labels.fail);
+    read_char_back(a, v.input(), v.t, |a| wasm!(a; I32Const(0)), v.ch, v.nxt);
+    wasm!(a;
+        LocalGet(v.icase), If(BlockType::Empty),
+        LocalGet(v.ch), LocalGet(v.umode), Call(helpers.rx_canon()), LocalSet(v.ch),
+        LocalGet(v.c2), LocalGet(v.umode), Call(helpers.rx_canon()), LocalSet(v.c2),
+        End,
+        LocalGet(v.ch), LocalGet(v.c2), I32Ne,
+    );
+    a.br_if(labels.fail);
+    wasm!(a; LocalGet(v.n), LocalSet(v.z), LocalGet(v.nxt), LocalSet(v.t));
+    a.br(again);
+    wasm!(a; End, End, LocalGet(v.t), LocalSet(v.pos));
+    advance(a, v, 2, labels);
+}
+
+/// `LOOK_END`: find the innermost lookaround mark (every inner one is gone:
 /// a finished positive body compacted its own, a negative one popped it).
 fn emit_look_end(a: &mut Asm<'_>, v: Vm, labels: Labels) {
     wasm!(a; LocalGet(v.sp), LocalSet(v.k), Loop(BlockType::Empty));
@@ -801,9 +843,15 @@ fn backtrack(a: &mut Asm<'_>, v: Vm, run: u32, helpers: Helpers<'_>) {
     a.br(again);
     wasm!(a; End);
     // STAR: give back one character, down to the minimum.
+    wasm!(a; LocalGet(v.k), I32Const(STAR), I32Eq, If(BlockType::Empty));
+    star_dir(a, v);
     wasm!(a;
-        LocalGet(v.k), I32Const(STAR), I32Eq, If(BlockType::Empty),
         LocalGet(v.e), I32Load(m32(16)), LocalSet(v.t),
+        LocalGet(v.dir), If(BlockType::Empty),
+    );
+    star_give_back_backward(a, v);
+    wasm!(a;
+        Else,
         LocalGet(v.e), I32Load(m32(12)), I32Const(1), I32Sub, LocalSet(v.pos),
         LocalGet(v.umode), LocalGet(v.w), I32And, LocalGet(v.pos), LocalGet(v.t), I32GtU, I32And,
         If(BlockType::Empty),
@@ -822,13 +870,15 @@ fn backtrack(a: &mut Asm<'_>, v: Vm, run: u32, helpers: Helpers<'_>) {
         LocalGet(v.e), LocalGet(v.pos), I32Store(m32(12)),
         LocalGet(v.sp), I32Const(1), I32Add, LocalSet(v.sp),
         End,
+        End,
         LocalGet(v.x), I32Const(5), I32Add, LocalSet(v.pc),
     );
     a.br(run);
     wasm!(a; End);
     // STAR_LAZY: take one more character, up to the maximum.
+    wasm!(a; LocalGet(v.k), I32Const(STAR_LAZY), I32Eq, If(BlockType::Empty));
+    star_dir(a, v);
     wasm!(a;
-        LocalGet(v.k), I32Const(STAR_LAZY), I32Eq, If(BlockType::Empty),
         LocalGet(v.e), I32Load(m32(12)), LocalSet(v.pos),
         LocalGet(v.e), I32Load(m32(16)), LocalSet(v.n),
         LocalGet(v.x), LocalSet(v.pc),
@@ -858,6 +908,37 @@ fn backtrack(a: &mut Asm<'_>, v: Vm, run: u32, helpers: Helpers<'_>) {
     wasm!(a; End);
     a.br(again);
     wasm!(a; End);
+}
+
+/// `dir` = the direction of the star instruction at `x`.
+fn star_dir(a: &mut Asm<'_>, v: Vm) {
+    wasm!(a;
+        LocalGet(v.code), LocalGet(v.x), I32Const(2), I32Shl, I32Add, I32Load(m32(0)),
+        I32Const(OP_BACKWARD), I32And, LocalSet(v.dir),
+    );
+}
+
+/// A backward greedy star's entry at `e` (minimum position `t`, above
+/// `pos`): give back the character starting at its `pos` (a whole
+/// surrogate pair under `u`), keeping the entry while above the minimum.
+fn star_give_back_backward(a: &mut Asm<'_>, v: Vm) {
+    wasm!(a;
+        LocalGet(v.e), I32Load(m32(12)), LocalTee(v.n), I32Const(1), I32Add, LocalSet(v.pos),
+        LocalGet(v.umode), LocalGet(v.w), I32And, LocalGet(v.pos), LocalGet(v.t), I32LtU, I32And,
+        If(BlockType::Empty),
+    );
+    unit(a, v.s, v.n, v.w);
+    wasm!(a; I32Const(0xFC00), I32And, I32Const(0xD800), I32Eq);
+    unit(a, v.s, v.pos, v.w);
+    wasm!(a;
+        I32Const(0xFC00), I32And, I32Const(0xDC00), I32Eq, I32And,
+        If(BlockType::Empty), LocalGet(v.pos), I32Const(1), I32Add, LocalSet(v.pos), End,
+        End,
+        LocalGet(v.pos), LocalGet(v.t), I32LtU, If(BlockType::Empty),
+        LocalGet(v.e), LocalGet(v.pos), I32Store(m32(12)),
+        LocalGet(v.sp), I32Const(1), I32Add, LocalSet(v.sp),
+        End,
+    );
 }
 
 /// `__rx_canon(cp, mode) -> cp` (design §5.6): `mode` `0` is the
@@ -1261,6 +1342,71 @@ mod regexp_vm {
         assert_eq!(exec("(?!a)\\w", "", "ab", 2), matched(&[1, 2]));
     }
 
+    /// Inside a lookbehind every reading instruction takes the character
+    /// ending at the position and moves left: `CHAR` runs, `CLASS` /
+    /// `NCLASS`, `ANY`, the star loops (a greedy one gives back a whole
+    /// surrogate pair under `u`) and backreferences.
+    #[test]
+    fn lookbehind_backward_reads() {
+        assert_eq!(exec("(?<=ab)c", "", "abc", 2), matched(&[2, 3]));
+        assert_eq!(exec("(?<=ab)c", "", "bac", 2), Outcome::NoMatch);
+        assert_eq!(exec("(?<=ab)c", "i", "ABc", 2), matched(&[2, 3]));
+        assert_eq!(exec("(?<=[a-c][0-9])x", "", "zb7x", 2), matched(&[3, 4]));
+        assert_eq!(exec("(?<![0-9])x", "", "1x x", 2), matched(&[3, 4]));
+        assert_eq!(exec("(?<=^.)x", "", "\nx", 2), Outcome::NoMatch);
+        assert_eq!(exec("(?<=^.)x", "s", "\nx", 2), matched(&[1, 2]));
+        // Under `u` a pair ending at the position is one character, a lone
+        // surrogate its own.
+        assert_eq!(
+            exec("(?<=(.))x", "u", "\u{1f600}x", 4),
+            matched(&[2, 3, 0, 2])
+        );
+        assert_eq!(
+            exec("(?<=(.))x", "", "\u{1f600}x", 4),
+            matched(&[2, 3, 1, 2])
+        );
+        assert_eq!(
+            exec("(?<=\\uDE00)x", "u", "\u{1f600}x", 2),
+            Outcome::NoMatch
+        );
+        assert_eq!(exec("(?<=\\uDE00)x", "", "\u{1f600}x", 2), matched(&[2, 3]));
+        assert_eq!(
+            exec("(?<=[\u{1f600}])x", "u", "\u{1f600}x", 2),
+            matched(&[2, 3])
+        );
+        let lone: JsStr = [0xDE00, u16::from(b'x')].into_iter().collect();
+        assert_eq!(
+            run(&units("(?<=(.))x"), "u", &lone, 0, 4),
+            matched(&[1, 2, 0, 1])
+        );
+        // Backward stars.
+        assert_eq!(exec("(?<=(a*))b", "", "aab", 4), matched(&[2, 3, 0, 2]));
+        assert_eq!(exec("(?<=(a*?))b", "", "aab", 4), matched(&[2, 3, 2, 2]));
+        assert_eq!(exec("(?<=^(a*?))b", "", "aab", 4), matched(&[2, 3, 0, 2]));
+        assert_eq!(
+            exec("(?<=\\uD83D.*)x", "u", "\u{1f600}x", 2),
+            Outcome::NoMatch
+        );
+        assert_eq!(
+            exec("(?<=\\uD83D.*)x", "", "\u{1f600}x", 2),
+            matched(&[2, 3])
+        );
+        // A counted loop's body and a group run backward too.
+        assert_eq!(exec("(?<=(?:ab){2})c", "", "ababc", 2), matched(&[4, 5]));
+        assert_eq!(
+            exec("(?<=(\\w){3})d", "", "abcd", 4),
+            matched(&[3, 4, 0, 1])
+        );
+        // Backreferences compare backward, also over pairs.
+        assert_eq!(exec("(?<=\\1(a))b", "", "aab", 4), matched(&[2, 3, 1, 2]));
+        assert_eq!(
+            exec("(.)(?<=\\1\\1)", "u", "a\u{1f600}\u{1f600}", 4),
+            matched(&[3, 5, 3, 5])
+        );
+        // A negative lookbehind's captures are unset after it.
+        assert_eq!(exec("(?<!x(a))b", "", "ab", 4), matched(&[1, 2, -1, -1]));
+    }
+
     #[test]
     fn canonicalize_non_unicode_keeps_non_ascii() {
         // U+017F uppercases to ASCII `S`, U+212A is its own uppercase: both
@@ -1349,7 +1495,6 @@ mod regexp_vm {
             );
         };
         not_supported("(?<x>a)", "", SyntaxIssue::UnsupportedNamedGroup);
-        not_supported("(?<=a)b", "", SyntaxIssue::UnsupportedLookbehind);
         not_supported("\\p{L}", "u", SyntaxIssue::UnsupportedPropertyEscape);
         not_supported("(?i:a)", "", SyntaxIssue::UnsupportedModifiers);
         not_supported("(?<x>a)\\k<x>", "", SyntaxIssue::UnsupportedNamedGroup);
