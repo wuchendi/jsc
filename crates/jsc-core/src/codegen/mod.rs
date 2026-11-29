@@ -32,10 +32,10 @@ use swc_ecma_ast::{
 use globals::GlobalFacts;
 
 use crate::ir::{
-    ArrayHofOp, BinOp, CalleeError, ConvertOp, DateOp, ErrorKind, FnInfo, FnKind, GlobalIntrinsic,
-    GlobalRef, InstanceOfKind, IrCase, IrFunction, IrNode, IrProgram, IrStmt, IterRecord, JsStr,
-    LogicalOp, MapOp, MathOp, MethodOp, ObjectBuiltinOp, OpSetKind, PrivateError, PropKey,
-    ProtoKind, SpreadCallee, SpreadElem,
+    ArrayHofOp, BinOp, CalleeError, ConvertOp, DateOp, DisposeLookup, ErrorKind, FnInfo, FnKind,
+    GlobalIntrinsic, GlobalRef, InstanceOfKind, IrCase, IrFunction, IrNode, IrProgram, IrStmt,
+    IterRecord, JsStr, LogicalOp, MapOp, MathOp, MethodOp, ObjectBuiltinOp, OpSetKind,
+    PrivateError, PropKey, ProtoKind, SpreadCallee, SpreadElem,
 };
 
 /// A string literal's value as UTF-16 code units, losslessly: swc keeps a lone
@@ -727,6 +727,10 @@ struct LowerCtx<'a> {
     /// Whether a `var` declaration's pattern is being bound: it assigns the
     /// hoisted binding (see [`LowerCtx::var_target`]).
     binding_var: bool,
+    /// The enclosing `using` scopes being lowered (DESIGN.md §7.10.2),
+    /// innermost last: a `using` declaration takes its hidden bindings from
+    /// the innermost one.
+    using_scopes: Vec<using::UsingScope>,
 }
 
 mod arity;
@@ -739,6 +743,7 @@ mod globals;
 mod op;
 mod scope;
 mod stmt;
+mod using;
 
 #[allow(clippy::wildcard_imports)]
 use arity::*;

@@ -378,6 +378,15 @@ impl CaptureResolver {
                     self.declare_pat(&d.name, v.kind == VarDeclKind::Var);
                 }
             }
+            // A `using` / `await using` binding scopes like a `const`.
+            Stmt::Decl(Decl::Using(u)) => {
+                for d in &u.decls {
+                    if let Some(init) = &d.init {
+                        self.expr(init);
+                    }
+                    self.declare_pat(&d.name, false);
+                }
+            }
             Stmt::Decl(Decl::Fn(f)) => {
                 // A nested function declaration outside a hoisting statement list
                 // (see `stmts`): analyze its body in a fresh frame, then bind its
@@ -558,6 +567,10 @@ impl CaptureResolver {
             && let [declarator] = v.decls.as_slice()
         {
             self.declare_pat(&declarator.name, v.kind == VarDeclKind::Var);
+        } else if let ForHead::UsingDecl(u) = left
+            && let [declarator] = u.decls.as_slice()
+        {
+            self.declare_pat(&declarator.name, false);
         } else if let ForHead::Pat(pat) = left {
             self.mark_pat(pat);
         }
@@ -840,9 +853,9 @@ pub(super) fn pat_bindings(pat: &Pat, out: &mut Vec<(String, u32)>) {
 }
 
 /// The lexical bindings a block or function-body statement list declares
-/// directly (`let`/`const` names, destructured ones included, and class
-/// declarations): each name with its [`binding_id`] and mutability, in source
-/// order.
+/// directly (`let`/`const` names, destructured ones included, `using` /
+/// `await using` names, immutable, and class declarations): each name with
+/// its [`binding_id`] and mutability, in source order.
 pub(super) fn lexical_bindings(stmts: &[Stmt]) -> Vec<(String, u32, bool)> {
     let mut out = Vec::new();
     for stmt in stmts {
@@ -854,6 +867,13 @@ pub(super) fn lexical_bindings(stmts: &[Stmt]) -> Vec<(String, u32, bool)> {
                 }
                 let mutable = v.kind != VarDeclKind::Const;
                 out.extend(names.into_iter().map(|(name, id)| (name, id, mutable)));
+            }
+            Stmt::Decl(Decl::Using(u)) => {
+                let mut names = Vec::new();
+                for d in &u.decls {
+                    pat_bindings(&d.name, &mut names);
+                }
+                out.extend(names.into_iter().map(|(name, id)| (name, id, false)));
             }
             Stmt::Decl(Decl::Class(c)) => {
                 out.push((c.ident.sym.as_ref().to_owned(), c.ident.span.lo.0, true));

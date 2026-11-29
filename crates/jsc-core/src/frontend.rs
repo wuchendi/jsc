@@ -40,7 +40,12 @@ pub fn parse(src: &str, dialect: Dialect) -> anyhow::Result<Program> {
     let fm = cm.new_source_file(Lrc::new(FileName::Anon), src.to_string());
 
     let syntax = match dialect {
-        Dialect::Js => Syntax::Es(EsSyntax::default()),
+        // `using` / `await using` declarations (DESIGN.md §7.10.1); the
+        // TypeScript syntax always accepts them.
+        Dialect::Js => Syntax::Es(EsSyntax {
+            explicit_resource_management: true,
+            ..EsSyntax::default()
+        }),
         Dialect::Ts => Syntax::Typescript(TsSyntax::default()),
     };
     let lexer = Lexer::new(

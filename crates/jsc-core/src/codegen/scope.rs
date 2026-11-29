@@ -48,6 +48,7 @@ impl<'a> LowerCtx<'a> {
             private_scopes: Vec::new(),
             static_init: None,
             binding_var: false,
+            using_scopes: Vec::new(),
         }
     }
 

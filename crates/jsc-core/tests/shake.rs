@@ -854,3 +854,34 @@ fn dynamic_member_key_opens_the_regexp_gate() {
         "`{indexed}` carries the engine strings"
     );
 }
+
+/// The disposal gate (DESIGN.md §7.10.5): `Symbol.dispose` found by a
+/// computed key runs the iterator dispose method with the shaken runtime too.
+#[test]
+fn dispose_symbol_by_a_computed_key() {
+    same(
+        r#"const k = "dis" + "pose"; const it = [1, 2][Symbol.iterator](); let n = 0;
+           it.return = function () { n++; return {}; }; it[Symbol[k]](); n"#,
+        "1",
+    );
+    same(
+        r#"const k = "Suppressed" + "Error"; new globalThis[k](1, 2).suppressed"#,
+        "2",
+    );
+    same(
+        "let s = ''; function f() { using x = { [Symbol.dispose]() { s += 'd' } }; } f(); s",
+        "d",
+    );
+}
+
+/// A program without explicit resource management does not carry the
+/// disposal `__prop_throw` fragments.
+#[test]
+fn disposal_strings_stay_behind_the_gate() {
+    let marker = b"Object does not have a ";
+    let carries = |wasm: &[u8]| wasm.windows(marker.len()).any(|w| w == marker);
+    let plain = compile_with("console.log(1)", options(false)).expect("compiles");
+    assert!(!carries(&plain));
+    let using = compile_with("{ using x = null; }", options(false)).expect("compiles");
+    assert!(carries(&using));
+}

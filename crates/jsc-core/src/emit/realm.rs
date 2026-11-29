@@ -176,11 +176,13 @@ pub(super) enum WellKnown {
     ToPrimitive,
     ToStringTag,
     Unscopables,
+    Dispose,
+    AsyncDispose,
 }
 
 impl WellKnown {
     /// Every well-known symbol, in image order.
-    const ALL: [WellKnown; 13] = [
+    const ALL: [WellKnown; 15] = [
         Self::AsyncIterator,
         Self::HasInstance,
         Self::IsConcatSpreadable,
@@ -194,6 +196,8 @@ impl WellKnown {
         Self::ToPrimitive,
         Self::ToStringTag,
         Self::Unscopables,
+        Self::Dispose,
+        Self::AsyncDispose,
     ];
 
     /// The `Symbol` static's key.
@@ -212,6 +216,8 @@ impl WellKnown {
             Self::ToPrimitive => "toPrimitive",
             Self::ToStringTag => "toStringTag",
             Self::Unscopables => "unscopables",
+            Self::Dispose => "dispose",
+            Self::AsyncDispose => "asyncDispose",
         }
     }
 
@@ -231,6 +237,8 @@ impl WellKnown {
             Self::ToPrimitive => "Symbol.toPrimitive",
             Self::ToStringTag => "Symbol.toStringTag",
             Self::Unscopables => "Symbol.unscopables",
+            Self::Dispose => "Symbol.dispose",
+            Self::AsyncDispose => "Symbol.asyncDispose",
         }
     }
 
@@ -727,6 +735,9 @@ pub(super) enum Builtin {
     /// An internal builtin of the iteration protocol
     /// (DESIGN.md §7.8). Not installed on any intrinsic.
     Protocol(ProtocolOp),
+    /// An explicit-resource-management builtin (DESIGN.md §7.10), gated by
+    /// [`Helpers::disposal`](super::Helpers).
+    Disposal(DisposalOp),
     /// The global `isNaN`.
     IsNaN,
     /// The global `isFinite`.
@@ -1918,6 +1929,18 @@ pub(super) enum ProtocolOp {
     ToList,
 }
 
+/// An explicit-resource-management builtin (DESIGN.md §7.10.2, §7.10.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DisposalOp {
+    /// `__dispose_method`: `GetDisposeMethod` of the resource in `this` for
+    /// the lookup. Not installed on any intrinsic.
+    Method(DisposeLookup),
+    /// `%IteratorPrototype%[@@dispose]`.
+    IteratorDispose,
+    /// `%AsyncIteratorPrototype%[@@asyncDispose]`.
+    AsyncIteratorDispose,
+}
+
 /// An iteration builtin: an iterator-creating method, a builtin iterator
 /// prototype's `next`, or a `[@@iterator]` returning `this`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2550,7 +2573,7 @@ impl StringOp {
 
 impl Builtin {
     /// Every builtin, in funcref-table (and `__fn_info`) order.
-    pub(super) const ALL: [Builtin; 506] = [
+    pub(super) const ALL: [Builtin; 512] = [
         Self::FunctionPrototype,
         Self::HasOwnProperty,
         Self::ObjectToString,
@@ -3153,6 +3176,12 @@ impl Builtin {
         Self::RegExp(RegExpOp::ALL[19]),
         Self::RegExp(RegExpOp::ALL[20]),
         Self::RegExp(RegExpOp::ALL[21]),
+        Self::Ctor(BuiltinCtor::Error(ErrorKind::SuppressedError)),
+        Self::Disposal(DisposalOp::Method(DisposeLookup::ALL[0])),
+        Self::Disposal(DisposalOp::Method(DisposeLookup::ALL[1])),
+        Self::Disposal(DisposalOp::Method(DisposeLookup::ALL[2])),
+        Self::Disposal(DisposalOp::IteratorDispose),
+        Self::Disposal(DisposalOp::AsyncIteratorDispose),
     ];
 
     /// The function's `name`.
@@ -3163,10 +3192,13 @@ impl Builtin {
             | Self::MethodCall
             | Self::BoundCall
             | Self::Protocol(_)
+            | Self::Disposal(DisposalOp::Method(_))
             | Self::AsyncGeneratorDrain
             | Self::AsyncGeneratorStep
             | Self::AsyncGeneratorReaction(_)
             | Self::Proxy(ProxyOp::Revoke | ProxyOp::Call) => "",
+            Self::Disposal(DisposalOp::IteratorDispose) => "[Symbol.dispose]",
+            Self::Disposal(DisposalOp::AsyncIteratorDispose) => "[Symbol.asyncDispose]",
             Self::ProtoGet => "get __proto__",
             Self::ProtoSet => "set __proto__",
             Self::CollectionSize { .. } => "get size",
@@ -3291,6 +3323,7 @@ impl Builtin {
             | Self::MethodCall
             | Self::BoundCall
             | Self::Protocol(_)
+            | Self::Disposal(_)
             | Self::AsyncGeneratorDrain
             | Self::AsyncGeneratorStep
             | Self::Proxy(ProxyOp::Revoke | ProxyOp::Call)
@@ -3369,7 +3402,10 @@ impl Builtin {
             Self::TypedArray(op) => op.length(),
             Self::Reflect(op) => op.length(),
             Self::RegExp(op) => op.length(),
-            Self::JsonStringify | Self::Ctor(BuiltinCtor::Typed(_)) => 3,
+            Self::JsonStringify
+            | Self::Ctor(BuiltinCtor::Typed(_) | BuiltinCtor::Error(ErrorKind::SuppressedError)) => {
+                3
+            }
             // Every other builtin takes one argument.
             _ => 1,
         }
@@ -3504,6 +3540,21 @@ pub(super) struct Entry {
 }
 
 impl Entry {
+    /// Whether the entry belongs to explicit resource management (DESIGN.md
+    /// §7.10.5): an own property of `%SuppressedError%` or its prototype, or
+    /// a disposal builtin (the symbol-keyed iterator dispose methods).
+    /// Runtime shaking ignores such an entry while the disposal gate is
+    /// closed.
+    pub(super) fn is_disposal(&self) -> bool {
+        let suppressed = BuiltinCtor::Error(ErrorKind::SuppressedError);
+        matches!(
+            self.intrinsic,
+            Intrinsic::Ctor(ctor) if ctor == suppressed
+        ) || self.intrinsic == Intrinsic::ErrorPrototype(ErrorKind::SuppressedError)
+            || matches!(self.value, Value::Method(builtin) if builtin.is_disposal())
+            || self.value == Value::Intrinsic(Intrinsic::Ctor(suppressed))
+    }
+
     /// Whether the entry belongs to binary data (DESIGN.md §6.4): it is an
     /// own property of a binary-data constructor or prototype, or its value
     /// is one, or a builtin of a binary-data family. Runtime shaking ignores
@@ -3569,6 +3620,16 @@ impl Builtin {
     pub(super) fn is_regexp(self) -> bool {
         matches!(self, Self::RegExp(_))
     }
+
+    /// Whether this is an explicit-resource-management builtin (DESIGN.md
+    /// §7.10.5): `%SuppressedError%` or a [`DisposalOp`], gated by
+    /// [`Helpers::disposal`](super::Helpers).
+    pub(super) fn is_disposal(self) -> bool {
+        matches!(
+            self,
+            Self::Disposal(_) | Self::Ctor(BuiltinCtor::Error(ErrorKind::SuppressedError))
+        )
+    }
 }
 
 /// Builtin methods and error `name`/`message`: writable, configurable, not
@@ -3631,7 +3692,7 @@ const NUMBER_CONSTANTS: [(&str, f64); 8] = [
 
 /// The global object's own properties, one line per global binding (design
 /// 4.2).
-const GLOBALS: [(&str, u32, Value); 53] = [
+const GLOBALS: [(&str, u32, Value); 54] = [
     (
         "globalThis",
         METHOD_ATTRS,
@@ -3719,6 +3780,13 @@ const GLOBALS: [(&str, u32, Value); 53] = [
         METHOD_ATTRS,
         Value::Intrinsic(Intrinsic::Ctor(BuiltinCtor::Error(
             ErrorKind::AggregateError,
+        ))),
+    ),
+    (
+        "SuppressedError",
+        METHOD_ATTRS,
+        Value::Intrinsic(Intrinsic::Ctor(BuiltinCtor::Error(
+            ErrorKind::SuppressedError,
         ))),
     ),
     (
@@ -4452,7 +4520,8 @@ fn well_known_entries(entries: &mut Vec<Entry>) {
 /// (`=== values`), `%Map.prototype%` (`=== entries`), `%Set.prototype%`
 /// (`=== values`, as is `keys`) and `%String.prototype%`, and the
 /// `[@@iterator]` / `[@@asyncIterator]` returning `this` of
-/// `%IteratorPrototype%` / `%AsyncIteratorPrototype%`.
+/// `%IteratorPrototype%` / `%AsyncIteratorPrototype%`, and their
+/// `[@@dispose]` / `[@@asyncDispose]` (DESIGN.md §7.10.4).
 fn iterator_entries(entries: &mut Vec<Entry>) {
     let symbol = |intrinsic, symbol, builtin| Entry {
         intrinsic,
@@ -4503,6 +4572,16 @@ fn iterator_entries(entries: &mut Vec<Entry>) {
             Intrinsic::AsyncIteratorPrototype,
             WellKnown::AsyncIterator,
             Builtin::Iter(IterOp::AsyncIteratorSelf),
+        ),
+        symbol(
+            Intrinsic::IteratorPrototype,
+            WellKnown::Dispose,
+            Builtin::Disposal(DisposalOp::IteratorDispose),
+        ),
+        symbol(
+            Intrinsic::AsyncIteratorPrototype,
+            WellKnown::AsyncDispose,
+            Builtin::Disposal(DisposalOp::AsyncIteratorDispose),
         ),
     ]);
 }

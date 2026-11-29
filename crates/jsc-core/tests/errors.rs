@@ -1420,3 +1420,89 @@ fn error_arguments_past_the_argument_slots() {
         "m 1 true n 2 t",
     );
 }
+
+// --- SuppressedError (DESIGN.md §7.10.3) -------------------------------------------
+
+#[test]
+fn suppressed_error_shape() {
+    for (src, expected) in [
+        (
+            "const e = new SuppressedError(1, 2, 'm'); e.error + e.suppressed + e.message",
+            "3m",
+        ),
+        ("new SuppressedError() instanceof SuppressedError", "true"),
+        ("SuppressedError() instanceof Error", "true"),
+        ("new SuppressedError().name", "SuppressedError"),
+        (
+            "String(new SuppressedError(1, 2, 'boom'))",
+            "SuppressedError: boom",
+        ),
+        ("SuppressedError.prototype instanceof Error", "true"),
+        ("Object.getPrototypeOf(SuppressedError) === Error", "true"),
+        (
+            "SuppressedError.prototype.constructor === SuppressedError",
+            "true",
+        ),
+        ("SuppressedError.prototype.name", "SuppressedError"),
+        ("SuppressedError.prototype.message", ""),
+        ("SuppressedError.prototype.hasOwnProperty('error')", "false"),
+        (
+            "SuppressedError.prototype.hasOwnProperty('suppressed')",
+            "false",
+        ),
+        ("SuppressedError.length", "3"),
+        ("SuppressedError.name", "SuppressedError"),
+        (
+            "new SuppressedError(1, 2).hasOwnProperty('message')",
+            "false",
+        ),
+        (
+            "new SuppressedError(1, 2, undefined).hasOwnProperty('message')",
+            "false",
+        ),
+        (
+            "new SuppressedError(1, 2, 'm', { cause: 0 }).hasOwnProperty('cause')",
+            "false",
+        ),
+        ("Object.keys(new SuppressedError(1, 2, 'm')).length", "0"),
+        (
+            "Object.getOwnPropertyNames(new SuppressedError(1, 2, 'm')).join()",
+            "message,error,suppressed,stack",
+        ),
+        (
+            "Object.getOwnPropertyNames(new SuppressedError(1, 2)).join()",
+            "error,suppressed,stack",
+        ),
+        (
+            "const d = Object.getOwnPropertyDescriptor(new SuppressedError(1), 'error'); \
+             '' + d.writable + d.enumerable + d.configurable",
+            "truefalsetrue",
+        ),
+        (
+            "new SuppressedError(1, 2, { toString() { return 'x' } }).message",
+            "x",
+        ),
+        (
+            "class S extends SuppressedError {} const s = new S(1, 2, 'q'); s instanceof S && s.message === 'q'",
+            "true",
+        ),
+    ] {
+        assert_str(src, expected);
+    }
+}
+
+#[test]
+fn suppressed_error_reads_its_arguments_in_order() {
+    assert_output(
+        "let log = []; const m = { toString() { log.push('message'); return 'm'; } };
+         const nt = function () {}.bind();
+         Object.defineProperty(nt, 'prototype', { get() { log.push('prototype'); return SuppressedError.prototype; } });
+         const e = Reflect.construct(SuppressedError, [1, 2, m], nt);
+         console.log(log.join(), e.message)",
+        "prototype,message m\n",
+    );
+    assert_uncaught(
+        "new SuppressedError(1, 2, Symbol())",
+        "TypeError: Cannot convert a Symbol value to a string",
+    );
+}

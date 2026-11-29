@@ -188,3 +188,17 @@ fn gate_closed_helpers_without_bigint_arms() {
         "true",
     );
 }
+
+/// The disposal gate (DESIGN.md §7.10.5) opens on the global object: a
+/// `SuppressedError` found by a computed name constructs.
+#[test]
+fn computed_global_suppressed_error() {
+    prints(
+        r#"let k = "Suppressed" + "Error"; const e = new globalThis[k](1, 2, "m"); console.log(e.error, e.suppressed, e.message)"#,
+        "1 2 m",
+    );
+    prints(
+        r#"let k = "async" + "Dispose"; console.log(typeof Symbol[k], String(Symbol[k]))"#,
+        "symbol Symbol(Symbol.asyncDispose)",
+    );
+}
