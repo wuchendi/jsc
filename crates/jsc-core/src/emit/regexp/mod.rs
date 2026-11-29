@@ -39,8 +39,13 @@
 //! # Instructions
 //!
 //! One opcode word, operands in the following words; positions (`alt`,
-//! `to`, `end`, `exit`, `loop`) are word indices into the code. Every
-//! instruction reads forward (the `dir` bit of lookbehind is X3).
+//! `to`, `end`, `exit`, `loop`) are word indices into the code. The opcode
+//! word's [`OP_BACKWARD`] bit is the `dir` bit (design §3.3): set on `CHAR`,
+//! `ANY`, `ANY_ALL`, `CLASS`, `NCLASS`, `BACKREF`, `STAR` and `STAR_LAZY`
+//! inside a lookbehind body, it reads the character ending at the position
+//! (under `u` a surrogate pair ending there) and moves left; a backward
+//! `BACKREF` compares the capture from its end. The other instructions
+//! have no direction.
 //!
 //! | opcode | operands | meaning |
 //! |---|---|---|
@@ -55,7 +60,7 @@
 //! | [`OP_SAVE`] | `slot` | capture slot `slot` = position (trailed) |
 //! | [`OP_CLEAR`] | `lo`, `hi` | capture slots `lo..hi` = `-1` (trailed): each quantifier iteration |
 //! | [`OP_BACKREF`] | `group` | the text of capture `group` (empty when unset), canonicalized under `i` |
-//! | [`OP_LOOK`] | `negative`, `end` | lookahead mark; the body ends in [`OP_LOOK_END`], `end` follows it |
+//! | [`OP_LOOK`] | `negative`, `end` | lookaround mark; the body (backward for a lookbehind) ends in [`OP_LOOK_END`], `end` follows it |
 //! | [`OP_LOOK_END`] | — | positive: cut the stack to the mark keeping its undo entries (atomic), back to the mark's position; negative: undo to the mark and fail |
 //! | [`OP_REG_SET`] | `reg`, `n` | register = `n` (trailed) |
 //! | [`OP_REPEAT`] / [`OP_REPEAT_LAZY`] | `reg`, `min`, `max`, `exit` | a counted loop's head: below `min` iterate, at `max` exit, else push the other choice |
@@ -162,6 +167,10 @@ pub(super) const OP_STAR: i32 = 23;
 pub(super) const OP_STAR_LAZY: i32 = 24;
 /// The number of opcodes.
 const OP_COUNT: u32 = 25;
+/// The `dir` bit of an opcode word: the instruction reads backward.
+pub(super) const OP_BACKWARD: i32 = 0x100;
+/// The opcode bits of an opcode word.
+const OP_MASK: i32 = 0xFF;
 
 /// The backtrack-stack limit in entries (design §3.4, Q3): past it a match
 /// throws `RangeError: Maximum call stack size exceeded`.
@@ -565,6 +574,47 @@ fn read_char(a: &mut Asm<'_>, input: Input, at: u32, bound: u32, ch: u32, next: 
         LocalGet(at), I32Const(2), I32Add, LocalSet(next),
         Else,
         LocalGet(at), I32Const(1), I32Add, LocalSet(next),
+        End,
+        End,
+    );
+}
+
+/// Read the character ending at unit `at` of `input` above unit `bound`
+/// (`at > bound` holds): `ch` = unit `at - 1`, or under `umode` the code
+/// point of a surrogate pair ending there and starting at or after
+/// `bound`; `next` = the unit it starts at.
+fn read_char_back(
+    a: &mut Asm<'_>,
+    input: Input,
+    at: u32,
+    bound: impl Fn(&mut Asm<'_>),
+    ch: u32,
+    next: u32,
+) {
+    let Input { s, w, umode } = input;
+    wasm!(a; LocalGet(at), I32Const(1), I32Sub, LocalSet(next));
+    unit(a, s, next, w);
+    wasm!(a;
+        LocalSet(ch),
+        LocalGet(umode), LocalGet(w), I32And,
+        LocalGet(ch), I32Const(0xFC00), I32And, I32Const(0xDC00), I32Eq, I32And,
+        LocalGet(next),
+    );
+    bound(a);
+    wasm!(a;
+        I32GtU, I32And,
+        If(BlockType::Empty),
+        LocalGet(next), I32Const(1), I32Sub, LocalSet(next),
+    );
+    unit(a, s, next, w);
+    wasm!(a;
+        LocalTee(next), I32Const(0xFC00), I32And, I32Const(0xD800), I32Eq,
+        If(BlockType::Empty),
+        LocalGet(next), I32Const(0xD800), I32Sub, I32Const(10), I32Shl,
+        LocalGet(ch), I32Const(0xDC00), I32Sub, I32Add, I32Const(0x1_0000), I32Add, LocalSet(ch),
+        LocalGet(at), I32Const(2), I32Sub, LocalSet(next),
+        Else,
+        LocalGet(at), I32Const(1), I32Sub, LocalSet(next),
         End,
         End,
     );

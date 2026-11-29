@@ -5,8 +5,14 @@
 //! The compiler walks the nodes with an explicit stack of 6-word frames
 //! (`kind`, five operands), never wasm recursion: a frame says what to emit
 //! when it is popped (the rest of a sequence, the next alternative, the end
-//! of a group, lookahead or loop). Forward jumps are patched; the pending
+//! of a group, lookaround or loop). Forward jumps are patched; the pending
 //! `JMP`s of an alternation chain through their own operand words.
+//!
+//! A frame carries the direction it compiles in (design §5.5): a
+//! lookbehind body is compiled backward, each of its sequences pushed as one
+//! [`F_TERM`] frame per term so they pop right to left, a group's end
+//! `SAVE` before its start, and its reading instructions marked with
+//! [`OP_BACKWARD`]. A lookahead inside it compiles forward again.
 
 use wasm_encoder::{BlockType, Function, Instruction};
 
@@ -17,17 +23,17 @@ use super::super::{
 };
 use super::data::{FOLD_RECORD, fold_runs};
 use super::parse::{
-    self, B, C, FLAGS, N_ANY, N_BACKREF, N_BOL, N_CHAR, N_CLASS, N_EOL, N_GROUP, N_LOOK, N_NCGROUP,
-    N_NWORDB, N_WORDB, NEXT, NODE_DATA, node, node_get, node_kind,
+    self, B, C, FLAGS, LOOK_BEHIND, LOOK_NEGATIVE, N_ANY, N_BACKREF, N_BOL, N_CHAR, N_CLASS, N_EOL,
+    N_GROUP, N_LOOK, N_NCGROUP, N_NWORDB, N_WORDB, NEXT, NODE_DATA, node, node_get, node_kind,
 };
 use super::validate::VALIDATE_PENDING;
 use super::{
     Asm, BIT_IGNORE_CASE_UNICODE, BIT_UNICODE_MODE, COLON, COPY, ErrorLocals, FLAG_D, FLAG_G,
     FLAG_I, FLAG_M, FLAG_S, FLAG_U, FLAG_V, FLAG_Y, FLAGS_PREFIX, FLAGS_SUFFIX,
-    NOT_SUPPORTED_PREFIX, OP_ANY, OP_ANY_ALL, OP_BACKREF, OP_BOL, OP_CHAR, OP_CLASS, OP_CLEAR,
-    OP_EOL, OP_JMP, OP_LOOK, OP_LOOK_END, OP_MATCH, OP_NCLASS, OP_NWORDB, OP_POS_SET, OP_PROGRESS,
-    OP_REG_SET, OP_REPEAT, OP_REPEAT_LAZY, OP_SAVE, OP_SPLIT, OP_STAR, OP_STAR_LAZY, OP_WORDB,
-    PROG_BITS, PROG_CLASSES, PROG_CODE, PROG_CODE_LEN, PROG_DATA, PROG_NAMES, PROG_NCAP,
+    NOT_SUPPORTED_PREFIX, OP_ANY, OP_ANY_ALL, OP_BACKREF, OP_BACKWARD, OP_BOL, OP_CHAR, OP_CLASS,
+    OP_CLEAR, OP_EOL, OP_JMP, OP_LOOK, OP_LOOK_END, OP_MATCH, OP_NCLASS, OP_NWORDB, OP_POS_SET,
+    OP_PROGRESS, OP_REG_SET, OP_REPEAT, OP_REPEAT_LAZY, OP_SAVE, OP_SPLIT, OP_STAR, OP_STAR_LAZY,
+    OP_WORDB, PROG_BITS, PROG_CLASSES, PROG_CODE, PROG_CODE_LEN, PROG_DATA, PROG_NAMES, PROG_NCAP,
     PROG_NREGS, PROG_STRINGS, PROGRAM_FLAGS, RAW_DATA, SLASH, SYNTAX_PREFIX, alloc_raw, m8, m32,
     m64, raise,
 };
@@ -53,6 +59,10 @@ const F_SAVE: i32 = 3;
 const F_LOOK_END: i32 = 4;
 /// Frame: emit `PROGRESS x1 x2 x3 x4`, patch the `REPEAT` operand at `x5`.
 const F_QUANT_END: i32 = 5;
+/// Frame: compile the term `x1` alone (a backward sequence, right to left).
+const F_TERM: i32 = 6;
+/// The shift of a frame's direction (`1` backward) in its kind word.
+const FRAME_DIR_SHIFT: i32 = 8;
 /// Bytes of a frame.
 const FRAME_SIZE: i32 = 24;
 
@@ -103,7 +113,7 @@ locals! {
     qmin: RAW_I32, qmax: RAW_I32, qlazy: RAW_I32, cls: RAW_I32, j: RAW_I32, jend: RAW_I32,
     r: RAW_I32, rec: RAW_I32, start: RAW_I32, rlen: RAW_I32, stride: RAW_I32, delta: RAW_I32,
     cpv: RAW_I32, tbl: RAW_I32, nrun: RAW_I32, gap: RAW_I32, pb: RAW_I32, out: RAW_I32,
-    blo: RAW_I32, bhi: RAW_I32, reason: RAW_I32, ekind: RAW_I32,
+    blo: RAW_I32, bhi: RAW_I32, reason: RAW_I32, ekind: RAW_I32, dir: RAW_I32, opc: RAW_I32,
 }
 
 /// What every piece of `__rx_compile` needs: the locals, the error and
@@ -217,11 +227,23 @@ fn patch(a: &mut Asm<'_>, l: &Locals, at: u32) {
     );
 }
 
-/// Push a frame of `kind` with the operands `args` push.
+/// Mark code word `at` (i32 local), an opcode, with the current direction.
+fn mark_dir(a: &mut Asm<'_>, l: &Locals, at: u32) {
+    wasm!(a;
+        LocalGet(l.cb), LocalGet(at), I32Const(2), I32Shl, I32Add, LocalTee(l.t),
+        LocalGet(l.t), I32Load(m32(8)),
+        I32Const(OP_BACKWARD), I32Const(0), LocalGet(l.dir), Select, I32Or,
+        I32Store(m32(8)),
+    );
+}
+
+/// Push a frame of `kind` in the current direction with the operands
+/// `args` push.
 fn push_frame(a: &mut Asm<'_>, l: &Locals, kind: i32, args: &[&dyn Fn(&mut Asm<'_>)]) {
     wasm!(a;
         LocalGet(l.cs), LocalGet(l.csp), I32Const(FRAME_SIZE), I32Mul, I32Add, LocalTee(l.t),
-        I32Const(kind), I32Store(m32(8)),
+        LocalGet(l.dir), I32Const(FRAME_DIR_SHIFT), I32Shl, I32Const(kind), I32Or,
+        I32Store(m32(8)),
     );
     for (offset, arg) in (12u32..).step_by(4).zip(args) {
         wasm!(a; LocalGet(l.t));
@@ -266,7 +288,7 @@ fn compile_phase(a: &mut Asm<'_>, cx: &Ctx<'_>) {
     );
     wasm!(a;
         I32Const(0), LocalSet(l.pc), I32Const(0), LocalSet(l.csp), I32Const(0), LocalSet(l.plused),
-        I32Const(0), LocalSet(l.nregs),
+        I32Const(0), LocalSet(l.nregs), I32Const(0), LocalSet(l.dir),
     );
     word_const(a, l, OP_SAVE);
     word_const(a, l, 0);
@@ -277,7 +299,9 @@ fn compile_phase(a: &mut Asm<'_>, cx: &Ctx<'_>) {
     a.br_if(done);
     wasm!(a;
         LocalGet(l.csp), I32Const(1), I32Sub, LocalTee(l.csp), I32Const(FRAME_SIZE), I32Mul,
-        LocalGet(l.cs), I32Add, LocalTee(l.t), I32Load(m32(8)), LocalSet(l.fk),
+        LocalGet(l.cs), I32Add, LocalTee(l.t), I32Load(m32(8)), LocalTee(l.fk),
+        I32Const(FRAME_DIR_SHIFT), I32ShrU, LocalSet(l.dir),
+        LocalGet(l.fk), I32Const(0xFF), I32And, LocalSet(l.fk),
         LocalGet(l.t), I32Load(m32(12)), LocalSet(l.f1),
         LocalGet(l.t), I32Load(m32(16)), LocalSet(l.f2),
         LocalGet(l.t), I32Load(m32(20)), LocalSet(l.f3),
@@ -298,7 +322,20 @@ fn compile_phase(a: &mut Asm<'_>, cx: &Ctx<'_>) {
     is(a, F_SEQ);
     wasm!(a; LocalGet(l.f1), I32Eqz);
     a.br_if(again);
+    wasm!(a; LocalGet(l.dir), If(BlockType::Empty), Loop(BlockType::Empty));
+    let terms = a.label();
+    wasm!(a; LocalGet(l.f1), I32Eqz);
+    a.br_if(again);
+    push_frame(a, l, F_TERM, &[&|a| wasm!(a; LocalGet(l.f1))]);
+    node_get(a, cx, l.f1, NEXT);
+    wasm!(a; LocalSet(l.f1));
+    a.br(terms);
+    wasm!(a; End, End);
     push_frame(a, l, F_SEQ, &[&|a| node_get(a, cx, l.f1, NEXT)]);
+    term(a, cx);
+    a.br(again);
+    wasm!(a; End);
+    is(a, F_TERM);
     term(a, cx);
     a.br(again);
     wasm!(a; End);
@@ -403,8 +440,10 @@ fn term(a: &mut Asm<'_>, cx: &Ctx<'_>) {
     wasm!(a;
         LocalGet(l.k), I32Const(N_CHAR), I32Eq, LocalGet(l.k), I32Const(N_ANY), I32Eq, I32Or,
         LocalGet(l.k), I32Const(N_CLASS), I32Eq, I32Or, If(BlockType::Empty),
+        LocalGet(l.pc), LocalSet(l.opc),
     );
     atom(a, cx, l.f1);
+    mark_dir(a, l, l.opc);
     a.br(done);
     wasm!(a; End);
     for (kind, op) in [
@@ -418,16 +457,17 @@ fn term(a: &mut Asm<'_>, cx: &Ctx<'_>) {
         a.br(done);
         wasm!(a; End);
     }
+    // The start slot first, or backward the end slot first.
     is(a, N_GROUP);
     node_get(a, cx, l.f1, C);
     wasm!(a; I32Const(1), I32Shl, LocalSet(l.x));
     word_const(a, l, OP_SAVE);
-    word_local(a, l, l.x);
+    word(a, l, |a| wasm!(a; LocalGet(l.x), LocalGet(l.dir), I32Add));
     push_frame(
         a,
         l,
         F_SAVE,
-        &[&|a| wasm!(a; LocalGet(l.x), I32Const(1), I32Add)],
+        &[&|a| wasm!(a; LocalGet(l.x), I32Const(1), I32Add, LocalGet(l.dir), I32Sub)],
     );
     push_frame(a, l, F_DISJ, &[&|a| node_get(a, cx, l.f1, B)]);
     a.br(done);
@@ -436,20 +476,31 @@ fn term(a: &mut Asm<'_>, cx: &Ctx<'_>) {
     push_frame(a, l, F_DISJ, &[&|a| node_get(a, cx, l.f1, B)]);
     a.br(done);
     wasm!(a; End);
+    // The body in its own direction; the frames after it keep theirs.
     is(a, N_LOOK);
+    node(a, cx, l.f1);
+    wasm!(a; I32Load8U(m8(NODE_DATA + FLAGS)), LocalSet(l.z));
     word_const(a, l, OP_LOOK);
-    word(a, l, |a| {
-        node(a, cx, l.f1);
-        wasm!(a; I32Load8U(m8(NODE_DATA + FLAGS)));
-    });
+    word(
+        a,
+        l,
+        |a| wasm!(a; LocalGet(l.z), I32Const(LOOK_NEGATIVE), I32And),
+    );
     word_const(a, l, 0);
     last_word(a, l, l.x);
     push_frame(a, l, F_LOOK_END, &[&|a| wasm!(a; LocalGet(l.x))]);
+    wasm!(a;
+        LocalGet(l.z), I32Const(LOOK_BEHIND), I32And, I32Const(0), I32Ne, LocalSet(l.dir),
+    );
     push_frame(a, l, F_DISJ, &[&|a| node_get(a, cx, l.f1, B)]);
     a.br(done);
     wasm!(a; End);
     is(a, N_BACKREF);
-    word_const(a, l, OP_BACKREF);
+    word(a, l, |a| {
+        wasm!(a;
+            I32Const(OP_BACKREF | OP_BACKWARD), I32Const(OP_BACKREF), LocalGet(l.dir), Select,
+        );
+    });
     word(a, l, |a| node_get(a, cx, l.f1, B));
     a.br(done);
     wasm!(a; End);
@@ -517,7 +568,10 @@ fn quantified(a: &mut Asm<'_>, cx: &Ctx<'_>) {
         LocalGet(l.z), I32Const(N_CLASS), I32Eq, I32Or, If(BlockType::Empty),
     );
     word(a, l, |a| {
-        wasm!(a; I32Const(OP_STAR_LAZY), I32Const(OP_STAR), LocalGet(l.qlazy), Select);
+        wasm!(a;
+            I32Const(OP_STAR_LAZY), I32Const(OP_STAR), LocalGet(l.qlazy), Select,
+            I32Const(OP_BACKWARD), I32Const(0), LocalGet(l.dir), Select, I32Or,
+        );
     });
     word_local(a, l, l.qmin);
     word_local(a, l, l.qmax);

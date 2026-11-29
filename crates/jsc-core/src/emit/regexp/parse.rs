@@ -62,8 +62,13 @@ pub(super) const N_NWORDB: i32 = 8;
 pub(super) const N_GROUP: i32 = 9;
 /// `(?:…)`: `b` its first alternative.
 pub(super) const N_NCGROUP: i32 = 10;
-/// `(?=…)` / `(?!…)` (`flags` `1`): `b` its first alternative.
+/// A lookaround: `b` its first alternative, `flags` [`LOOK_NEGATIVE`] |
+/// [`LOOK_BEHIND`].
 pub(super) const N_LOOK: i32 = 11;
+/// [`N_LOOK`] `flags`: `(?!…)` / `(?<!…)`.
+pub(super) const LOOK_NEGATIVE: i32 = 1;
+/// [`N_LOOK`] `flags`: `(?<=…)` / `(?<!…)`.
+pub(super) const LOOK_BEHIND: i32 = 2;
 /// `\N`: `b` the group number.
 pub(super) const N_BACKREF: i32 = 12;
 /// A quantified term: `b` its term (a copy, followed by a node holding
@@ -358,8 +363,8 @@ fn count_groups(a: &mut Asm<'_>, cx: &Ctx<'_>) {
     wasm!(a; End, End);
 }
 
-/// `(`: a capturing group, `(?:`, `(?=`, `(?!`; `(?<` is a later-stage
-/// construct, as are valid modifiers.
+/// `(`: a capturing group, `(?:`, `(?=`, `(?!`, `(?<=`, `(?<!`; `(?<name>`
+/// is a later-stage construct, as are valid modifiers.
 fn open_group(a: &mut Asm<'_>, cx: &Ctx<'_>) {
     let l = &cx.l;
     wasm!(a; I32Const(N_GROUP), LocalSet(l.k), I32Const(0), LocalSet(l.y));
@@ -367,7 +372,11 @@ fn open_group(a: &mut Asm<'_>, cx: &Ctx<'_>) {
     wasm!(a; I32Const(i32::from(b'?')), I32Eq, If(BlockType::Empty));
     peek_at(a, cx, 1);
     wasm!(a; LocalSet(l.z));
-    for (ch, kind, negative) in [(b':', N_NCGROUP, 0), (b'=', N_LOOK, 0), (b'!', N_LOOK, 1)] {
+    for (ch, kind, negative) in [
+        (b':', N_NCGROUP, 0),
+        (b'=', N_LOOK, 0),
+        (b'!', N_LOOK, LOOK_NEGATIVE),
+    ] {
         wasm!(a;
             LocalGet(l.z), I32Const(i32::from(ch)), I32Eq, If(BlockType::Empty),
             I32Const(kind), LocalSet(l.k), I32Const(negative), LocalSet(l.y),
@@ -382,13 +391,16 @@ fn open_group(a: &mut Asm<'_>, cx: &Ctx<'_>) {
         LocalTee(l.z), I32Const(i32::from(b'=')), I32Eq,
         LocalGet(l.z), I32Const(i32::from(b'!')), I32Eq, I32Or,
         If(BlockType::Empty),
+        I32Const(N_LOOK), LocalSet(l.k),
+        I32Const(LOOK_BEHIND | LOOK_NEGATIVE), I32Const(LOOK_BEHIND),
+        LocalGet(l.z), I32Const(i32::from(b'!')), I32Eq, Select, LocalSet(l.y),
+        LocalGet(l.i), I32Const(3), I32Add, LocalSet(l.i),
+        Else,
     );
-    fail(a, cx, SyntaxIssue::UnsupportedLookbehind);
-    wasm!(a; End);
     fail(a, cx, SyntaxIssue::UnsupportedNamedGroup);
-    wasm!(a; End);
+    wasm!(a; End, Else);
     modifiers(a, cx);
-    wasm!(a; End, End);
+    wasm!(a; End, End, End);
     // The group node `x`, its state node `x + 1`, its first alternative.
     wasm!(a; LocalGet(l.nn), LocalTee(l.x), I32Const(2), I32Add, LocalSet(l.nn));
     node_set8(a, cx, l.x, KIND, |a| wasm!(a; LocalGet(l.k)));
