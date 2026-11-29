@@ -435,6 +435,31 @@ impl LowerCtx<'_> {
             let base = self.lower_expr(&member.obj)?;
             return self.build_chain(base, &links);
         }
+        // `super.m?.(..)`: the call binds the current `this`, like `super.m(..)`.
+        if let (Expr::SuperProp(super_prop), Some((ChainLink::Call { args, optional }, rest))) =
+            (root, links.split_first())
+        {
+            let (method, this_local) = self.super_method(super_prop)?;
+            let args = self.lower_call_args(args)?;
+            let callee = self.fresh();
+            let call = this_call(
+                IrNode::Local(callee),
+                args,
+                this_local,
+                not_a_function(None),
+            );
+            let tail = self.build_chain(call, rest)?;
+            if *optional {
+                return Ok(nullish_short_circuit(callee, method, tail));
+            }
+            return Ok(IrNode::Seq(vec![
+                IrNode::Assign {
+                    local: callee,
+                    value: Box::new(method),
+                },
+                tail,
+            ]));
+        }
         let base = self.lower_expr(root)?;
         self.build_chain(base, &links)
     }
@@ -478,7 +503,7 @@ impl LowerCtx<'_> {
             let applied = self.apply_link(obj, link)?;
             return self.build_chain(applied, rest);
         };
-        let args = self.lower_chain_args(args)?;
+        let args = self.lower_call_args(args)?;
         if *optional {
             let this_local = self.fresh();
             let method = self.apply_link(
@@ -489,15 +514,22 @@ impl LowerCtx<'_> {
                 link,
             )?;
             let callee = self.fresh();
-            let call = IrNode::ThisCall {
-                callee: Box::new(IrNode::Local(callee)),
+            let call = this_call(
+                IrNode::Local(callee),
                 args,
                 this_local,
-                not_callable: not_a_function(None),
-            };
+                not_a_function(None),
+            );
             let tail = self.build_chain(call, after)?;
             return Ok(nullish_short_circuit(callee, method, tail));
         }
+        let args = match args {
+            CallArgs::List(args) => args,
+            CallArgs::Spread(args) => {
+                let call = self.spread_method_call(obj, prop, args, not_a_function(None))?;
+                return self.build_chain(call, after);
+            }
+        };
         let key = match prop {
             MemberProp::Ident(id) => IrNode::Str(id.sym.as_ref().into()),
             MemberProp::Computed(c) => self.lower_expr(&c.expr)?,
@@ -518,18 +550,32 @@ impl LowerCtx<'_> {
         self.build_chain(call, after)
     }
 
-    /// Lower the arguments of an optional-chain call link (spread is unsupported).
-    fn lower_chain_args(&mut self, args: &[ExprOrSpread]) -> anyhow::Result<Vec<IrNode>> {
+    /// Lower a call's arguments: a fixed list, or — with any spread — the
+    /// runtime argument array a spread call takes.
+    fn lower_call_args(&mut self, args: &[ExprOrSpread]) -> anyhow::Result<CallArgs> {
+        if args.iter().any(|arg| arg.spread.is_some()) {
+            return Ok(CallArgs::Spread(Box::new(self.lower_spread_args(args)?)));
+        }
         let mut lowered = Vec::with_capacity(args.len());
         for arg in args {
-            if arg.spread.is_some() {
-                return Err(
-                    CompileError::spanned(arg.span(), "spread arguments are unsupported").into(),
-                );
-            }
             lowered.push(self.lower_expr(&arg.expr)?);
         }
-        Ok(lowered)
+        Ok(CallArgs::List(lowered))
+    }
+
+    /// The [`IrNode::ArraySpread`] of a spread call's argument parts, built
+    /// left to right.
+    fn lower_spread_args(&mut self, args: &[ExprOrSpread]) -> anyhow::Result<IrNode> {
+        let mut parts = Vec::with_capacity(args.len());
+        for arg in args {
+            let lowered = self.lower_expr(&arg.expr)?;
+            parts.push(if arg.spread.is_some() {
+                SpreadElem::Spread(lowered)
+            } else {
+                SpreadElem::Item(lowered)
+            });
+        }
+        Ok(IrNode::ArraySpread(parts))
     }
 
     /// Apply a single chain link to the running `obj` value: a member/index read
@@ -551,10 +597,13 @@ impl LowerCtx<'_> {
                 }),
                 MemberProp::PrivateName(p) => self.lower_private_get(obj, p),
             },
-            ChainLink::Call { args, .. } => {
-                let args = self.lower_chain_args(args)?;
-                Ok(self.call_indirect(obj, args, not_a_function(None)))
-            }
+            ChainLink::Call { args, .. } => Ok(match self.lower_call_args(args)? {
+                CallArgs::List(args) => self.call_indirect(obj, args, not_a_function(None)),
+                CallArgs::Spread(args) => IrNode::CallSpread {
+                    target: SpreadCallee::Indirect(Box::new(obj), not_a_function(None)),
+                    args,
+                },
+            }),
             ChainLink::Delete { prop, span, .. } => {
                 let key = match prop {
                     MemberProp::Ident(id) => IrNode::Str(id.sym.as_ref().into()),
@@ -850,12 +899,33 @@ impl LowerCtx<'_> {
     }
 
     /// Lower `super.m(args)`: the method read like [`Self::lower_super_prop`],
-    /// called with the CURRENT `this` (an [`IrNode::ThisCall`]).
+    /// called with the CURRENT `this` (an [`IrNode::ThisCall`], or a spread
+    /// method call).
     fn lower_super_method_call(
         &mut self,
         super_prop: &SuperPropExpr,
-        args: Vec<IrNode>,
+        args: CallArgs,
     ) -> anyhow::Result<IrNode> {
+        let (callee, this_local) = self.super_method(super_prop)?;
+        let CallArgs::List(args) = args else {
+            return Ok(this_call(callee, args, this_local, not_a_function(None)));
+        };
+        // The method is read before the arguments run (ECMA-262 13.3.7.1).
+        let (seq, callee) = self.callee_first(callee, &args);
+        Ok(seq_then(
+            seq,
+            this_call(
+                callee,
+                CallArgs::List(args),
+                this_local,
+                not_a_function(None),
+            ),
+        ))
+    }
+
+    /// The method read of a `super.m` call and the local holding the `this`
+    /// the call binds.
+    fn super_method(&mut self, super_prop: &SuperPropExpr) -> anyhow::Result<(IrNode, u32)> {
         let derived = self.derived_frame().is_some();
         let (this, key, home) = self.super_ref(super_prop)?;
         // Snapshot `this` into a local the call binds (a plain method's own
@@ -881,17 +951,7 @@ impl LowerCtx<'_> {
             Some(read) => IrNode::Seq(vec![read, method]),
             None => method,
         };
-        // The method is read before the arguments run (ECMA-262 13.3.7.1).
-        let (seq, callee) = self.callee_first(callee, &args);
-        Ok(seq_then(
-            seq,
-            IrNode::ThisCall {
-                callee: Box::new(callee),
-                args,
-                this_local,
-                not_callable: not_a_function(None),
-            },
-        ))
+        Ok((callee, this_local))
     }
 
     /// Lower an assignment or update of `super.x` / `super[k]`: `[[Set]]` from
@@ -1034,17 +1094,7 @@ impl LowerCtx<'_> {
         }
         // `super.m(..)` — a parent prototype method call inside a derived class.
         if let Expr::SuperProp(super_prop) = callee_expr.as_ref() {
-            let mut args = Vec::with_capacity(call.args.len());
-            for arg in &call.args {
-                if arg.spread.is_some() {
-                    return Err(CompileError::spanned(
-                        arg.span(),
-                        "spread arguments are unsupported",
-                    )
-                    .into());
-                }
-                args.push(self.lower_expr(&arg.expr)?);
-            }
+            let args = self.lower_call_args(&call.args)?;
             return self.lower_super_method_call(super_prop, args);
         }
         // A spread argument `f(...a)` makes the call's argument count only
@@ -1076,7 +1126,7 @@ impl LowerCtx<'_> {
             args.push(self.lower_expr(expr)?);
         }
         if let Expr::SuperProp(super_prop) = tag {
-            return self.lower_super_method_call(super_prop, args);
+            return self.lower_super_method_call(super_prop, CallArgs::List(args));
         }
         self.lower_call_with(tag, args)
     }
@@ -1416,17 +1466,7 @@ impl LowerCtx<'_> {
         call: &swc_ecma_ast::CallExpr,
         callee_expr: &Expr,
     ) -> anyhow::Result<IrNode> {
-        // Build the spread argument parts left-to-right.
-        let mut parts = Vec::with_capacity(call.args.len());
-        for arg in &call.args {
-            let lowered = self.lower_expr(&arg.expr)?;
-            parts.push(if arg.spread.is_some() {
-                SpreadElem::Spread(lowered)
-            } else {
-                SpreadElem::Item(lowered)
-            });
-        }
-        let args = Box::new(IrNode::ArraySpread(parts));
+        let args = Box::new(self.lower_spread_args(&call.args)?);
 
         if let Expr::Member(member) = callee_expr
             && let Some((namespace, key)) = self.namespace_member(member)
@@ -1456,7 +1496,9 @@ impl LowerCtx<'_> {
             // it. Any other computed callee is an indirect spread call through the
             // funcref table.
             if let Expr::Member(member) = callee_expr {
-                return self.lower_spread_method_call(member, args);
+                let obj = self.lower_expr(&member.obj)?;
+                let not_callable = not_a_function(member_source_name(member).as_deref());
+                return self.spread_method_call(obj, &member.prop, args, not_callable);
             }
             return Ok(IrNode::CallSpread {
                 target: SpreadCallee::Indirect(
@@ -1523,16 +1565,19 @@ impl LowerCtx<'_> {
         )
     }
 
-    /// Lower a spread method call `obj.m(...args)` / `obj[k](...args)` (the
-    /// argument array already built into `args`): JS order evaluates the
-    /// receiver, then the member, then the arguments, and binds `this = obj`.
-    fn lower_spread_method_call(
+    /// A spread method call `obj.m(...args)` / `obj[k](...args)` /
+    /// `obj.#m(...args)` on the already lowered receiver `obj` (the argument
+    /// array already built into `args`): JS order evaluates the receiver,
+    /// then the member, then the arguments, and binds `this = obj`.
+    fn spread_method_call(
         &mut self,
-        member: &swc_ecma_ast::MemberExpr,
+        obj: IrNode,
+        prop: &MemberProp,
         args: Box<IrNode>,
+        not_callable: CalleeError,
     ) -> anyhow::Result<IrNode> {
         let this_local = self.fresh();
-        let read = match &member.prop {
+        let read = match prop {
             MemberProp::Ident(id) => IrNode::Index {
                 obj: Box::new(IrNode::Local(this_local)),
                 index: Box::new(IrNode::Str(id.sym.as_ref().into())),
@@ -1543,7 +1588,6 @@ impl LowerCtx<'_> {
             },
             MemberProp::PrivateName(p) => self.lower_private_get(IrNode::Local(this_local), p)?,
         };
-        let obj = self.lower_expr(&member.obj)?;
         let callee = IrNode::Seq(vec![
             IrNode::Assign {
                 local: this_local,
@@ -1555,7 +1599,7 @@ impl LowerCtx<'_> {
             target: SpreadCallee::Method {
                 callee: Box::new(callee),
                 this_local,
-                not_callable: not_a_function(member_source_name(member).as_deref()),
+                not_callable,
             },
             args,
         })
@@ -2926,6 +2970,35 @@ enum ChainLink<'a> {
         optional: bool,
         span: Span,
     },
+}
+
+/// A call's lowered arguments (see [`LowerCtx::lower_call_args`]).
+enum CallArgs {
+    /// No spread: one node per argument.
+    List(Vec<IrNode>),
+    /// With a spread: the runtime argument array (an [`IrNode::ArraySpread`]).
+    Spread(Box<IrNode>),
+}
+
+/// A call of `callee` binding `this` = the value in `this_local`: an
+/// [`IrNode::ThisCall`], or a spread method call.
+fn this_call(callee: IrNode, args: CallArgs, this_local: u32, not_callable: CalleeError) -> IrNode {
+    match args {
+        CallArgs::List(args) => IrNode::ThisCall {
+            callee: Box::new(callee),
+            args,
+            this_local,
+            not_callable,
+        },
+        CallArgs::Spread(args) => IrNode::CallSpread {
+            target: SpreadCallee::Method {
+                callee: Box::new(callee),
+                this_local,
+                not_callable,
+            },
+            args,
+        },
+    }
 }
 
 /// Flatten an [`OptChainExpr`] into its root base expression plus the ordered
