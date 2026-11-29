@@ -137,7 +137,10 @@ pub(super) fn emit_validate(
     };
     setup(&mut a, &v);
     pattern(&mut a, &v);
-    wasm!(a; I32Const(0), Return, End, LocalGet(l.res), Return, End);
+    // The areas are raw addresses into `sb`: this last read keeps the block
+    // rooted across every safepoint of the parse (the `__rx_load_names` of a
+    // `\p`), so a collection there cannot free it under the areas.
+    wasm!(a; LocalGet(l.sb), Drop, I32Const(0), Return, End, LocalGet(l.res), Return, End);
     wasm!(a; I32Const(VALIDATE_PENDING), End);
     a.finish()
 }

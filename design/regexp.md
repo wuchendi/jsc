@@ -263,8 +263,10 @@ rule, a program creates RegExps only through a literal, the `RegExp` global,
 or the RegExp-creating String paths (`match` / `matchAll` / `search` with a
 primitive pattern), each of which keeps the engine; a program with none of
 them keeps nothing. Within a program that keeps the engine, the compiler is
-always reachable (`/a/.constructor(src)` compiles any pattern), so the
-Unicode property data is kept too (Q6 discusses a narrower gate). The data
+reachable for any pattern only through a run-time compile path
+(`/a/.constructor(src)`, the `RegExp` global, `RegExpCreate`, `split`, a
+left-whole or dynamic key), so the Unicode property data ships only when such
+a path is reachable or a literal uses `\p` / `\P` or `v` (Q6, §3.8). The data
 therefore lives in its own passive data segments, written empty when its
 loader is shaken (§3.8), not in the unconditional Unicode segment
 (`emit/mod.rs:1657-1658`, budget test `emit/unicode.rs:1081`).
@@ -476,6 +478,15 @@ copied out.
   emitted with zero bytes; the segment count never changes, so the data
   count section (new; required by `memory.init`) is fixed. No layout address
   depends on the regexp tables.
+- **Data gating** (Q6, decided at implementation): segment 0 (fold) ships
+  with the engine; segments 1-3 (properties, properties of strings, names)
+  ship only when a literal uses `\p` / `\P` or the `v` flag, or a run-time
+  compile path is reachable (the `RegExp` constructor, `RegExpCreate`, the
+  keys `constructor` and `split`, a left-whole program or a dynamic key).
+  Otherwise every compiled pattern is a literal's source under its own
+  flags, none reads the tables, and the guest parsers' and compiler's
+  property / `v`-mode paths are emitted as `unreachable`, so the loaders and
+  their segments are shaken (`emit/sections.rs::regexp_gate`, DESIGN §6.4).
 
 ---
 
@@ -960,7 +971,7 @@ approves without answering), impact.
 | Q3 | Backtracking limit | (a) no step budget; backtrack stack capped at 4 Mi entries → `RangeError: Maximum call stack size exceeded`; (b) also a step budget throwing `RangeError` | (a) | (b) makes valid long-running programs throw (spec deviation) |
 | Q4 | Annex B pattern grammar and `RegExp.prototype.compile` | (a) both off; (b) Annex B grammar on (web reality), `compile` provided | (a) | (b) adds ≈ 600 LOC across both parsers and is not measured by the runner (`annexB/` skipped) |
 | Q5 | Legacy statics (`RegExp.$1`, `lastMatch`, …) | (a) not provided; (b) provide | (a) | tests are all under `annexB`; (b) adds per-exec global state |
-| Q6 | Unicode version and data gating | (a) properties and folding at Unicode 17.0.0 (matches test262 and the case tables), data in passive segments kept with the engine — decided at implementation: generated from vendored UCD 17.0.0 text files under `tools/unicode-tables/data/` with asserted version headers, not `icu_casemap` / `icu_properties` (their 2.3 releases cannot coexist with the pinned `icu_normalizer` 2.4.0: `icu_collections` conflict; `icu_normalizer` stays as is); (b) Unicode 18.0.0 (ICU4X 2.4.0, matches normalization) — ≈ 100–250 generated property tests then fail until test262 updates; (c) (a) plus gating the property data on "a literal uses `\p` or a dynamic pattern source is named" | (a) | ≈ +65–95 KB per engine-keeping module; (c) saves it for literal-only programs but a `/x/.constructor(s)` with `\p` would then throw |
+| Q6 | Unicode version and data gating | (a) properties and folding at Unicode 17.0.0 (matches test262 and the case tables), data in passive segments kept with the engine — decided at implementation: generated from vendored UCD 17.0.0 text files under `tools/unicode-tables/data/` with asserted version headers, not `icu_casemap` / `icu_properties` (their 2.3 releases cannot coexist with the pinned `icu_normalizer` 2.4.0: `icu_collections` conflict; `icu_normalizer` stays as is); (b) Unicode 18.0.0 (ICU4X 2.4.0, matches normalization) — ≈ 100–250 generated property tests then fail until test262 updates; (c) (a) plus gating the property data on "a literal uses `\p` or a dynamic pattern source is named" | (a); implemented as (c) | ≈ +65–95 KB per engine-keeping module; (c) saves it for literal-only programs but a `/x/.constructor(s)` with `\p` would then throw — decided at implementation (2026-11-29): segments 1-3 ship when a literal uses `\p` / `\P` or `v`, or a run-time compile path (`RegExp` constructor, `RegExpCreate`, `constructor`, `split`, left-whole / dynamic keys) is reachable, which is (c) with the constructor hole closed (§3.8) |
 | Q7 | `v` flag | (a) in (X4); (b) deferred, `v` stays an interim error | (a) | (b) leaves 186 tests (89 + 96 + 1) ineligible and ≈ 20–35 KB of string data out |
 | Q8 | Duplicate named groups and modifiers (ES2025) | (a) in (X3); (b) deferred | (a) | (b) leaves 230 + 15 tests ineligible |
 | Q9 | `RegExp.escape` (ES2026) | (a) in (X4); (b) deferred | (a) | 18 tests; ≈ 200 LOC |
