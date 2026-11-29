@@ -886,6 +886,47 @@ fn disposal_strings_stay_behind_the_gate() {
     assert!(carries(&using));
 }
 
+/// Explicit resource management's own texts: the stack and error names
+/// (keys, `name` / `@@toStringTag` values, builtin names), a stack member
+/// key and a stack error message.
+const DISPOSAL_TEXTS: [&str; 4] = [
+    "DisposableStack",
+    "SuppressedError",
+    "already disposed",
+    "disposeAsync",
+];
+
+/// Hello world carries none of the disposal texts, with the shaken or the
+/// full runtime: behind the closed disposal gate the realm image leaves out
+/// the stack and `%SuppressedError%` objects with their entries and names,
+/// and `%SuppressedError%`'s IR body interns nothing (DESIGN.md §7.10.5).
+/// A program that names one of them carries them.
+#[test]
+fn hello_world_carries_no_disposal_strings() {
+    for full_runtime in [false, true] {
+        let hello = compile_with("console.log('hi')", options(full_runtime)).expect("compiles");
+        for text in DISPOSAL_TEXTS {
+            assert!(
+                !carries(&hello, text),
+                "{text}, full_runtime = {full_runtime}"
+            );
+        }
+    }
+    for src in [
+        "typeof AsyncDisposableStack",
+        "typeof SuppressedError",
+        "{ using x = null; }",
+    ] {
+        let named = compile_with(src, options(false)).expect("compiles");
+        assert!(carries(&named, "DisposableStack"), "{src}");
+        assert!(carries(&named, "SuppressedError"), "{src}");
+    }
+    same(
+        "typeof DisposableStack + typeof SuppressedError",
+        "functionfunction",
+    );
+}
+
 /// The `Set.prototype` set methods are kept only by a program that names
 /// them: a `Set` program that does not carries none of their bodies.
 #[test]

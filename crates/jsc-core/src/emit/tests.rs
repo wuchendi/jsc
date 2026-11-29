@@ -491,10 +491,13 @@ fn no_literals_starts_heap_after_the_intern_table() {
     // (the two settlers and the builtins), the realm image, the intern table,
     // the Unicode tables and the collector's static root list (the realm's
     // object-family blocks) precede the heap, which starts at the next page
-    // boundary.
+    // boundary. The program cannot reach explicit resource management, so
+    // the layout is measured behind the closed disposal gate, as `emit`
+    // measured it.
     let program = expr_program(IrNode::Num(42.0));
     let bytes = emit(&program);
     validate(&bytes);
+    let _closed = realm::DisposalScope::enter(false);
     let (offsets, strings_end) = collect_strings(&program);
     let info = abi::FN_INFO_ENTRY_SIZE.cast_signed() * (2 + builtin_count());
     let realm_base = strings_end + info;
