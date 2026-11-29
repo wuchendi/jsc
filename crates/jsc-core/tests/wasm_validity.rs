@@ -92,10 +92,13 @@ fn full_runtime_modules_validate() {
 }
 
 /// Programs that keep the `Set.prototype` set methods: a dynamic key (the
-/// whole module), each method by name, and the methods reached through a
+/// whole module), alone and with each method called by name, each method by name, and the methods reached through a
 /// computed key.
-const SET_METHOD_PROGRAMS: [&str; 3] = [
+const SET_METHOD_PROGRAMS: [&str; 4] = [
     "let o = {}; let k = \"a\" + \"b\"; o[k] = 1; console.log(o.ab)",
+    "let o = {}; let k = \"a\" + \"b\"; o[k] = 1; const a = new Set([1, -0]), b = new Set([0, 2]); \
+     console.log(o.ab, a.union(b), a.intersection(b), a.difference(b), a.symmetricDifference(b), \
+       a.isSubsetOf(b), a.isSupersetOf(b), a.isDisjointFrom(b))",
     "const a = new Set([1, 2, 3]), b = new Set([2, 3, 4]); \
      const like = { size: 1, has(v) { return v === 2; }, keys() { return [2].values(); } }; \
      console.log(a.union(b), a.intersection(b), a.difference(b), a.symmetricDifference(b), \
