@@ -189,8 +189,9 @@ const RUNTIME_KEY_NAMES: [&str; 8] = [
 const REFLECT_RUNTIME_KEY_NAMES: [&str; 3] = ["defineProperty", "get", "getOwnPropertyDescriptor"];
 
 /// The realm keys of the builtins that call [`note_listed_values`] (a use
-/// only while the program can hold a proxy): `JSON.parse`, `Object.assign`.
-const LISTED_VALUES_NAMES: [&str; 2] = ["parse", "assign"];
+/// only while the program can hold a proxy): `JSON.parse`, `Object.assign`,
+/// `Iterator.zipKeyed`.
+const LISTED_VALUES_NAMES: [&str; 3] = ["parse", "assign", "zipKeyed"];
 
 /// Whether the user node `node` can keep a body that calls
 /// [`note_runtime_key`] or [`note_listed_values`], which leaves the program

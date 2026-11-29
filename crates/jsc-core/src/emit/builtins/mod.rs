@@ -35,6 +35,7 @@ mod generator;
 mod global;
 mod iter;
 mod iterator;
+mod iterator_zip;
 mod json;
 mod map_set;
 mod namespace;
@@ -373,6 +374,7 @@ pub(super) fn strings(binary: bool, bigints: bool) -> impl Iterator<Item = &'sta
         .chain(iter::strings())
         .chain(async_iter::strings())
         .chain(iterator::STRINGS)
+        .chain(iterator_zip::STRINGS)
         .chain(binary_families)
         .chain(proxy_strings())
         .chain(bigints.then_some(bigint::STRINGS).into_iter().flatten())

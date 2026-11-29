@@ -1589,6 +1589,13 @@ pub(super) enum IteratorOp {
     HelperReturn,
     /// An eager `Iterator.prototype` helper: consumes the iterator.
     Eager(EagerKind),
+    /// `Iterator.concat(...items)`: a helper object sequencing the items.
+    Concat,
+    /// `Iterator.zip(iterables[, options])`: a helper object yielding arrays.
+    Zip,
+    /// `Iterator.zipKeyed(iterables[, options])`: a helper object yielding
+    /// null-prototype objects.
+    ZipKeyed,
 }
 
 /// The eager `Iterator.prototype` helpers (DESIGN.md §7.9).
@@ -1652,7 +1659,7 @@ impl HelperKind {
 
 impl IteratorOp {
     /// Every op, in [`Builtin::ALL`] order.
-    const ALL: [IteratorOp; 20] = [
+    const ALL: [IteratorOp; 23] = [
         Self::From,
         Self::WrapNext,
         Self::WrapReturn,
@@ -1673,6 +1680,9 @@ impl IteratorOp {
         Self::Eager(EagerKind::Some),
         Self::Eager(EagerKind::Every),
         Self::Eager(EagerKind::Find),
+        Self::Concat,
+        Self::Zip,
+        Self::ZipKeyed,
     ];
 
     /// The builtin's `name`.
@@ -1687,20 +1697,29 @@ impl IteratorOp {
             Self::TagSet => "set [Symbol.toStringTag]",
             Self::Helper(kind) => kind.name(),
             Self::Eager(kind) => kind.name(),
+            Self::Concat => "concat",
+            Self::Zip => "zip",
+            Self::ZipKeyed => "zipKeyed",
         }
     }
 
     /// The builtin's `length`.
     fn length(self) -> u32 {
         match self {
-            Self::From | Self::ConstructorSet | Self::TagSet | Self::Helper(_) => 1,
+            Self::From
+            | Self::ConstructorSet
+            | Self::TagSet
+            | Self::Helper(_)
+            | Self::Zip
+            | Self::ZipKeyed => 1,
             Self::Eager(kind) => u32::from(kind != EagerKind::ToArray),
             Self::WrapNext
             | Self::WrapReturn
             | Self::ConstructorGet
             | Self::TagGet
             | Self::HelperNext
-            | Self::HelperReturn => 0,
+            | Self::HelperReturn
+            | Self::Concat => 0,
         }
     }
 
@@ -1714,6 +1733,14 @@ impl IteratorOp {
         }
     }
 }
+
+/// The `Iterator` statics, in installation order.
+const ITERATOR_STATICS: [Builtin; 4] = [
+    Builtin::Iterator(IteratorOp::From),
+    Builtin::Iterator(IteratorOp::Concat),
+    Builtin::Iterator(IteratorOp::Zip),
+    Builtin::Iterator(IteratorOp::ZipKeyed),
+];
 
 /// The `Promise` statics, in installation order.
 const PROMISE_STATICS: [Builtin; 6] = [
@@ -2634,7 +2661,7 @@ impl StringOp {
 
 impl Builtin {
     /// Every builtin, in funcref-table (and `__fn_info`) order.
-    pub(super) const ALL: [Builtin; 517] = [
+    pub(super) const ALL: [Builtin; 520] = [
         Self::FunctionPrototype,
         Self::HasOwnProperty,
         Self::ObjectToString,
@@ -3099,6 +3126,9 @@ impl Builtin {
         Self::Iterator(IteratorOp::ALL[17]),
         Self::Iterator(IteratorOp::ALL[18]),
         Self::Iterator(IteratorOp::ALL[19]),
+        Self::Iterator(IteratorOp::ALL[20]),
+        Self::Iterator(IteratorOp::ALL[21]),
+        Self::Iterator(IteratorOp::ALL[22]),
         Self::PromiseStatic(PromiseStaticOp::Combinator(CombinatorOp::ALL[0])),
         Self::PromiseStatic(PromiseStaticOp::Combinator(CombinatorOp::ALL[1])),
         Self::PromiseStatic(PromiseStaticOp::Combinator(CombinatorOp::ALL[2])),
@@ -4149,7 +4179,7 @@ fn constructor_entries(entries: &mut Vec<Entry>) {
                 Builtin::DateBody(DateBodyOp::Utc),
                 Builtin::DateBody(DateBodyOp::Parse),
             ],
-            BuiltinCtor::Iterator => &[Builtin::Iterator(IteratorOp::From)],
+            BuiltinCtor::Iterator => &ITERATOR_STATICS,
             BuiltinCtor::Symbol => &[
                 Builtin::Symbol(SymbolOp::For),
                 Builtin::Symbol(SymbolOp::KeyFor),
