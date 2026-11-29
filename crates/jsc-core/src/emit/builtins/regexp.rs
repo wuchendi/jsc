@@ -1064,13 +1064,14 @@ fn encode_kind(f: &mut FnBuilder<'_>, e: Encode) {
         If(BlockType::Empty),
         I32Const(ENC_CONTROL), LocalSet(e.k),
         Else,
+        I32Const(ENC_HEX), I32Const(ENC_COPY),
     );
     in_ascii_set(f, e.c, ENC_PUNCT);
     for (lo, hi) in ENC_SPACES {
         wasm!(f; LocalGet(e.c), I32Const(lo), I32Sub, I32Const(hi - lo + 1), I32LtU, I32Or);
     }
     wasm!(f;
-        I32Const(ENC_HEX), I32Const(ENC_COPY), Select, LocalSet(e.k),
+        Select, LocalSet(e.k),
         End, End, End, End,
     );
 }
