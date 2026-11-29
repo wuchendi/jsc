@@ -1865,12 +1865,8 @@ pub(super) fn emit_from_async(
         FromAsyncOp::Entry => from_async_entry(function, frame, helpers),
         FromAsyncOp::Run => from_async_run(function, frame, strings, helpers),
         FromAsyncOp::Resume | FromAsyncOp::Reject => {
-            if frame.k == 0 {
-                // A reaction receives its value in slot 0; a program calling
-                // `Array.fromAsync` with an argument has `K >= 1`.
-                wasm!(function; Unreachable);
-                return;
-            }
+            // The settled value is argument 0: slot 0, or under `K = 0` the
+            // spread argument array `__invoke1` publishes.
             frame.arg(function, 0);
             wasm!(function;
                 LocalSet(reason),

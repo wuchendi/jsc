@@ -1887,7 +1887,10 @@ read `size` off their argument through `GetSetRecord`) are listed through
 `zipKeyed`, whose `Get`s of `@@iterator`, `next`, `value`, `mode`,
 `padding` and `zipKeyed` values can reach any getter) need no name of
 their own: they are reachable only through `%Iterator%`, and naming
-`Iterator` (global, intrinsic or string) already opens the gate. A `Get`
+`Iterator` (global, intrinsic or string) already opens the gate. Likewise
+a stack's `get disposed` (§7.10.4) is reachable only through
+`%DisposableStack%` / `%AsyncDisposableStack%`, so naming either
+(`STACK_NAMES`, a global or a string) or `disposed` opens the gate. A `Get`
 that can reach only a user accessor needs no name, because building that
 accessor (`MakeAccessor`) opens the gate.
 
@@ -4647,7 +4650,11 @@ the async-from-sync wrapper, else an array-like, and awaits each `next()`
 result, array-like element and mapped value (one microtask turn per step); a
 `mapFn` throw or rejection, or a failed define, closes the iterator
 (`AsyncIteratorClose`, its `return()` result awaited) before rejecting. Its
-reactions read the settled value from slot 0, so they trap when `K` = 0.
+reactions (and the `%AsyncFromSyncIteratorPrototype%` methods) read the
+settled value as argument 0: slot 0, or under `K` = 0 the one-element spread
+argument array `__invoke1` publishes (the wrapper passes a received value
+on to the sync method the same way), so a program that reaches them by a
+computed key with no wider call still runs them.
 
 **Promises.** `new Promise(executor)`, `Promise.resolve`, `Promise.reject`,
 `Promise.try`, `Promise.all` / `allSettled` / `any` / `race` / `allKeyed` /
@@ -4957,10 +4964,9 @@ is `IrNode::ErrorProto(ErrorKind::SuppressedError)` (the intrinsic, never a
   `Resume` / `Reject` as the reactions (env the state block), setting
   `awaited`; `Resume` runs on, `Reject` records the reason first; after the
   last record `needs && !awaited` awaits `undefined` once; then `P` rejects
-  with `err` or fulfills with `undefined`. `Reject` reads the reason from
-  slot 0, so a program that names `AsyncDisposableStack`, `disposeAsync` or
-  `asyncDispose` has `K` ≥ 1 (`codegen/mod.rs` `names_async_disposal`,
-  beside `has_for_await`); with `K` = 0 its body is `unreachable`.
+  with `err` or fulfills with `undefined`. `Reject` reads the reason as
+  argument 0 (slot 0, or under `K` = 0 the spread argument array
+  `__invoke1` publishes), so no `K` is forced.
 - **Rendering** (§6.9): no new arm; a stack renders through the ordinary
   object path as `DisposableStack {}` / `AsyncDisposableStack {}`.
 
@@ -4990,6 +4996,13 @@ does (§6.4). With it closed:
   left out of `__prop_throw`'s `select` chain (unlike `52..=59`, which stay
   in it): a new chain arm runs on every keyed throw and would move the
   `fuel` of any `tests/opcount` row that throws one.
+
+The only intrinsic accessor of this workstream is the stacks' `get
+disposed`; `%SuppressedError%`'s `error` / `suppressed`, the `Symbol`
+statics, the iterator dispose methods and `@@toStringTag` are data
+properties or methods. Naming `DisposableStack`, `AsyncDisposableStack` or
+`disposed` therefore also opens the accessor gate (§6.4
+`program_has_accessors`).
 
 Every `tests/opcount` row is unchanged. The realm image still grows (two
 symbols, six intrinsics with their tables, the method blocks), as data
@@ -5044,7 +5057,7 @@ test262: 408 rows carry the feature (`language/statements/using` 74,
 | stage | scope | files | tests (written failing-first, not run locally; CI runs them) |
 |---|---|---|---|
 | **T2** language | §7.10.1 early errors; §7.10.2 lowering (`IrNode::DisposeMethod`, `IrNode::suppressed_error`, `__dispose_method`); `WellKnown::Dispose` / `AsyncDispose` and the `Symbol` statics; `SuppressedError` (§7.10.3); the two iterator dispose methods; `Helpers::disposal`, `Builtin::is_disposal` / `Entry::is_disposal`; modes `68..=70`; §7.9 symbol count 13 → 15 | `ir.rs`, `codegen/{early,stmt,scope,arity,generator}.rs`, `emit/{mod,sections,shake,realm,object}.rs`, new `emit/builtins/disposal.rs`, `emit/builtins/{mod,ctor,iterator,async_iter}.rs`, `DESIGN.md` | new `tests/resource_management.rs` (reverse order; `null` / `undefined`; each `TypeError` mode; getter read once; `this` of the call; break / continue / return / labelled exits; throw in body plus 1 and 2 throwing disposers → `SuppressedError` nesting; a later initializer throwing; `for (using ..)` per-iteration disposal before `IteratorClose`; `for (;;)` head; static block; generators: `return()` / `throw()` while suspended inside a scope, `yield` in body; async: `await using` tick counts — no await when unevaluated, one for `null`, the sync fallback, a rejected `@@asyncDispose`, `needs` / `awaited` with mixed declarators; async generator `return()`); `tests/early_errors.rs` (every §7.10.1 rule, the `for (using of ..)` forms parse); `tests/errors.rs` (`SuppressedError` ctor, key order, prototype); `tests/well_known.rs` (15 symbols); `tests/iterator_protocol.rs` / `tests/async_iteration.rs` (the dispose methods); `tests/shake.rs` / `tests/gate_soundness.rs` (`Symbol.dispose` found by a computed key with the shaken and full runtime); `gc_stress` per §7.10.6 |
-| **T3** stacks | `DisposableStack` / `AsyncDisposableStack` (§7.10.4) on `CLASS_DISPOSABLE_STACK = 11`; the `disposeAsync` state machine; modes `71` / `72`; the collector arm; `K` ≥ 1; `explicit-resource-management` out of `unsupported-features.txt`; §7.9 rows, §14 | `abi.rs`, `emit/builtins/disposal.rs`, `emit/{realm,gc,mod}.rs`, `codegen/mod.rs`, `tests/test262/unsupported-features.txt`, `DESIGN.md` | new `tests/disposable_stack.rs` (each method's checks in spec order, `ReferenceError` on a disposed stack, receiver `TypeError`s incl. a proxy and the other family, `move` from a subclass, `@@dispose` / `@@asyncDispose` identity, `@@toStringTag`, reverse order and `SuppressedError` from `dispose` / `disposeAsync`, `disposeAsync` tick counts and rejected promises, `Object.freeze` then `use`); `gc_stress` per §7.10.6; the `realm.rs` unit test `disposable_stack_intrinsics_close_the_image` |
+| **T3** stacks | `DisposableStack` / `AsyncDisposableStack` (§7.10.4) on `CLASS_DISPOSABLE_STACK = 11`; the `disposeAsync` state machine; modes `71` / `72`; the collector arm; `explicit-resource-management` out of `unsupported-features.txt`; §7.9 rows, §14 | `abi.rs`, `emit/builtins/disposal.rs`, `emit/{realm,gc,mod}.rs`, `codegen/mod.rs`, `tests/test262/unsupported-features.txt`, `DESIGN.md` | new `tests/disposable_stack.rs` (each method's checks in spec order, `ReferenceError` on a disposed stack, receiver `TypeError`s incl. a proxy and the other family, `move` from a subclass, `@@dispose` / `@@asyncDispose` identity, `@@toStringTag`, reverse order and `SuppressedError` from `dispose` / `disposeAsync`, `disposeAsync` tick counts and rejected promises, `Object.freeze` then `use`); `gc_stress` per §7.10.6; the `realm.rs` unit test `disposable_stack_intrinsics_close_the_image` |
 
 Tests (written failing-first, not run locally): T2 `tests/resource_management.rs`
 (the families above, `gc_stress` per §7.10.6), additions to
@@ -5412,6 +5425,11 @@ Each item below is current behaviour of this tree.
   no `import()`.
 - Strict-mode semantics only: sloppy-mode constructs (`with`, implicit globals)
   are rejected or throw, and the test262 runner skips `noStrict` tests.
+- Early errors are checked for strict scripts only: the ones a test262
+  negative test reaches only through `eval`, the `Function` constructor or
+  `$262.evalScript` (175 rows; `eval` is absent and `Function` throws), the
+  sloppy-mode ones (`noStrict`, skipped) and the module-goal ones (`module`,
+  skipped) are not checked.
 - TDZ is not enforced for `switch` case-clause bindings: a `let`/`const`
   declared in one clause and read before its declaration (textually earlier,
   or from a clause its declaration was skipped by) resolves to the enclosing
@@ -5688,7 +5706,8 @@ steps.
 - Private fields and methods, static blocks, object spread and rest,
   destructuring assignment anywhere, tagged templates, labeled statements,
   `super` property assignment (phase 5a, done).
-- All remaining early errors.
+- Early errors (phase 5c, done for strict scripts; the `eval` /
+  `Function` / sloppy / module ones stay open, §13).
 - ES modules: `import`/`export` across files, bundled at compile time into one
   module.
 - ES modules: see design/modules.md (design, pending approval).

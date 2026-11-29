@@ -6,7 +6,7 @@
 
 mod common;
 
-use common::assert_output;
+use common::{assert_output, assert_uncaught};
 
 #[test]
 fn async_from_sync_next_resolves_awaited_values() {
@@ -327,6 +327,22 @@ fn from_async_awaits_a_sync_iterable_of_promises() {
     assert_output(
         "Array.fromAsync([Promise.resolve(1), 2]).then(a => console.log(a.join(',')));",
         "1,2\n",
+    );
+}
+
+/// `Array.fromAsync` reached by a computed key with no wider call (`K = 0`):
+/// its reactions and the async-from-sync wrapper read the settled value
+/// from the spread argument array, fulfilled and rejected alike.
+#[test]
+fn from_async_through_a_computed_key_without_argument_slots() {
+    assert_uncaught(
+        "const from = [].constructor['from' + 'Async'];
+         const ok = (await from(...[[Promise.resolve(...['a']), 'b']])).join();
+         let sync = 'none', like = 'none';
+         try { await from(...[[Promise.reject(...['e1'])]]); } catch (e) { sync = e; }
+         try { await from(...[{ length: 1, 0: Promise.reject(...['e2']) }]); } catch (e) { like = e; }
+         throw ok + ' ' + sync + ' ' + like;",
+        "a,b e1 e2",
     );
 }
 

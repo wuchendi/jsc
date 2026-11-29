@@ -909,12 +909,8 @@ fn emit_async_step(
             wasm!(function; I64Const(UNDEFINED_BITS));
         }
         AsyncDisposeStep::Reject => {
-            if frame.k == 0 {
-                // A reaction receives its value in slot 0; a program that can
-                // reach `disposeAsync` has `K >= 1` (`codegen/mod.rs`).
-                wasm!(function; Unreachable);
-                return;
-            }
+            // The reason is argument 0: slot 0, or under `K = 0` the spread
+            // argument array `__invoke1` publishes.
             let walk = Walk::new(frame);
             let st = frame.base(1);
             frame.arg(function, 0);
