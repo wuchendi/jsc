@@ -3,8 +3,11 @@
 //! identifier in an async body, duplicate parameter / body names, the class
 //! static block restrictions, and the private-name rules (undeclared and
 //! duplicate names, `delete` of a private reference, a bare `#x`, a name not
-//! starting with an `IdentifierStart`), and an `await` expression in an arrow
-//! function's parameters.
+//! starting with an `IdentifierStart`), an `await` expression in an arrow
+//! function's parameters, a `for` head's lexical name redeclared by `var` in
+//! the body, and the errors only visible in the source text: escaped reserved
+//! words and modifiers, malformed identifier escapes, strict string and
+//! template escapes, and a `for` head missing its second `;`.
 
 #![allow(clippy::expect_used)]
 
@@ -392,4 +395,108 @@ fn arrow_parameters_reject_await_expressions() {
     assert_runs("async function f() { const g = async (a) => await a; return g(1); } f();");
     assert_runs("const g = (a = async () => await 1) => a; g();");
     assert_runs("const g = (a = async function () { return await 1; }) => a; g();");
+}
+
+#[test]
+fn a_for_head_lexical_name_conflicts_with_a_body_var() {
+    for src in [
+        "for (let x; false; ) { var x; }",
+        "for (const x = 0; false; ) { var x; }",
+        "for (let x in {}) { var x; }",
+        "for (const x of []) { { var x; } }",
+        "for (const [a, x] of []) { if (a) var x; }",
+    ] {
+        assert_early_error(src, "`x` has already been declared");
+    }
+    assert_runs("for (let x of [1]) { { let x; } var y; } for (var z in {}) { var z; }");
+}
+
+#[test]
+fn escaped_reserved_words_are_not_identifiers() {
+    for (src, word) in [
+        (r"var \u{62}\u{72}\u{65}\u{61}\u{6b} = 123;", "break"),
+        (r"var \u006eull = 123;", "null"),
+        (r"var i\u0066 = 1;", "if"),
+        (r"var \u0073\u0074\u0061\u0074\u0069\u0063 = 123;", "static"),
+        (r"var \u0079ield = 1;", "yield"),
+    ] {
+        assert_early_error(
+            src,
+            &format!("Unexpected escape sequence in reserved word: {word}"),
+        );
+    }
+    // An `IdentifierName` (a property name) may be an escaped reserved word.
+    assert_runs(r"var o = { \u0062reak: 1 }; o.br\u0065ak;");
+    assert_runs(r"class C { \u0069f() { return 1; } } new C().if();");
+    assert_runs(r"var \u0061sync = 1; \u{61}sync;");
+}
+
+#[test]
+fn escaped_identifiers_need_an_identifier_start_and_plain_code_points() {
+    assert_early_error(r"var \u200D;", "invalid identifier start");
+    assert_early_error(r"var \u200C;", "invalid identifier start");
+    assert_early_error(r"var \u{00_76} = 1;", "Invalid unicode escape");
+    assert_early_error(r"({}).\u{6_1};", "Invalid unicode escape");
+    assert_runs(r"var a\u200D = 1; a\u200D; var \u{0076} = 2; v;");
+}
+
+#[test]
+fn escaped_member_modifiers_are_rejected() {
+    for src in [
+        r"({ g\u0065t m() {} });",
+        r"({ \u0067et m() {} });",
+        r"({ s\u0065t m(v) {} });",
+        r"({ se\u0074 m(v) {} });",
+    ] {
+        assert_early_error(src, "Unexpected escape sequence in keyword");
+    }
+    assert_early_error(
+        r"class C { st\u0061tic m() {} }",
+        "Unexpected escape sequence in",
+    );
+    // A method named by an escaped `get` keeps compiling.
+    assert_runs(r"({ g\u0065t() { return 2; } }).get();");
+    assert_runs(r"({ get /* \u0065 */ m() { return 1; } }).m;");
+}
+
+#[test]
+fn strict_string_literals_reject_legacy_and_malformed_escapes() {
+    assert_early_error(
+        r"'\8';",
+        r"`\8` and `\9` escapes are not allowed in strict mode",
+    );
+    assert_early_error(
+        r#""\9";"#,
+        r"`\8` and `\9` escapes are not allowed in strict mode",
+    );
+    assert_early_error(
+        r"'\08';",
+        "Legacy octal escape is not permitted in strict mode",
+    );
+    assert_early_error(r#""\u{1F_639}";"#, "Invalid unicode escape");
+    assert_early_error(r"'\u{1F_639}';", "Invalid unicode escape");
+    assert_runs(r"var s = '\0' + '\\8' + '\u{1F639}' + '\x08' + '\0a';");
+}
+
+#[test]
+fn untagged_templates_reject_invalid_escapes() {
+    for src in [r"`\8`;", r"`\9`;", r"`a${1}\08`;", r"`\u{1F_639}`;"] {
+        assert_early_error(src, "invalid escape sequence in a template literal");
+    }
+    // A tagged template's invalid escape is an `undefined` cooked string.
+    assert_runs(r"function tag(s) { return s[0] === undefined && s.raw[0] === '\\8'; } tag`\8`;");
+    assert_runs(r"`\0 ${1} \\8`;");
+}
+
+#[test]
+fn a_for_head_needs_its_second_semicolon() {
+    for src in [
+        "for(false;false\n) { break; }",
+        "for(false\n;false\n) { break; }",
+        "for(false;\nfalse\n) { break; }",
+        "for(\n;false) { break; }",
+    ] {
+        assert_early_error(src, "expected `;` after the condition of a `for` statement");
+    }
+    assert_runs("for (var i = 0; i < 1 /* c */\n ; i++) {} for (;;) { break; } for (; false;) {}");
 }
