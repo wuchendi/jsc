@@ -772,3 +772,51 @@ fn exec_returning_primitive_throws() {
         true,
     );
 }
+
+/// `String.prototype.match` / `matchAll` / `search` with a primitive
+/// argument `RegExpCreate` it and `Invoke` the Symbol method on the fresh
+/// `RegExp`, so a patched `%RegExp.prototype%` method is called (`"g"` for
+/// `matchAll`, `"(?:)"` for `undefined`); `replace` / `split` with a
+/// `RegExp` argument go through its `@@replace` / `@@split` (§22.1.3).
+#[test]
+fn string_methods_dispatch_to_symbol_methods() {
+    assert_string(
+        r#"const log = [];
+           const orig = RegExp.prototype[Symbol.search];
+           RegExp.prototype[Symbol.search] = function (s) {
+             log.push(this.source + ":" + s + ":" + (this instanceof RegExp)); return 7;
+           };
+           log.push("x".search("y"), "x".search());
+           RegExp.prototype[Symbol.search] = orig;
+           log.push("xy".search("y"));
+           log.join()"#,
+        "y:x:true,(?:):x:true,7,7,1",
+    );
+    assert_string(
+        r#"const log = [];
+           const m = RegExp.prototype[Symbol.match], all = RegExp.prototype[Symbol.matchAll];
+           RegExp.prototype[Symbol.match] = function (s) { log.push("m:" + this.flags + ":" + s); return 1; };
+           RegExp.prototype[Symbol.matchAll] = function (s) { log.push("a:" + this.flags + ":" + s); return 2; };
+           log.push("ab".match("a.") + "ab".matchAll("b"));
+           RegExp.prototype[Symbol.match] = m; RegExp.prototype[Symbol.matchAll] = all;
+           log.join()"#,
+        "m::ab,a:g:ab,3",
+    );
+    // A deleted method makes the `Invoke` throw.
+    assert_bool(
+        r#"delete RegExp.prototype[Symbol.search];
+           try { "x".search("x"); false } catch (e) { e instanceof TypeError }"#,
+        true,
+    );
+    assert_string(
+        r#"const log = [];
+           const rep = RegExp.prototype[Symbol.replace], spl = RegExp.prototype[Symbol.split];
+           RegExp.prototype[Symbol.replace] = function (s, r) { log.push("r:" + this.source); return "R" + s + r; };
+           RegExp.prototype[Symbol.split] = function (s, n) { log.push("s:" + this.source); return [s, n]; };
+           log.push("ab".replace(/a/, "z"), "ab".replaceAll(/b/g, "z"), "ab".split(/b/, 3).join("|"));
+           RegExp.prototype[Symbol.replace] = rep; RegExp.prototype[Symbol.split] = spl;
+           log.push("ab".replace(/a/, "z"), "a1b".split(/\d/).join("|"));
+           log.join()"#,
+        "r:a,r:b,s:b,Rabz,Rabz,ab|3,zb,a|b",
+    );
+}

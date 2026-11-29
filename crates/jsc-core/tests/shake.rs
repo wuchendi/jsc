@@ -642,6 +642,9 @@ fn programs_without_regexp_drop_the_engine() {
         "console.log(/a/.test('a'))",
         "console.log(new RegExp('a').test('a'))",
         "console.log(typeof globalThis.RegExp)",
+        "console.log('xa'.search('a'))",
+        "console.log('xa'.match('a').index)",
+        "console.log([...'aa'.matchAll('a')].length)",
     ] {
         let wasm = compile_with(src, options(false)).expect("compiles");
         assert!(
@@ -658,6 +661,18 @@ fn programs_without_regexp_drop_the_engine() {
     same("/a(b)?/.exec('xab')[1]", "b");
     same("new RegExp('a', 'g').flags", "g");
     same("String(globalThis.RegExp('x+', 'y'))", "/x+/y");
+    same("'a.b'.search('.') + 'x'.match('x').index", "0");
+    // `replace` / `replaceAll` / `split` with primitive arguments run the
+    // string algorithms: no `RegExp` is created, so the gate stays closed.
+    let strings =
+        "console.log('ab'.replace('a', 'b') + 'ab'.replaceAll('b', 'c') + 'a,b'.split(','))";
+    let strings_wasm = compile_with(strings, options(false)).expect("compiles");
+    for text in engine_texts {
+        assert!(
+            !carries(&strings_wasm, text),
+            "`{strings}` carries `{text}`"
+        );
+    }
     // Naming a `test` / `exec` method elsewhere keeps no `RegExp` body: the
     // holder rule keys them on `%RegExp.prototype%` being held. The calls go
     // through a parameter so they stay dynamic; the program must not name

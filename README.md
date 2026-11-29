@@ -130,7 +130,7 @@ Details are in [DESIGN.md](DESIGN.md).
 
 - **Strict-mode semantics only.** Sloppy-mode constructs such as `with` or assigning an undeclared variable are compile errors.
 - **Memory.** A precise mark-sweep collector frees unreachable blocks; the heap is capped at 512 MiB, and exhausting it throws a catchable `RangeError: out of memory`.
-- **Partial `RegExp`.** Literals, the constructor, `exec` / `test` and flags `g i m s u y` work; the `d` / `v` flags, named groups, lookbehind, `\p{…}`, modifiers, `RegExp.escape` and the String `match` / `matchAll` / `replace` / `search` / `split` with a `RegExp` do not yet.
+- **Partial `RegExp`.** Literals, the constructor, `exec` / `test`, the Symbol methods, flags `g i m s u y` and the String `match` / `matchAll` / `replace` / `replaceAll` / `search` / `split` with a `RegExp` (or a string pattern for `match` / `matchAll` / `search`) work; the `d` / `v` flags, named groups, lookbehind, `\p{…}`, modifiers and `RegExp.escape` do not yet.
 - **Missing built-ins.** No `SharedArrayBuffer` / `Atomics`, `Intl`, `eval` or the `Function` constructor; no ES modules.
 
 ## Roadmap

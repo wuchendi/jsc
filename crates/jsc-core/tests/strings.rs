@@ -314,14 +314,6 @@ fn caught(body: &str) -> String {
     format!("let r=\"none\"; try {{ {body} }} catch(e) {{ r=e.name+\"|\"+e.message }} r")
 }
 
-/// Assert `body` throws a `TypeError` whose message contains `part`.
-fn assert_type_error_with(body: &str, part: &str) {
-    let src = format!(
-        "let r=\"none\"; try {{ {body} }} catch(e) {{ r=(e instanceof TypeError)+\"|\"+e.message.includes({part:?}) }} r"
-    );
-    assert_string(&src, "true|true");
-}
-
 #[test]
 fn from_char_code() {
     assert_string("String.fromCharCode(104, 105)", "hi");
@@ -462,9 +454,33 @@ fn search_and_match_with_string_patterns() {
     );
     assert_eval("\"hello\".match(\"x\")", "null");
     assert_string("\"hello\".match()[0]", "");
-    assert_type_error_with("\"a.b\".search(\".\")", "RegExp");
-    assert_type_error_with("\"a.b\".match(\"a+\")", "RegExp");
-    assert_type_error_with("\"aa\".matchAll(\"a\")", "RegExp");
+    // A string pattern is `RegExpCreate`d: its syntax is a pattern.
+    assert_number("\"a.b\".search(\".\")", 0.0);
+    assert_number("\"a.b\".search(\"\\\\.\")", 1.0);
+    assert_string("\"aab\".match(\"a+\")[0]", "aa");
+    assert_string(
+        "let m = \"abc\".match(\"b\"); m.length + \",\" + m[0] + \",\" + m.index + \",\" + m.input",
+        "1,b,1,abc",
+    );
+    assert_string(
+        "let m = \"x\".match(); m.length + \",\" + JSON.stringify(m[0]) + \",\" + m.index",
+        "1,\"\",0",
+    );
+    assert_string(
+        "let r = []; for (const m of \"aa\".matchAll(\"a\")) r.push(m[0] + m.index); r.join()",
+        "a0,a1",
+    );
+    assert_number("[...\"aa\".matchAll(\"a\")].length", 2.0);
+    assert_number("[...\"ab\".matchAll()].length", 3.0);
+    assert_number("\"x1\".search(1)", 1.0);
+    assert_bool(
+        "let r = false; try { \"a+b\".search(\"+\") } catch (e) { r = e instanceof SyntaxError } r",
+        true,
+    );
+    assert_bool(
+        "let r = false; try { \"a\".match(\"(\") } catch (e) { r = e instanceof SyntaxError } r",
+        true,
+    );
     assert_number("String.prototype.matchAll.length", 1.0);
 }
 
@@ -688,9 +704,9 @@ fn former_refusals_return_spec_results() {
     assert_number("\"\u{e9}\".repeat(3).length", 3.0);
     assert_bool("\"a\u{e9}\".startsWith(\"\u{e9}\", 1)", true);
     assert_bool("\"\u{e9}\u{1F600}\".endsWith(\"\u{1F600}\")", true);
-    // A `RegExp`-syntax string pattern still throws (correct-or-throw).
-    assert_type_error_with("\"\u{e9}.\".search(\".\")", "RegExp");
-    assert_type_error_with("\"\u{e9}+\".match(\"\u{e9}+\")", "RegExp");
+    // A `RegExp`-syntax string pattern is a pattern over two-byte text too.
+    assert_number("\"\u{e9}.\".search(\".\")", 0.0);
+    assert_string("\"x\u{e9}\u{e9}\".match(\"\u{e9}+\")[0]", "\u{e9}\u{e9}");
 }
 
 /// `isWellFormed` / `toWellFormed` over pairs and lone surrogates; results

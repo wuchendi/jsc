@@ -551,3 +551,58 @@ fn match_all_and_replace_all_require_a_global_regexp_argument() {
         "r",
     );
 }
+
+/// `IsRegExp` (§7.2.8): a truthy `@@match` makes any object a regexp, a
+/// falsy one makes a `RegExp` not one, and an `undefined` one defers to
+/// `[[RegExpMatcher]]`; `startsWith` / `matchAll` / `replaceAll` and the
+/// `RegExp` constructor share it.
+#[test]
+fn is_regexp_uses_regexp_matcher() {
+    // `@@match` = true: a regexp for `startsWith` and the constructor.
+    assert_uncaught(
+        "'a'.startsWith({ [Symbol.match]: true })",
+        "TypeError: First argument to String.prototype.startsWith must not be a regular expression",
+    );
+    assert_bool(
+        "const o = { [Symbol.match]: true, constructor: RegExp }; RegExp(o) === o",
+        true,
+    );
+    assert_string(
+        "String(RegExp({ [Symbol.match]: true, source: 'a+', flags: 'g' }))",
+        "/a+/g",
+    );
+    // A `RegExp` with `@@match` = false is not one: `ToString` of it.
+    assert_bool(
+        "const re = /a/; re[Symbol.match] = false; '/a/'.startsWith(re)",
+        true,
+    );
+    assert_bool(
+        "const re = /a/; re[Symbol.match] = false; RegExp(re) !== re && String(RegExp(re)) === '/a/'",
+        true,
+    );
+    // `@@match` = undefined: a `RegExp` still is one ([[RegExpMatcher]]) ...
+    assert_uncaught(
+        "const re = /a/; re[Symbol.match] = undefined; 'a'.endsWith(re)",
+        "TypeError: First argument to String.prototype.endsWith must not be a regular expression",
+    );
+    // ... and a plain object is not.
+    assert_bool(
+        "'[object Object]'.startsWith({ [Symbol.match]: undefined })",
+        true,
+    );
+    assert_string(
+        "RegExp({ [Symbol.match]: undefined, source: 'x' }).source",
+        "[object Object]",
+    );
+    // A non-global `RegExp` is refused by `matchAll` / `replaceAll`.
+    assert_uncaught(
+        "'a'.matchAll(/a/)",
+        "TypeError: String.prototype.matchAll called with a non-global RegExp argument",
+    );
+    assert_uncaught(
+        "'a'.replaceAll(/a/i, 'b')",
+        "TypeError: replaceAll must be called with a global RegExp",
+    );
+    assert_string("'aXa'.replaceAll(/a/g, 'b')", "bXb");
+    assert_number("[...'aXa'.matchAll(/a/g)].length", 2.0);
+}
