@@ -135,6 +135,9 @@ jsc/
 │   │   │   │   ├── arity.rs           # uniform-ABI K scan
 │   │   │   │   ├── scope.rs           # scope stack, binding resolution, TDZ guard
 │   │   │   │   └── generator.rs       # generator / async state-machine CFG
+│   │   │   ├── regexp/            # regex pattern parser: ES2025 grammar, early errors, flags
+│   │   │   │   ├── mod.rs             # `parse(pattern, flags)`, one function per production
+│   │   │   │   └── syntax.rs          # `SyntaxIssue`: the one reason table (ids + messages)
 │   │   │   ├── emit/              # IR -> wasm
 │   │   │   │   ├── mod.rs             # module builder, globals, Helpers index table
 │   │   │   │   ├── registry.rs        # the helper roster: groups, signatures and bodies in function-index order
@@ -4444,9 +4447,23 @@ without its `\r`. A span-less error prints its bare message. Because
 is recovered with `downcast_ref`.
 
 Representative messages: `cannot assign to constant binding: c`,
-`regular expression literals are not supported`, `with statements are not supported`,
+`Invalid regular expression: /a{2,1}/: numbers out of order in {} quantifier`,
+`with statements are not supported`,
 `async generator functions are unsupported`, `Invalid left-hand side in
 assignment`, `private name #x is not defined`.
+
+**Regular expression literals** are checked at compile time
+(`codegen/early.rs`) by `jsc_core::regexp::parse`, the full ES2025 pattern
+grammar with Annex B off (design/regexp.md §4). A pattern or flag error is a
+spanned early error over the whole literal, `Invalid regular expression:
+/<source>/<flags>: <reason>` (`Invalid flags supplied to RegExp constructor
+'<flags>'` for `u` with `v`; swc's lexer reports unknown, repeated and escaped
+flags first). A valid pattern using a construct of a later RegExp stage (the
+`d` / `v` flags, named groups and `\k<name>`, lookbehind, `\p{…}`, modifiers)
+is a spanned `regular expression /<source>/<flags>: <construct> … not supported
+yet`. The reasons are `regexp::SyntaxIssue` (`regexp/syntax.rs`), each with a
+stable id and message shared with the guest parser's `SyntaxError`s; the
+corpus `tests/regexp_syntax_corpus.txt` pins both.
 
 **Run-time errors** carry no source span:
 
