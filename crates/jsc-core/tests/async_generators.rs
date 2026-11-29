@@ -435,3 +435,14 @@ fn async_generator_queue_order() {
         "u1\nr early true\nn undefined true\nu2\nu3\n",
     );
 }
+
+/// A `for (let …)` binding and a body `const` captured by the yielded
+/// closures of an async generator bind per iteration across `await`.
+#[test]
+fn loop_bindings_captured_across_await_bind_per_iteration() {
+    assert_output(
+        "async function* g() { for (let i = 0; i < 3; i++) { const k = await Promise.resolve(i); yield () => i + k; } }
+         (async () => { const fs = []; for await (const h of g()) fs.push(h); console.log(fs.map(h => h()).join()); })();",
+        "0,2,4\n",
+    );
+}

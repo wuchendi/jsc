@@ -820,6 +820,7 @@ pub(super) fn collect_node<'a>(node: &'a IrNode, strs: &mut Strs<'a>) {
         // disposal gate (`builtins::disposal_strings`).
         IrNode::ArrayPush { value, .. }
         | IrNode::DisposeMethod { value, .. }
+        | IrNode::EnvStore { value, .. }
         | IrNode::Assign { value, .. } => {
             collect_node(value, strs);
         }
