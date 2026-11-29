@@ -3,7 +3,8 @@
 //! `lastIndex`, backtracking, captures, backreferences, lookahead,
 //! `Canonicalize` in both modes, flags `g i m s u y`, the backtrack-stack
 //! limit, literal sites, the constructor and the prototype getters; stage
-//! X2: the Symbol methods over `RegExpExec` and the `RegExp` String Iterator.
+//! X2: the Symbol methods over `RegExpExec` (`@@replace` with the shared
+//! `GetSubstitution`) and the `RegExp` String Iterator.
 #![allow(clippy::expect_used)]
 
 mod common;
@@ -448,6 +449,168 @@ fn flags_getter_generic_order() {
            console.log(get.call(obj), log.join(""));
            try { get.call(1); console.log("no"); } catch (e) { console.log(e instanceof TypeError); }"#,
         "gvy dgimsuvy\ntrue\n",
+    );
+}
+
+/// `RegExp.prototype[@@replace]` with a template: `$$`, `$&`, `` $` ``,
+/// `$'`, `$n` / `$nn` (the two-digit form only when it names a capture, `$0` / `$00`
+/// and out-of-range references literal, an unset capture empty), `$<name>`
+/// literal without `groups` and resolved through a user `exec`'s `groups`
+/// object; `g` replaces every match, an empty match advancing by a code
+/// point under `u`; results before the previous match's end are skipped;
+/// the receiver is any object (§22.2.6.11, §22.1.3.19.1). The String path
+/// keeps `$n` / `$<` literal.
+#[test]
+fn replace_substitutions_all_forms() {
+    assert_string(
+        r#"const r = [];
+           r.push("abcde".replace(/c/, "[$$|$&|$`|$']"));
+           r.push("abc".replace(/(b)/, "[$1$01$2$0$00]"));
+           r.push("abcdefghijklm".replace(/(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)(k)/, "$11|$10|$12"));
+           r.push("aaa".replace(/a/g, "-$&-"));
+           r.push("abc".replace(/(x)?b/, "[$1]"));
+           r.push("abc".replace(/b/, "$<n>"));
+           r.push("x".replace(/x/, "$"));
+           r.push("abc".replace(/b/, "$'$`"));
+           r.push("abc".replace(/x*/g, "-"));
+           r.push("abc".replace(/z/, "-"));
+           JSON.stringify(r)"#,
+        r#"["ab[$|c|ab|de]de","a[bb$2$0$00]c","k|j|a2lm","-a--a--a-","a[]c","a$<n>c","$","acac","-a-b-c-","abc"]"#,
+    );
+    assert_string(
+        r#"const re = /b/;
+           re.exec = function () {
+             const m = ["b"]; m.index = 1; m.groups = { n: "N", u: undefined }; return m;
+           };
+           "abc".replace(re, "[$<n>|$<u>|$<missing>|$<n]")"#,
+        "a[N|||$<n]c",
+    );
+    let pair = "const s = String.fromCodePoint(0x1F600);";
+    assert_number(&format!(r#"{pair} s.replace(/(?:)/gu, "-").length"#), 4.0);
+    assert_number(&format!(r#"{pair} s.replace(/(?:)/g, "-").length"#), 5.0);
+    assert_string(
+        r#"const re = /x/g; let n = 0;
+           re.exec = function () {
+             n++;
+             if (n === 1) { const m = ["cd"]; m.index = 2; return m; }
+             if (n === 2) { const m = ["ab"]; m.index = 0; return m; }
+             return null;
+           };
+           "abcdef".replace(re, "_")"#,
+        "ab_ef",
+    );
+    assert_string(
+        r#"const obj = { flags: "", done: false,
+             exec() { if (obj.done) return null; obj.done = true; return { 0: "b", length: 1, index: 1 }; } };
+           RegExp.prototype[Symbol.replace].call(obj, "abc", "<$&>")"#,
+        "a<b>c",
+    );
+    assert_string(
+        r#"const f = RegExp.prototype[Symbol.replace];
+           let t; try { f.call(1, "a", "b"); t = "none"; } catch (e) { t = e instanceof TypeError; }
+           JSON.stringify([typeof f, f.name, f.length, t])"#,
+        r#"["function","[Symbol.replace]",2,true]"#,
+    );
+    assert_string(r#""a$1b".replace("$1", "[$1|$<x>|$&]")"#, "a[$1|$<x>|$1]b");
+}
+
+/// A callable replacer gets `(matched, ...captures, position, S)` (an unset
+/// capture `undefined`), plus the `groups` object when the result's
+/// `groups` is not `undefined` (here from a user `exec`); its result is
+/// `ToString`ed; under `g` it runs once per match. The result's `length`,
+/// `0`, `index`, captures and `groups` are read in that order.
+#[test]
+fn replace_function_receives_groups() {
+    assert_string(
+        r#"const log = [];
+           const out = "xabcx".replace(/a(b)(z)?c/, (...a) => {
+             log.push(a.length, a[0], a[1], a[2] === undefined, a[3], a[4]);
+             return 7;
+           });
+           JSON.stringify([out, log])"#,
+        r#"["x7x",[5,"abc","b",true,1,"xabcx"]]"#,
+    );
+    assert_string(
+        r#""a1b2".replace(/\d/g, (d, p) => "<" + d + p + ">")"#,
+        "a<11>b<23>",
+    );
+    assert_string(
+        r#"const re = /./;
+           re.exec = function () { const m = ["b", "c1"]; m.index = 1; m.groups = { g: 1 }; return m; };
+           "abc".replace(re, (...a) => JSON.stringify(a))"#,
+        r#"a["b","c1",1,"abc",{"g":1}]c"#,
+    );
+    assert_string(
+        r#"const log = [];
+           const re = /./;
+           re.exec = function () {
+             return new Proxy({ length: 2, 0: "b", 1: "c", index: 1, groups: undefined }, {
+               get(t, k) { log.push(String(k)); return t[k]; },
+             });
+           };
+           "abc".replace(re, "$1");
+           log.join(",")"#,
+        "length,0,index,1,groups",
+    );
+}
+
+/// `RegExp.prototype[@@split]`: captures are spliced in, an empty match
+/// splits per unit, an empty string gives `[]` when the splitter matches it
+/// and `[S]` otherwise, `limit` is `ToUint32`ed after the splitter is
+/// constructed and caps the result. The splitter comes from
+/// `SpeciesConstructor(rx, %RegExp%)` called with `(rx, flags + "y")`; a
+/// non-object `constructor` or a non-constructor `@@species` throws
+/// (§22.2.6.14).
+#[test]
+fn split_species_and_limit() {
+    assert_string(
+        r#"JSON.stringify([
+             "a,b,,c".split(/,/),
+             "a1b22c".split(/(\d)/),
+             "abc".split(/(?:)/),
+             "".split(/x/),
+             "".split(/(?:)/),
+             "a,b,c".split(/,/, 2),
+             "a,b,c".split(/,/, 0),
+             "a1b2c".split(/(\d)/, 2),
+             "test".split(/(?:)/, -1),
+             "a-b".split(/-/g),
+             "axbxc".split(/x/y),
+           ])"#,
+        r#"[["a","b","","c"],["a","1","b","2","","2","c"],["a","b","c"],[""],[],["a","b"],[],["a","1"],["t","e","s","t"],["a","b"],["a","b","c"]]"#,
+    );
+    assert_string(
+        r#"const log = [];
+           const re = /b/m;
+           function Sp(rx, flags) { log.push(rx === re, flags); return new RegExp("b", flags); }
+           re.constructor = { [Symbol.species]: Sp };
+           JSON.stringify(["abcBd".split(re), log])"#,
+        r#"[["a","cBd"],[true,"my"]]"#,
+    );
+    assert_string(
+        r#"const order = [];
+           const re = /,/;
+           const ctor = {};
+           Object.defineProperty(ctor, Symbol.species, {
+             get() { order.push("species"); return undefined; },
+           });
+           re.constructor = ctor;
+           const parts = "a,b".split(re, { valueOf() { order.push("limit"); return 1; } });
+           JSON.stringify([parts, order])"#,
+        r#"[["a"],["species","limit"]]"#,
+    );
+    assert_string(
+        r#"const r = [];
+           const a = /x/; a.constructor = 1;
+           try { "x".split(a); r.push("none"); } catch (e) { r.push(e instanceof TypeError); }
+           const b = /x/; b.constructor = { [Symbol.species]: 1 };
+           try { "x".split(b); r.push("none"); } catch (e) { r.push(e instanceof TypeError); }
+           const c = /x/; c.constructor = { [Symbol.species]: null };
+           r.push("axb".split(c).join("|"));
+           const f = RegExp.prototype[Symbol.split];
+           r.push(typeof f, f.name, f.length);
+           JSON.stringify(r)"#,
+        r#"[true,true,"a|b","function","[Symbol.split]",2]"#,
     );
 }
 

@@ -1300,6 +1300,10 @@ pub(super) enum RegExpOp {
     Search,
     /// `%RegExpStringIteratorPrototype%.next` (§22.2.9.2.1).
     IteratorNext,
+    /// `RegExp.prototype[@@replace]` (§22.2.6.11).
+    Replace,
+    /// `RegExp.prototype[@@split]` (§22.2.6.14).
+    Split,
 }
 
 impl RegExpOp {
@@ -1317,7 +1321,7 @@ impl RegExpOp {
     ];
 
     /// Every op, in [`Builtin::ALL`] order.
-    pub(super) const ALL: [RegExpOp; 19] = [
+    pub(super) const ALL: [RegExpOp; 21] = [
         Self::Ctor,
         Self::Species,
         Self::Exec,
@@ -1337,6 +1341,8 @@ impl RegExpOp {
         Self::MatchAll,
         Self::Search,
         Self::IteratorNext,
+        Self::Replace,
+        Self::Split,
     ];
 
     /// The builtin's `name`.
@@ -1349,6 +1355,8 @@ impl RegExpOp {
             Self::ToString => "toString",
             Self::Flags => "get flags",
             Self::Source => "get source",
+            Self::Replace => "[Symbol.replace]",
+            Self::Split => "[Symbol.split]",
             Self::Flag(bit) => Self::FLAGS
                 .iter()
                 .find(|flag| flag.0 == bit)
@@ -1363,7 +1371,7 @@ impl RegExpOp {
     /// The builtin's `length`.
     pub(super) fn length(self) -> u32 {
         match self {
-            Self::Ctor => 2,
+            Self::Ctor | Self::Replace | Self::Split => 2,
             Self::Exec | Self::Test | Self::Match | Self::MatchAll | Self::Search => 1,
             Self::Species
             | Self::ToString
@@ -2533,7 +2541,7 @@ impl StringOp {
 
 impl Builtin {
     /// Every builtin, in funcref-table (and `__fn_info`) order.
-    pub(super) const ALL: [Builtin; 503] = [
+    pub(super) const ALL: [Builtin; 505] = [
         Self::FunctionPrototype,
         Self::HasOwnProperty,
         Self::ObjectToString,
@@ -3133,6 +3141,8 @@ impl Builtin {
         Self::RegExp(RegExpOp::ALL[16]),
         Self::RegExp(RegExpOp::ALL[17]),
         Self::RegExp(RegExpOp::ALL[18]),
+        Self::RegExp(RegExpOp::ALL[19]),
+        Self::RegExp(RegExpOp::ALL[20]),
     ];
 
     /// The function's `name`.
@@ -4151,7 +4161,9 @@ fn regexp_entries(entries: &mut Vec<Entry>) {
         [
             (WellKnown::Match, RegExpOp::Match),
             (WellKnown::MatchAll, RegExpOp::MatchAll),
+            (WellKnown::Replace, RegExpOp::Replace),
             (WellKnown::Search, RegExpOp::Search),
+            (WellKnown::Split, RegExpOp::Split),
         ]
         .map(|(symbol, op)| Entry {
             intrinsic: proto,
