@@ -205,15 +205,6 @@ const NOT_STRING_VALUE_OF: CalleeErrorText<'static> = [
     "TypeError: String.prototype.valueOf requires that 'this' be a String",
 ];
 
-/// The `TypeError` of `match` / `matchAll` / `search` with a primitive
-/// argument in a program whose `RegExp` gate is closed (design/regexp.md
-/// §3.8): the method was reached by a run-time key, so no `RegExp` code was
-/// emitted for the `RegExpCreate` it needs.
-const REGEXP_UNREACHABLE: CalleeErrorText<'static> = [
-    "RegExp is not available: this program never names RegExp, match, matchAll or search",
-    "TypeError: RegExp is not available: this program never names RegExp, match, matchAll or search",
-];
-
 /// The `TypeError` of `includes` / `startsWith` / `endsWith` with an
 /// `IsRegExp` argument.
 const REGEXP_INCLUDES: CalleeErrorText<'static> = [
@@ -319,7 +310,6 @@ pub(super) fn strings() -> impl Iterator<Item = &'static str> {
         .flat_map(nullish_text)
         .chain(NOT_STRING_TO_STRING)
         .chain(NOT_STRING_VALUE_OF)
-        .chain(REGEXP_UNREACHABLE)
         .chain(REGEXP_INCLUDES)
         .chain(REGEXP_STARTS_WITH)
         .chain(REGEXP_ENDS_WITH)
@@ -765,8 +755,7 @@ fn emit_dispatch(
 /// `SyntaxError` stays pending — then `Invoke(rx, symbol, «S»)`: the
 /// `Get` of the method on the fresh `RegExp` is observable, so a patched
 /// `%RegExp.prototype%` method is called. With the `RegExp` gate closed
-/// the method was reached by a run-time key and throws
-/// [`REGEXP_UNREACHABLE`].
+/// the whole builtin is a gated-off stub (`builtins::gated_off`).
 fn emit_create_invoke(
     op: StringOp,
     function: &mut FnBuilder<'_>,
@@ -774,10 +763,6 @@ fn emit_create_invoke(
     strings: &StrOffsets,
     helpers: Helpers<'_>,
 ) {
-    if !helpers.regexp() {
-        throw_type_error(function, frame, REGEXP_UNREACHABLE, strings, helpers);
-        return;
-    }
     let (s, a0, rx, m) = (frame.i64(0), frame.i64(1), frame.i64(2), frame.i64(3));
     let symbol = if op == StringOp::Search {
         WellKnown::Search

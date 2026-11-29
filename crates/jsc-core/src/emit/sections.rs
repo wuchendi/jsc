@@ -1488,23 +1488,33 @@ fn program_has_proxies(program: &IrProgram) -> bool {
 /// a regular expression literal, names `RegExp` as a global, a member or
 /// property key or a string literal, names `match` / `matchAll` / `search`
 /// as a member or property key or a string literal (`String.prototype`'s
-/// methods `RegExpCreate` a primitive argument), or it [`holds_global`]
-/// (which can find `RegExp` by a run-time key). When not, the `RegExp`
-/// builtins are stubs,
+/// methods `RegExpCreate` a primitive argument), it [`holds_global`]
+/// (which can find `RegExp` by a run-time key), or it converts a run-time
+/// member key ([`shake::dynamic_key`]) or can keep a builtin that hands out
+/// a property chosen by a run-time key ([`shake::runtime_key`]): exactly
+/// the conditions that leave the module whole, under which a builtin such as
+/// `search` is reachable by a name no body mentions (`"xa"[k]("a")`,
+/// `Object.getOwnPropertyDescriptor(String.prototype, k)`). When not, the
+/// `RegExp` builtins are stubs,
 /// the collector and renderer carry no `CLASS_REGEXP` arm and none of the
 /// engine's static strings is interned.
 fn program_has_regexp(program: &IrProgram) -> bool {
-    program_any(program, |n| match n {
-        IrNode::RegExp { .. } => true,
-        IrNode::Str(s) => ["RegExp", "match", "matchAll", "search"]
-            .iter()
-            .any(|&k| s == k),
-        IrNode::GlobalGet { global, .. } | IrNode::GlobalSet { global, .. }
-            if global.name == "RegExp" =>
-        {
-            true
-        }
-        n => holds_global(n),
+    let (reflect, proxies) = (program_has_reflect(program), program_has_proxies(program));
+    program_any(program, |n| {
+        shake::dynamic_key(n)
+            || shake::runtime_key(n, reflect, proxies)
+            || match n {
+                IrNode::RegExp { .. } => true,
+                IrNode::Str(s) => ["RegExp", "match", "matchAll", "search"]
+                    .iter()
+                    .any(|&k| s == k),
+                IrNode::GlobalGet { global, .. } | IrNode::GlobalSet { global, .. }
+                    if global.name == "RegExp" =>
+                {
+                    true
+                }
+                n => holds_global(n),
+            }
     })
 }
 

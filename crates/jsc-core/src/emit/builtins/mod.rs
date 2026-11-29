@@ -404,7 +404,9 @@ pub(super) fn emit_builtin(
 /// function while `%Reflect%` cannot be held, a binary-data builtin
 /// ([`Builtin::is_binary`]) while binary data cannot be reached, a `BigInt`
 /// builtin ([`Builtin::is_bigint`]) while the `bigints` gate is closed
-/// (DESIGN.md §6.10.9). Its body is then an `unreachable` stub
+/// (DESIGN.md §6.10.9), a `RegExp` builtin or `String.prototype.match` /
+/// `matchAll` / `search` (which `RegExpCreate`) while the `RegExp` gate is
+/// closed (design/regexp.md §3.8). Its body is then an `unreachable` stub
 /// that records no shake uses, so a name-only registry match (`"get"`,
 /// `"set"`, `"apply"`, ...) keeps nothing behind it.
 fn gated_off(builtin: Builtin, helpers: Helpers<'_>) -> bool {
@@ -413,6 +415,9 @@ fn gated_off(builtin: Builtin, helpers: Helpers<'_>) -> bool {
         Builtin::Reflect(_) => !helpers.reflect(),
         _ if builtin.is_bigint() => !helpers.bigints(),
         _ if builtin.is_regexp() => !helpers.regexp(),
+        Builtin::StringMethod(StringOp::Match | StringOp::MatchAll | StringOp::Search) => {
+            !helpers.regexp()
+        }
         _ => builtin.is_binary() && !helpers.has_binary(),
     }
 }

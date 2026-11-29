@@ -696,3 +696,45 @@ fn programs_without_regexp_drop_the_engine() {
         "3",
     );
 }
+
+/// A run-time member key leaves the module whole, and opens the `RegExp`
+/// gate with it: `"xa"[k]("a")` can reach `String.prototype.search`, which
+/// runs the real engine (design/regexp.md §3.8); so does reflection under a
+/// run-time key (`Object.getOwnPropertyDescriptor`, `Reflect.get`). A key
+/// that is never a string (a number literal, `i | 0`) opens neither.
+#[test]
+fn dynamic_member_key_opens_the_regexp_gate() {
+    let engine = "Invalid regular expression: /";
+    let src = r#"let k = "sea" + "rch"; console.log("xa"[k]("a"))"#;
+    let wasm = compile_with(src, options(false)).expect("compiles");
+    assert!(carries(&wasm, engine), "`{src}` lacks the engine strings");
+    same(r#"let k = "sea" + "rch"; "xa"[k]("a")"#, "1");
+    // Reflection that hands out a property chosen by a run-time key leaves
+    // the module whole too, and opens the gate with it.
+    for (src, expected) in [
+        (
+            r#"const d = Object.getOwnPropertyDescriptor(String.prototype, "sea" + "rch");
+               d.value.call("xa", "a")"#,
+            "1",
+        ),
+        (
+            r#"Reflect.get(String.prototype, "sea" + "rch").call("xa", "a")"#,
+            "1",
+        ),
+    ] {
+        same(src, expected);
+    }
+    for src in [
+        r#"const d = Object.getOwnPropertyDescriptor(String.prototype, "sea" + "rch"); console.log(d.value.call("xa", "a"))"#,
+        r#"console.log(Reflect.get(String.prototype, "sea" + "rch").call("xa", "a"))"#,
+    ] {
+        let wasm = compile_with(src, options(false)).expect("compiles");
+        assert!(carries(&wasm, engine), "`{src}` lacks the engine strings");
+    }
+    let indexed = "const arr = [1, 2]; let i = 1; console.log(arr[0] + arr[i | 0])";
+    let indexed_wasm = compile_with(indexed, options(false)).expect("compiles");
+    assert!(
+        !carries(&indexed_wasm, engine),
+        "`{indexed}` carries the engine strings"
+    );
+}
