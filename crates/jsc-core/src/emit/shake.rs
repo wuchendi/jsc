@@ -15,12 +15,13 @@
 //!   internal ones), and every callable intrinsic so installed or on the
 //!   prototype chain of a kept one.
 //!
-//! The builtins installed on `%RegExp%` and `%RegExp.prototype%` follow
-//! the holder rule (design/regexp.md §3.8): their entries count (by key,
-//! symbol or accessor) only once the holder itself is held — the global
-//! `RegExp` is looked up, a kept body names the holder (literal lowering,
-//! `RegExpAlloc`), or the program is left whole — so a program that cannot
-//! create a `RegExp` keeps no engine code (DESIGN.md §6.4).
+//! The builtins installed on `%RegExp%`, `%RegExp.prototype%` and
+//! `%RegExpStringIteratorPrototype%` follow the holder rule
+//! (design/regexp.md §3.8): their entries count (by key, symbol or
+//! accessor) only once the holder itself is held — the global `RegExp` is
+//! looked up, a kept body names the holder (literal lowering, `RegExpAlloc`,
+//! `[@@matchAll]`'s iterator), or the program is left whole — so a program
+//! that cannot create a `RegExp` keeps no engine code (DESIGN.md §6.4).
 //!
 //! In a program that cannot reach binary data (`Helpers::has_binary` false)
 //! none of these realm rules applies to a binary-data builtin or to an entry
@@ -353,7 +354,9 @@ pub(super) fn shake(
     let held = |entry: &Entry| {
         matches!(
             entry.intrinsic,
-            Intrinsic::RegExp | Intrinsic::RegExpPrototype
+            Intrinsic::RegExp
+                | Intrinsic::RegExpPrototype
+                | Intrinsic::RegExpStringIteratorPrototype
         )
     };
     let mut shaker = Shaker {

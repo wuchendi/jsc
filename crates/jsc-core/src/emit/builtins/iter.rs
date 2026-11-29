@@ -39,7 +39,7 @@ fn kind_byte(family: IterFamily, kind: IterKind) -> i32 {
 }
 
 /// The receiver `TypeError` of every iterator prototype's `next`.
-const NEXT_INCOMPATIBLE: CalleeErrorText<'static> = [
+pub(super) const NEXT_INCOMPATIBLE: CalleeErrorText<'static> = [
     "next method called on incompatible receiver",
     "TypeError: next method called on incompatible receiver",
 ];

@@ -1124,6 +1124,24 @@ fn emit_render_object(strings: &StrOffsets, helpers: Helpers<'_>, leaves: &LeafS
         wasm!(f; LocalGet(first), I32Eqz, If(BlockType::Empty));
         lit(&mut f, strings, helpers, CLOSE_OBJECT);
         wasm!(f; End, Return, End);
+        // A RegExp String Iterator (`CLASS_ITERATOR` kind 22, design/regexp.md
+        // §6.6): `Object [RegExp String Iterator] {}`.
+        wasm!(f;
+            LocalGet(class), I32Const(i32::from(abi::CLASS_ITERATOR)), I32Eq,
+            If(BlockType::Result(I32)),
+            LocalGet(p), I32Load8U(m8(abi::OBJ_PREFIX_SIZE + 12)), I32Const(22), I32Eq,
+            Else, I32Const(0), End,
+            If(BlockType::Empty),
+        );
+        lit(
+            &mut f,
+            strings,
+            helpers,
+            super::builtins::RX_ITER_RENDER_HEAD,
+        );
+        props_call(&mut f, strings, helpers, (p, depth, first), 0, OPEN_OBJECT);
+        close_list(&mut f, strings, helpers, first, "{}", CLOSE_OBJECT);
+        wasm!(f; Return, End);
     }
     // The prototype's `constructor`, named other than `Object`.
     wasm!(f;
