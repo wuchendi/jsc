@@ -307,7 +307,7 @@ jsval, or the **construct marker** `-(n + 1)` when the callee runs under `new`
 | `5 … 4+n` | the `n` user functions |
 | then | runtime helpers in a fixed order (§6.2): `__alloc` … `__to_number` |
 | then | `__invoke1`, `__async_step`, the two `new Promise` settlers, `new_string`, `__new_array`, `__has_own` |
-| then | the builtin bodies, one per `Builtin::ALL` entry (`emit/realm.rs`, 366 entries) |
+| then | the builtin bodies, one per `Builtin::ALL` entry (`emit/realm.rs`) |
 | then | `__to_primitive`, `__to_string`, `__add`, `__compare`, `__array_join`, `__to_object`, `__json_rep`, `__json_indent`, `__json_revive`, and the rest of §6.2 up to the private-name helpers |
 | then | the renderer helpers (§6.2), then `_start` |
 | then | the Unicode helpers (`emit/unicode.rs`), the `Math` helpers (`emit/libm.rs`), the promise engine (`emit/promise_engine.rs`, §6.7), then the allocator helpers (`emit/gc.rs`, §5.6) |
@@ -392,10 +392,14 @@ every proxy program after it (`__own_prop`, `__proxy_own_keys`).
 at the phase-4 close. The data
 segments are not shaken. `CompileOptions::full_runtime` turns the shake off.
 
-**Table.** A funcref table of exactly `n + 2 + 366` entries (min = max), filled
+**Table.** A funcref table of exactly `n + 2 + Builtin::ALL.len()` entries (min = max), filled
 by one active element segment: slots `0 … n-1` are the user functions, slots
 `n` and `n + 1` the two settlers, then the builtin bodies in `Builtin::ALL`
-order. A function value's `func_idx` is a slot in this table. Every module has
+order. Each body comes from `builtins/mod.rs::emit_builtin_body`, a
+`match` over every `Builtin` variant with no wildcard arm, so a new variant
+does not compile without a route; a family dispatch that receives a variant
+routed elsewhere emits an `unreachable` trap (`misrouted`), never an empty
+(invalid) body. A function value's `func_idx` is a slot in this table. Every module has
 the table, including one without user functions.
 
 **Memory.** One linear memory, `min` = the pages below the heap start,
@@ -658,7 +662,7 @@ are not in the object family; their flags reuse `CONSTRUCTOR` (`8`) and
 |---|---|---|---|---|
 | `0` `TYPE_STRING` | string | header, `len: u32 @4` (`STR_LEN_OFFSET`, UTF-16 code units), data `@8` (`STR_DATA_OFFSET`): Latin-1 bytes, or UTF-16LE units with `TWO_BYTE` | `8 + (len << two_byte)`, rounded | `string` |
 | `1` `TYPE_ARRAY` | array handle | prefix, `len: u32 @16`, `elems: u32 @20` → `TYPE_ELEMS` (`0` while capacity is 0) | 24 | `object` |
-| `2` `TYPE_OBJECT` | object | prefix; wrapper classes add `[[PrimitiveValue]]: i64 @16` (`WRAPPER_VALUE_OFFSET`) | 16 / 24 | `object` |
+| `2` `TYPE_OBJECT` | object | prefix (header flags `1` `NOT_EXTENSIBLE`, `2` `RAW_JSON` = `abi::OBJ_FLAG_RAW_JSON`, a `JSON.rawJSON` result, §5.1); wrapper classes add `[[PrimitiveValue]]: i64 @16` (`WRAPPER_VALUE_OFFSET`) | 16 / 24 | `object` |
 | `3` `TYPE_FUNCTION` | function | prefix, `func_idx: u32 @16`, reserved `u32 @20`, `env: i64 @24` | 32 | `function` |
 | `4` `TYPE_ENV` | closure environment (internal) | header, `count: u32 @4`, `cell: i64 × count @8` | `8 + 8·count` | — |
 | `5` `TYPE_CELL` | boxed binding (internal) | header, `value: i64 @4` | 12 | — |
@@ -1877,25 +1881,51 @@ Top-level `this` is the global object.
 
 **Accessor gate.** The accessor dispatch of `__get` / `__set` (and the
 inline accessor arms) is compiled only when `Helpers::has_accessors` is
-true: `sections.rs::program_has_accessors` (the program builds an accessor,
-reads a size inline, holds a computed key, names a gated constructor, has
-an `IrNode::Str` in its name list, or meets any condition that leaves the
-module whole: `shake::dynamic_key`, `shake::runtime_key` or `holds_global`,
-under which a listed builtin is reachable by a name no body mentions, e.g.
-`s["uni" + "on"](b)` or `globalThis["Set"]`), or a proxy, `RegExp`, or BigInt
-binary-data program forces it. Without it `__get` returns an accessor pair
-as a raw value. So every builtin that performs a `Get` that can reach an
-accessor no user code builds (an intrinsic getter such as
-`%Set.prototype%`'s `size`) must list the names that keep it in
-`program_has_accessors`: the Set methods (`union` .. `isDisjointFrom`, which
-read `size` off their argument through `GetSetRecord`) are listed through
-`SetMethodOp::ALL`. The `Iterator` statics (`from`, `concat`, `zip`,
-`zipKeyed`, whose `Get`s of `@@iterator`, `next`, `value`, `mode`,
-`padding` and `zipKeyed` values can reach any getter) need no name of
-their own: they are reachable only through `%Iterator%`, and naming
-`Iterator` (global, intrinsic or string) already opens the gate. A `Get`
-that can reach only a user accessor needs no name, because building that
-accessor (`MakeAccessor`) opens the gate.
+true; without it `__get` returns an accessor pair as a raw value. It is
+`sections.rs::program_has_accessors`, or forced by an open proxy gate (a
+trap runs user code at any access, §6.11), an open `RegExp` gate (the
+`source` / `flags` / flag getters of `%RegExp.prototype%`) or a binary-data
+program that holds a BigInt (a BigInt element read can leave an
+out-of-memory `RangeError` pending, §6.3). `program_has_accessors` is true
+when the program:
+
+- builds an accessor (`MakeAccessor`) or reads a size inline (`SizeRead`);
+- holds a computed key (`Index`, `IndexSet`, `IndexOpSet`, `SuperGet`,
+  `SuperSet`, `MethodCallUser` with a key that is not a string or number
+  literal);
+- names `Iterator` or a binary-data constructor (`BINARY_NAMES`) as an
+  intrinsic, a `GlobalGet` / `GlobalSet` or an `IrNode::Str`;
+- has an `IrNode::Str` equal to one of `caller`, `arguments`, `size`,
+  `defineProperty`, `defineProperties`, `create`, `assign`, `allKeyed`,
+  `allSettledKeyed`, `__proto__`, `__defineGetter__`, `__defineSetter__`,
+  `constructor`, `getPrototypeOf`, `setPrototypeOf`, `description`, or a Set
+  method name (`SetMethodOp::ALL`: `union` .. `isDisjointFrom`);
+- meets any condition that leaves the module whole (`shake::dynamic_key`,
+  `shake::runtime_key`, `holds_global`), under which a listed builtin is
+  reachable by a name no body mentions (`s["uni" + "on"](b)`,
+  `globalThis["Set"]`).
+
+The rule behind the list: a builtin whose `Get` can reach an accessor no
+user code builds (an intrinsic getter) must list the names that keep it. The
+Set methods read `size` (the `%Set.prototype%` / `%Map.prototype%` getter)
+off their argument through `GetSetRecord`; `Object.assign` and the keyed
+`Promise.allKeyed` / `allSettledKeyed` `[[Get]]` the value under every
+listed own key; `caller` / `arguments` are `%Function.prototype%`'s
+`%ThrowTypeError%` accessors, `description` the `%Symbol.prototype%` getter,
+`__proto__` the `%Object.prototype%` accessor, and the binary names stand for
+the `length` / `buffer` / `byteLength` / `byteOffset` getters. The
+`Iterator` statics (`from`, `concat`, `zip`, `zipKeyed`, whose `Get`s of
+`@@iterator`, `next`, `value`, `mode`, `padding` and `zipKeyed` values can
+reach any getter) need no name of their own: they are reachable only through
+`%Iterator%`, whose name already opens the gate; `constructor` /
+`getPrototypeOf` / `setPrototypeOf` are listed because they reach
+`%IteratorPrototype%` (and its `constructor` / `@@toStringTag` accessors)
+without naming `Iterator`. A `Get` that can reach only a
+user accessor needs no name, because building that accessor opens the gate;
+so the other phase-5c builtins (`Iterator.prototype` `includes` / `chunks` /
+`windows` / `join`, `Promise.try`, `Error.isError`, `JSON.rawJSON` /
+`isRawJSON`, the URI functions, `getOrInsert` / `getOrInsertComputed`,
+`Object.groupBy` / `Map.groupBy`) add none.
 
 **Raw JSON gate.** `__json_rep` carries its raw JSON arm (a raw JSON object
 serializes as its `rawJSON` text, read from table entry 0) only when
@@ -1981,10 +2011,7 @@ arm, and neither the engine's static strings nor the `RegExp`
 `__prop_throw` fragments (modes `52..=59`) are interned. An open gate also
 forces `has_accessors`: a `RegExp`'s `source`, `flags` and flag getters
 live on `%RegExp.prototype%`, so `__get` needs its accessor dispatch even
-when the program builds no accessor of its own. (`program_has_accessors`
-likewise lists `allKeyed` / `allSettledKeyed` next to `assign`: like
-`Object.assign` they `[[Get]]` the value under every listed own key, which
-can be an accessor the program did not build.) With it open,
+when the program builds no accessor of its own. With it open,
 runtime shaking applies the **holder rule**: an entry owned by `%RegExp%`,
 `%RegExp.prototype%` or `%RegExpStringIteratorPrototype%` (a method by its
 key, the Symbol methods, the getters, the species accessor, `prototype` /
