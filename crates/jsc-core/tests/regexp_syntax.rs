@@ -106,6 +106,8 @@ fn expected_constructor_line(case: &Case) -> String {
 fn corpus_literal_and_constructor_agree() {
     let cases = corpus().expect("the corpus parses");
     assert!(cases.len() >= 600, "the corpus has {} lines", cases.len());
+    // Every mismatch, literal and constructor half, reported at once.
+    let mut mismatches = Vec::new();
 
     // Literals: every valid one compiles (batched), every invalid one is a
     // compile error with the corpus reason.
@@ -116,29 +118,34 @@ fn corpus_literal_and_constructor_agree() {
             None => valid.push(literal),
             Some(SyntaxIssue::InvalidFlags) => {
                 // swc's lexer rejects unknown and repeated flags first.
-                assert!(
-                    common::compile(&format!("{literal};"), false).is_err(),
-                    "`{literal}` must not compile"
-                );
+                if common::compile(&format!("{literal};"), false).is_ok() {
+                    mismatches.push(format!("literal `{literal}`: compiles, expected an error"));
+                }
             }
             Some(issue) => {
-                let text = common::compile_error(&format!("{literal};"));
-                assert_eq!(
-                    text,
-                    issue.render(&case.pattern, &case.flags),
-                    "literal `{literal}`"
-                );
+                let expected = issue.render(&case.pattern, &case.flags);
+                match common::compile(&format!("{literal};"), false) {
+                    Ok(_) => mismatches.push(format!(
+                        "literal `{literal}`: compiles, expected `{expected}`"
+                    )),
+                    Err(err) if err.to_string() != expected => mismatches.push(format!(
+                        "literal `{literal}`: got `{err}`, expected `{expected}`"
+                    )),
+                    Err(_) => {}
+                }
             }
         }
     }
     for chunk in valid.chunks(200) {
         let src = format!("[\n{}\n];", chunk.join(",\n"));
-        let result = common::compile(&src, false);
-        assert!(
-            result.is_ok(),
-            "valid literals must compile: {:?}",
-            result.err()
-        );
+        if common::compile(&src, false).is_err() {
+            // Pin the failing literals one by one.
+            for literal in chunk {
+                if let Err(err) = common::compile(&format!("{literal};"), false) {
+                    mismatches.push(format!("literal `{literal}`: got `{err}`, expected ok"));
+                }
+            }
+        }
     }
 
     // The constructor: the same verdicts at run time, with the same text.
@@ -167,15 +174,23 @@ fn corpus_literal_and_constructor_agree() {
             js_string(&case.pattern),
             js_string(&case.flags)
         );
-        match case.verdict {
-            Some(issue) if issue.is_not_supported() => assert!(
-                line.starts_with(&expected) && line.contains(issue.message()),
-                "{what}: expected a TypeError naming `{}`, got `{line}`",
-                issue.message()
-            ),
-            _ => assert_eq!(line, expected, "{what}"),
+        let agrees = match case.verdict {
+            Some(issue) if issue.is_not_supported() => {
+                line.starts_with(&expected) && line.contains(issue.message())
+            }
+            _ => line == expected,
+        };
+        if !agrees {
+            mismatches.push(format!("{what}: got `{line}`, expected `{expected}`"));
         }
     }
+
+    assert!(
+        mismatches.is_empty(),
+        "{} corpus mismatches:\n{}",
+        mismatches.len(),
+        mismatches.join("\n")
+    );
 }
 
 #[test]
@@ -244,4 +259,37 @@ fn invalid_flags() {
         })
         .collect();
     assert_eq!(done.stdout.lines().collect::<Vec<_>>(), expected);
+}
+
+#[test]
+fn literal_line_terminator_is_early_error() {
+    // `RegularExpressionNonTerminator` excludes every `LineTerminator`: a
+    // U+2028 / U+2029 anywhere in a literal's body (first character, later,
+    // escaped, in a class) is an early `SyntaxError`.
+    for src in [
+        "/\u{2028}/;",
+        "/\u{2029}/;",
+        "/a\u{2028}/;",
+        "/a\u{2029}b/g;",
+        "let x = 1;\nlet r = /x\u{2028}/u;\n",
+    ] {
+        let text = common::compile_error(src);
+        assert_eq!(text, "Invalid regular expression: missing /", "{src:?}");
+    }
+    // Escaped or in a class: rejected too (by swc's lexer or the early pass).
+    for src in ["/\\\u{2028}/;", "/[\u{2029}]/;"] {
+        assert!(
+            common::compile(src, false).is_err(),
+            "{src:?} must not compile"
+        );
+    }
+    // The constructor's pattern grammar has no such rule.
+    let done = common::exec(
+        "const r = new RegExp(\"\\u2028|\\u2029\");\n\
+         console.log(r.test(\"\\u2028\"), r.test(\"\\u2029\"), r.test(\"a\"));\n",
+        false,
+    )
+    .expect("the program runs");
+    assert_eq!(done.code, 0, "{}", done.stderr);
+    assert_eq!(done.stdout.trim_end(), "true true false");
 }

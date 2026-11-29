@@ -4218,6 +4218,10 @@ lowering, so unreached code is checked too; spanned):
   the block, and lexical redeclarations (the block is a function-like scope:
   its top-level function declarations are var-scoped). swc reports several of
   these first, with its own messages.
+- `` `await` expressions are not allowed in arrow function parameters ``: an
+  arrow (async or not) whose parameters contain an `AwaitExpression` outside
+  nested functions and arrows (`async () => { (a = await x) => {} }`, where
+  `await` parses as one), ES2025 §15.3.1 `Contains`.
 
 swc's parser itself rejects `#constructor` (`Classes can't have a private
 field named '#constructor'.`), `super.#x`, and a private name as an object
@@ -4519,7 +4523,11 @@ flags first). A valid pattern using a construct of a later RegExp stage (the
 is a spanned `regular expression /<source>/<flags>: <construct> … not supported
 yet`. The reasons are `regexp::SyntaxIssue` (`regexp/syntax.rs`), each with a
 stable id and message shared with the guest parser's `SyntaxError`s; the
-corpus `tests/regexp_syntax_corpus.txt` pins both.
+corpus `tests/regexp_syntax_corpus.txt` pins both. A line terminator (U+2028 /
+U+2029, which swc's lexer lets through, or CR / LF) in a literal's body or
+flags is a spanned `Invalid regular expression: missing /`
+(`RegularExpressionNonTerminator`); it is a literal-only rule, so `new
+RegExp("\u2028")` is valid.
 
 **Run-time errors** carry no source span:
 
