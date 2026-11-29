@@ -653,9 +653,28 @@ impl Wrap {
             strings,
             helpers,
         );
-        wasm!(function; LocalGet(self.value));
-        for _ in 1..self.frame.k {
-            wasm!(function; I64Const(UNDEFINED_BITS));
+        if self.frame.k == 0 {
+            // No positional slot: a received argument rides a fresh
+            // one-element spread argument array, as in `__invoke1`; when
+            // that allocation runs out of memory the method is not called.
+            let base = function.local(LocalClass::Raw(ValType::I32));
+            wasm!(function;
+                LocalGet(self.frame.argc()), F64ReinterpretI64, F64Const(Ieee64::from(0.0)), F64Gt,
+                If(BlockType::Empty),
+                I32Const(1), Call(helpers.new_array()), LocalSet(base),
+                GlobalGet(EXC_PENDING_GLOBAL), I32Eqz, If(BlockType::Empty),
+                LocalGet(base),
+            );
+            emit_array_elems(function);
+            wasm!(function; LocalGet(self.value), I64Store(elem_slot(0)));
+            emit_publish_spread_args(base, function);
+            wasm!(function; End, End);
+            emit_propagate_if_pending(function, helpers);
+        } else {
+            wasm!(function; LocalGet(self.value));
+            for _ in 1..self.frame.k {
+                wasm!(function; I64Const(UNDEFINED_BITS));
+            }
         }
         let [one, zero] = [1.0f64, 0.0].map(|n| n.to_bits().cast_signed());
         wasm!(function; LocalGet(self.sync), GlobalSet(THIS_GLOBAL));
@@ -787,12 +806,6 @@ fn emit_from_sync(
     strings: &StrOffsets,
     helpers: Helpers<'_>,
 ) {
-    if frame.k == 0 {
-        // The async iteration consumers widen `K` (they pass the received
-        // value through the slots); no program without them has a wrapper.
-        wasm!(function; Unreachable);
-        return;
-    }
     let w = Wrap::new(frame);
     wasm!(function; GlobalGet(THIS_GLOBAL), LocalSet(w.this));
     frame.arg(function, 0);

@@ -1685,7 +1685,9 @@ fn program_has_accessors(program: &IrProgram) -> bool {
             | BuiltinCtor::Typed(_),
         )) => true,
         IrNode::GlobalGet { global, .. } | IrNode::GlobalSet { global, .. } => {
-            global.name == "Iterator" || BINARY_NAMES.contains(&global.name.as_str())
+            global.name == "Iterator"
+                || BINARY_NAMES.contains(&global.name.as_str())
+                || STACK_NAMES.contains(&global.name.as_str())
         }
         IrNode::Str(s) => {
             [
@@ -1706,9 +1708,11 @@ fn program_has_accessors(program: &IrProgram) -> bool {
             "getPrototypeOf",
             "setPrototypeOf",
             "description",
+            "disposed",
         ]
         .iter()
         .chain(&BINARY_NAMES)
+        .chain(&STACK_NAMES)
         .any(|name| s == name)
             // A set method reads `size` (the `%Set.prototype%` / `%Map.prototype%`
             // getter, a user getter) off its argument (DESIGN.md §6.4). The
@@ -1726,6 +1730,11 @@ fn program_has_accessors(program: &IrProgram) -> bool {
         _ => false,
     })
 }
+
+/// The globals of the disposable-stack constructors (DESIGN.md §7.10.4),
+/// the only way to a stack, whose `disposed` getter lives on its prototype:
+/// naming one opens the accessor gate ([`program_has_accessors`]).
+const STACK_NAMES: [&str; 2] = ["DisposableStack", "AsyncDisposableStack"];
 
 /// Whether the program can call `JSON.rawJSON`, the only maker of a raw JSON
 /// object (DESIGN.md §6.4 "Raw JSON gate"): it names `rawJSON` as a member

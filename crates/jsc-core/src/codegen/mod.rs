@@ -176,9 +176,6 @@ pub fn lower(program: &Program) -> anyhow::Result<IrProgram> {
         // The `%AsyncFromSyncIteratorPrototype%` builtin bodies a `for await`
         // reaches need a positional slot, also for a top-level loop in `main`.
         .max(usize::from(has_for_await(program)))
-        // The `disposeAsync()` rejection reaction reads the reason from
-        // slot 0 (DESIGN.md §7.10.4).
-        .max(usize::from(names_async_disposal(program)))
         .max(if globals.reaches_builtins() {
             globals.call_arity()
         } else {
@@ -770,35 +767,6 @@ fn has_for_await(program: &Program) -> bool {
         fn visit_for_of_stmt(&mut self, node: &swc_ecma_ast::ForOfStmt) {
             self.0 |= node.is_await;
             node.visit_children_with(self);
-        }
-    }
-    let mut scan = Scan::default();
-    program.visit_with(&mut scan);
-    scan.0
-}
-
-/// Whether `program` names `AsyncDisposableStack`, `disposeAsync` or
-/// `asyncDispose` (an identifier, a property name or a string literal): the
-/// ways a program reaches `AsyncDisposableStack.prototype.disposeAsync`,
-/// whose state machine needs a positional slot.
-fn names_async_disposal(program: &Program) -> bool {
-    use swc_ecma_visit::{Visit, VisitWith};
-
-    const NAMES: [&str; 3] = ["AsyncDisposableStack", "disposeAsync", "asyncDispose"];
-    #[derive(Default)]
-    struct Scan(bool);
-    impl Visit for Scan {
-        fn visit_ident(&mut self, node: &swc_ecma_ast::Ident) {
-            self.0 |= NAMES.contains(&&*node.sym);
-        }
-        fn visit_ident_name(&mut self, node: &swc_ecma_ast::IdentName) {
-            self.0 |= NAMES.contains(&&*node.sym);
-        }
-        fn visit_str(&mut self, node: &swc_ecma_ast::Str) {
-            self.0 |= node
-                .value
-                .as_str()
-                .is_some_and(|value| NAMES.contains(&value));
         }
     }
     let mut scan = Scan::default();

@@ -9,7 +9,7 @@
 //! pins.
 
 mod common;
-use common::{assert_output, assert_same_under_gc_stress};
+use common::{assert_output, assert_same_under_gc_stress, assert_uncaught};
 
 /// `t(f)`: log the name and message of what `f` throws, or `no throw`.
 const T: &str = "function t(f) { try { f(); console.log('no throw'); } \
@@ -288,6 +288,44 @@ fn dispose_async_rejections() {
          }
          main();",
         "SuppressedError A B\nfallback F\nrejected R\nundefined\n",
+    );
+}
+
+/// The `disposed` getter lives on the stack prototypes, so naming a stack
+/// constructor opens the accessor gate (DESIGN.md §6.4) even in a program
+/// with no accessor, computed key or other left-whole condition.
+#[test]
+fn disposed_getter_without_user_accessors() {
+    assert_output(
+        "let s=new DisposableStack(); s.defer(()=>console.log(\"x\")); let t=s.move(); console.log(s.disposed); t.dispose()",
+        "true\nx\n",
+    );
+    assert_output(
+        "let a=new AsyncDisposableStack(); a.defer(async()=>console.log(\"ad\")); a.disposeAsync().then(()=>console.log(\"done\", a.disposed))",
+        "ad\ndone true\n",
+    );
+}
+
+/// `disposeAsync` reached only through computed keys (no literal
+/// `AsyncDisposableStack` / `disposeAsync` anywhere): a disposer's rejected
+/// promise rejects the result, with argument slots and, through spread calls
+/// only, with none (`K = 0`, the reason read from the spread argument array).
+#[test]
+fn dispose_async_rejection_through_computed_keys() {
+    assert_output(
+        "const C = globalThis['AsyncDisposable' + 'Stack'], s = new C();
+         s['de' + 'fer'](() => Promise.reject(new Error('boom')));
+         s['dispose' + 'Async']().then(() => console.log('fulfilled'),
+           (e) => console.log('rejected', e.message));",
+        "rejected boom\n",
+    );
+    assert_uncaught(
+        "const C = globalThis['AsyncDisposable' + 'Stack'], s = new C();
+         s['de' + 'fer'](...[() => Promise.reject(...['boom'])]);
+         let r = 'none';
+         try { await s['dispose' + 'Async'](); } catch (e) { r = 'rejected ' + e; }
+         throw r;",
+        "rejected boom",
     );
 }
 
