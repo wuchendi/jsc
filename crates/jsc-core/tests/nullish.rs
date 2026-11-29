@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{assert_bool, assert_eval, assert_number, assert_str, assert_uncaught};
+use common::{assert_bool, assert_eval, assert_number, assert_str, assert_string, assert_uncaught};
 
 #[test]
 fn literal_receiver_read_throws() {
@@ -210,5 +210,140 @@ fn length_and_builtin_methods_on_nullish_throw() {
     assert_bool(
         "let r = false; try { let n = null; n.length } catch (e) { r = e instanceof TypeError } r",
         true,
+    );
+}
+
+#[test]
+fn optional_chain_calls_take_spread_arguments() {
+    assert_number(
+        "function f(a, b, c) { return a + b + c } f?.(...[1, 2, 3])",
+        6.0,
+    );
+    assert_number(
+        "var o = { k: 10, m(a, b) { return this.k + a + b } }; o?.m(...[1, 2])",
+        13.0,
+    );
+    assert_number(
+        "var o = { k: 10, m(a, b) { return this.k + a + b } }; o.m?.(...[1, 2])",
+        13.0,
+    );
+    assert_number(
+        "var o = { k: 10, m(a, b) { return this.k + a + b } }; var key = \"m\"; o?.[key](...[1, 2])",
+        13.0,
+    );
+    assert_number(
+        "var o = { p: { k: 5, m(...r) { return this.k + r.length } } }; o?.p.m(...[1, 2], 3)",
+        8.0,
+    );
+    assert_string(
+        "var o = { m(...r) { return r.join(\"-\") } }; o?.m(0, ...[1, 2], 3, ...[4])",
+        "0-1-2-3-4",
+    );
+    assert_string(
+        "var f = (...r) => r.join(\"-\"); f?.(...\"ab\", \"c\")",
+        "a-b-c",
+    );
+    assert_string(
+        "class C { k = 7; #m(a, b) { return this.k + a + b } run(o) { return o?.#m(...[1, 2]) } } \
+         String(new C().run(new C())) + \",\" + String(new C().run(null))",
+        "10,undefined",
+    );
+}
+
+#[test]
+fn optional_chain_spread_calls_bind_this() {
+    assert_bool("var o = { m() { return this } }; o?.m(...[]) === o", true);
+    assert_bool("var o = { m() { return this } }; o.m?.(...[1]) === o", true);
+    assert_bool(
+        "var o = { m() { return this } }; o?.[\"m\"](...[1]) === o",
+        true,
+    );
+    assert_bool(
+        "var o = { p: { m() { return this } } }; o?.p.m(...[1]) === o.p",
+        true,
+    );
+    assert_bool(
+        "var o = { p: { m() { return this } } }; o.p?.m?.(...[1]) === o.p",
+        true,
+    );
+}
+
+#[test]
+fn optional_chain_spread_calls_take_a_generator_source() {
+    assert_number(
+        "function* g() { yield 1; yield 2; yield 3 } \
+         var o = { m(a, b, c) { return a * 100 + b * 10 + c } }; o?.m(...g())",
+        123.0,
+    );
+    assert_number(
+        "function* g() { yield 4; yield 5 } var f = (a, b) => a * b; f?.(...g())",
+        20.0,
+    );
+}
+
+#[test]
+fn a_short_circuited_optional_call_does_not_iterate_its_spread() {
+    let iterable = "var n = 0; \
+         var it = { [Symbol.iterator]() { n++; return [1, 2][Symbol.iterator]() } };";
+    assert_number(
+        &format!(
+            "{iterable} var u; var nul = null; var o = {{}}; \
+             u?.m(...it); u?.[\"m\"](...it); u?.(...it); nul?.a.b(...it); o.m?.(...it); \
+             o.p?.q.r(...it); n"
+        ),
+        0.0,
+    );
+    assert_eval(&format!("{iterable} var u; u?.m(...it)"), "undefined");
+    assert_number(
+        &format!("{iterable} var o = {{ m() {{}} }}; o?.m(...it); o.m?.(...it); n"),
+        2.0,
+    );
+}
+
+#[test]
+fn an_optional_spread_call_of_a_non_callable_throws() {
+    assert_bool(
+        "var r = false; try { var o = { m: 1 }; o?.m(...[]) } catch (e) { r = e instanceof TypeError } r",
+        true,
+    );
+    assert_bool(
+        "var r = false; try { var o = { m: 1 }; o.m?.(...[]) } catch (e) { r = e instanceof TypeError } r",
+        true,
+    );
+}
+
+#[test]
+fn super_method_calls_take_spread_arguments() {
+    let classes = "class A { sum(...r) { return this.tag + r.length } who() { return this.tag } } \
+         class B extends A { tag = \"b\"; \
+           t1(...xs) { return super.sum(...xs) } \
+           t2(...xs) { return super.sum?.(...xs) } \
+           t3(...xs) { return super[\"sum\"](...xs) } \
+           t4(...xs) { return super.none?.(...xs) } \
+           t5() { return super.who?.() } }";
+    assert_string(
+        &format!(
+            "{classes} var b = new B(); [b.t1(1, 2), b.t2(1, 2, 3), b.t3(), String(b.t4(1)), b.t5()].join()"
+        ),
+        "b2,b3,b0,undefined,b",
+    );
+    assert_number(
+        &format!(
+            "{classes} var n = 0; var it = {{ [Symbol.iterator]() {{ n++; return [][Symbol.iterator]() }} }}; \
+             new B().t4(...[]); class D extends A {{ m() {{ return super.none?.(...it) }} }} new D().m(); n"
+        ),
+        0.0,
+    );
+    assert_string(
+        "class A { sum(...r) { return this.tag + r.length } } \
+         class C extends A { constructor(...xs) { super(); this.tag = \"c\"; this.r = super.sum(...xs) } } \
+         new C(1, 2).r",
+        "c2",
+    );
+    assert_string(
+        "function* g() { yield 1; yield 2 } \
+         class A { sum(...r) { return this.tag + r.join(\"\") } } \
+         class B extends A { tag = \"g\"; m() { return super.sum(...g()) } } new B().m()",
+        "g12",
     );
 }

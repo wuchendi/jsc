@@ -37,10 +37,10 @@ use roots::LeafSet;
 
 use crate::abi;
 use crate::ir::{
-    ArrayHofOp, BinOp, BuiltinCtor, CalleeError, ConvertOp, DateOp, ElementKind, ErrorKind, FnKind,
-    GlobalIntrinsic, GlobalRef, InstanceOfKind, IrCase, IrFunction, IrNode, IrProgram, IrStmt,
-    IterRecord, JsStr, LogicalOp, MapOp, MathOp, MethodOp, ObjectBuiltinOp, OpSetKind,
-    PrivateError, PropKey, ProtoKind, SpreadCallee, SpreadElem,
+    ArrayHofOp, BinOp, BuiltinCtor, CalleeError, ConvertOp, DateOp, DisposeLookup, ElementKind,
+    ErrorKind, FnKind, GlobalIntrinsic, GlobalRef, InstanceOfKind, IrCase, IrFunction, IrNode,
+    IrProgram, IrStmt, IterRecord, JsStr, LogicalOp, MapOp, MathOp, MethodOp, ObjectBuiltinOp,
+    OpSetKind, PrivateError, PropKey, ProtoKind, SpreadCallee, SpreadElem,
 };
 
 /// The name under which the module's linear memory is exported (see
@@ -555,7 +555,7 @@ const NULLISH_ERROR_STRS: [&str; 9] = [
 
 /// The `(prefix, suffix)` fragments `__prop_throw` wraps around `String(key)`
 /// for each keyed `TypeError` mode, indexed by mode.
-const PROP_KEYED_MSGS: [(i32, &str, &str); 38] = [
+const PROP_KEYED_MSGS: [(i32, &str, &str); 41] = [
     (
         PROP_THROW_READ_ONLY,
         "Cannot assign to read only property '",
@@ -722,6 +722,17 @@ const PROP_KEYED_MSGS: [(i32, &str, &str); 38] = [
         "exec result must be an object or null",
         "",
     ),
+    (
+        PROP_THROW_DISPOSE_NOT_OBJECT,
+        "Disposable resource ",
+        " is not an object",
+    ),
+    (PROP_THROW_DISPOSE_NOT_CALLABLE, "", " is not a function"),
+    (
+        PROP_THROW_NOT_DISPOSABLE,
+        "Object does not have a ",
+        " method",
+    ),
 ];
 /// The `.message` and `.stack` of the `RangeError` `__array_set_length` raises
 /// for a `length` write whose value is not a valid array length.
@@ -877,6 +888,26 @@ const PROP_THROW_RX_EXEC_RESULT: i32 = 54;
 /// (`52..=59`).
 const fn is_regexp_prop_mode(mode: i32) -> bool {
     52 <= mode && mode <= 59
+}
+/// `__prop_throw`'s `mode` argument: a `using` / `await using` resource (the
+/// `key`, the value itself) that is not an object (DESIGN.md §7.10.5).
+/// Modes `68..=75` belong to explicit resource management: `68`..`70` here,
+/// `71` / `72` the stack receivers (stage T3), `73..=75` reserved. Their
+/// fragments are interned and their arms emitted only behind the disposal
+/// gate ([`Helpers::disposal`]).
+const PROP_THROW_DISPOSE_NOT_OBJECT: i32 = 68;
+/// `__prop_throw`'s `mode` argument: a dispose method (the `key`:
+/// `Symbol.dispose` / `Symbol.asyncDispose`) that is neither callable nor
+/// `undefined` / `null`.
+const PROP_THROW_DISPOSE_NOT_CALLABLE: i32 = 69;
+/// `__prop_throw`'s `mode` argument: a resource without a dispose method
+/// (the `key` names the method looked up).
+const PROP_THROW_NOT_DISPOSABLE: i32 = 70;
+
+/// Whether `mode` is one of the explicit-resource-management
+/// `__prop_throw` modes (`68..=75`).
+const fn is_disposal_prop_mode(mode: i32) -> bool {
+    68 <= mode && mode <= 75
 }
 /// The fragment `__private_in` splices between `#x` and `String(o)`.
 const PRIVATE_IN_MID: &str = "' in ";
@@ -1104,6 +1135,21 @@ enum RegExpGate {
     Open,
 }
 
+/// The DESIGN.md §7.10.5 reachability gate: whether the program can reach
+/// explicit resource management — a `using` scope (an
+/// [`IrNode::DisposeMethod`]), a disposal name (an identifier, a member or
+/// property name, a string), the global object, or a condition that leaves
+/// the module whole. When closed, the disposal builtins are `unreachable`
+/// stubs, their realm entries are no shaking roots, and the `68..=75`
+/// `__prop_throw` modes are neither interned nor in its `select` chain.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DisposalGate {
+    /// No disposal builtin can run.
+    Closed,
+    /// A disposal builtin may run.
+    Open,
+}
+
 #[derive(Clone, Copy)]
 struct Helpers<'a> {
     /// The call-depth limit of the call-stack guard
@@ -1313,6 +1359,9 @@ struct Helpers<'a> {
     /// Whether the program can create a `RegExp` (design/regexp.md §3.8
     /// reachability gate; see [`Helpers::regexp`]).
     regexp_gate: RegExpGate,
+    /// Whether the program can reach explicit resource management
+    /// (DESIGN.md §7.10.5 reachability gate; see [`Helpers::disposal`]).
+    disposal_gate: DisposalGate,
     /// Base address of the Unicode tables (see [`unicode`]).
     unicode: i32,
     /// Base address of the `__fn_info` table (see [`FnLayout`]). The static
@@ -1593,6 +1642,12 @@ impl Helpers<'_> {
     /// reachability gate, [`Self::regexp_gate`]).
     fn regexp(self) -> bool {
         self.regexp_gate != RegExpGate::Closed
+    }
+
+    /// Whether the program can reach explicit resource management
+    /// (DESIGN.md §7.10.5 reachability gate, [`Self::disposal_gate`]).
+    fn disposal(self) -> bool {
+        self.disposal_gate == DisposalGate::Open
     }
 
     /// Whether the engine can compile a pattern with `\p` / `\P` or the `v`

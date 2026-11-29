@@ -5,7 +5,9 @@
 //! `this` and iterator closing.
 
 mod common;
-use common::{assert_bool, assert_same_under_gc_stress, assert_string, assert_uncaught};
+use common::{
+    assert_bool, assert_output, assert_same_under_gc_stress, assert_string, assert_uncaught,
+};
 
 const NAMES: [&str; 7] = [
     "union",
@@ -384,5 +386,80 @@ fn large_union_and_intersection_survive_gc_stress() {
          console.log(u.size, n.size, d.size, x.size, [...n].slice(0, 3).join(), \
            a.isSubsetOf(u), u.isSupersetOf(b), d.isDisjointFrom(b));",
         "6000 1500 1500 4500 0,2,4 true true true\n",
+    );
+}
+
+// --- accessor gate --------------------------------------------------------------
+
+/// A program that builds no accessor and never names `size` still reads the
+/// argument's `%Set.prototype%` `size` getter through `GetSetRecord`: naming a
+/// set method opens the accessor dispatch of `__get` (DESIGN.md §6.4).
+#[test]
+fn set_methods_without_user_accessors() {
+    for (call, expected) in [
+        ("[...a.union(b)].join()", "1,2,3,4"),
+        ("[...a.intersection(b)].join()", "2,3"),
+        ("[...a.difference(b)].join()", "1"),
+        ("[...a.symmetricDifference(b)].join()", "1,4"),
+        ("a.isSubsetOf(b)", "false"),
+        ("a.isSupersetOf(b)", "false"),
+        ("a.isDisjointFrom(b)", "false"),
+    ] {
+        assert_output(
+            &format!("let a = new Set([1, 2, 3]), b = new Set([2, 3, 4]); console.log({call})"),
+            &format!("{expected}\n"),
+        );
+    }
+    // Through a computed key (the whole module).
+    assert_output(
+        "let a = new Set([1, 2]), b = new Set([2]); const m = 'uni' + 'on'; \
+         console.log([...a[m](b)].join())",
+        "1,2\n",
+    );
+}
+
+/// A plain set-like object (data properties only) in a program without any
+/// accessor.
+#[test]
+fn set_methods_with_plain_set_likes_without_accessors() {
+    let like = "const like = { size: 2, has(v) { return v === 2 || v === 3; }, \
+                keys() { return [2, 3].values(); } };";
+    for (call, expected) in [
+        ("[...a.union(like)].join()", "1,2,3"),
+        ("[...a.intersection(like)].join()", "2,3"),
+        ("[...a.difference(like)].join()", "1"),
+        ("[...a.symmetricDifference(like)].join()", "1"),
+        ("a.isSubsetOf(like)", "false"),
+        ("a.isSupersetOf(like)", "true"),
+        ("a.isDisjointFrom(like)", "false"),
+    ] {
+        assert_output(
+            &format!("{like} let a = new Set([1, 2, 3]); console.log({call})"),
+            &format!("{expected}\n"),
+        );
+    }
+}
+
+/// Set methods reached by a name no body mentions, in programs without any
+/// accessor: the left-whole conditions open the accessor dispatch too.
+#[test]
+fn set_methods_reached_without_their_names() {
+    assert_output(
+        "const s = new Set([1, 2]), b = new Set([2, 3]); console.log([...s[\"uni\" + \"on\"](b)].join())",
+        "1,2,3\n",
+    );
+    assert_output(
+        "let a = new Set([1, 2, 3]), b = new Set([2, 3, 4]); let m = \"intersection\"; \
+         console.log([...a[m](b)].join())",
+        "2,3\n",
+    );
+    assert_output(
+        "console.log([...new globalThis[\"Set\"]([1, 2]).union(new Set([3]))].join())",
+        "1,2,3\n",
+    );
+    assert_output(
+        "const S = globalThis[\"Se\" + \"t\"]; const a = new S([1, 2]); \
+         const m = [\"is\", \"Subset\", \"Of\"].join(\"\"); console.log(a[m](new S([1, 2, 3])))",
+        "true\n",
     );
 }

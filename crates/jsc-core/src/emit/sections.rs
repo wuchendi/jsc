@@ -135,6 +135,11 @@ pub(super) fn build_type_and_function_sections<'a>(
         reflect_gate: reflect_gate(program),
         bigint_gate: bigint_gate(program),
         regexp_gate: regexp_gate(program),
+        disposal_gate: if program_has_disposal(program) {
+            DisposalGate::Open
+        } else {
+            DisposalGate::Closed
+        },
         unicode: layout.unicode,
         fn_info: layout.info,
     };
@@ -533,6 +538,12 @@ pub(super) fn collect_strings(program: &IrProgram) -> (StrOffsets, i32) {
                 })
                 .into_iter()
                 .flatten(),
+        )
+        .chain(
+            program_has_disposal(program)
+                .then(builtins::disposal_strings)
+                .into_iter()
+                .flatten(),
         );
     for text in realm_strs {
         strs.add(text);
@@ -800,8 +811,11 @@ pub(super) fn collect_node<'a>(node: &'a IrNode, strs: &mut Strs<'a>) {
             strs.add(key);
             collect_node(value, strs);
         }
-        IrNode::ArrayPush { value, .. } => collect_node(value, strs),
-        IrNode::Assign { value, .. } => {
+        // `__dispose_method`'s keys and fragments are interned behind the
+        // disposal gate (`builtins::disposal_strings`).
+        IrNode::ArrayPush { value, .. }
+        | IrNode::DisposeMethod { value, .. }
+        | IrNode::Assign { value, .. } => {
             collect_node(value, strs);
         }
         // A direct call and a `console.log` both just collect their argument
@@ -1410,9 +1424,11 @@ fn seed_prop_strs(strs: &mut Strs<'_>) {
     // The RegExp modes' fragments are interned behind the RegExp gate
     // (`builtins::regexp_strings`); `__prop_throw` never selects them in a
     // program that cannot create a `RegExp`.
+    // The disposal modes' fragments likewise wait for the disposal gate
+    // (`builtins::disposal_strings`).
     let keyed = PROP_KEYED_MSGS
         .iter()
-        .filter(|&&(mode, _, _)| !is_regexp_prop_mode(mode))
+        .filter(|&&(mode, _, _)| !is_regexp_prop_mode(mode) && !is_disposal_prop_mode(mode))
         .flat_map(|&(_, prefix, suffix)| [prefix, suffix]);
     for s in PROP_ERROR_STRS.into_iter().chain(keyed) {
         strs.add(s);
@@ -1525,6 +1541,45 @@ fn reaches_regexp(node: &IrNode, reflect: bool, proxies: bool) -> bool {
         }
 }
 
+/// Whether the program can reach explicit resource management (DESIGN.md
+/// §7.10.5): it has a `using` scope ([`IrNode::DisposeMethod`]), names
+/// `SuppressedError`, `DisposableStack`, `AsyncDisposableStack`, `dispose`,
+/// `asyncDispose` or `disposeAsync` as a global, a member or property key or
+/// a string literal (`dispose` / `asyncDispose` cover `Symbol.dispose`, whose
+/// key reaches the iterator dispose methods), [`holds_global`], or meets a
+/// condition that leaves the module whole ([`shake::dynamic_key`] /
+/// [`shake::runtime_key`]), as [`reaches_regexp`] does.
+fn program_has_disposal(program: &IrProgram) -> bool {
+    const NAMES: [&str; 6] = [
+        "SuppressedError",
+        "DisposableStack",
+        "AsyncDisposableStack",
+        "dispose",
+        "asyncDispose",
+        "disposeAsync",
+    ];
+    let (reflect, proxies) = (program_has_reflect(program), program_has_proxies(program));
+    program_any(program, |n| {
+        shake::dynamic_key(n)
+            || shake::runtime_key(n, reflect, proxies)
+            || match n {
+                IrNode::DisposeMethod { .. } => true,
+                IrNode::Str(s) => NAMES.iter().any(|&k| s == k),
+                IrNode::ProtoGuard { key, .. } | IrNode::ProtoMethod { key, .. }
+                    if NAMES.contains(&key.as_str()) =>
+                {
+                    true
+                }
+                IrNode::GlobalGet { global, .. } | IrNode::GlobalSet { global, .. }
+                    if NAMES.contains(&global.name.as_str()) =>
+                {
+                    true
+                }
+                n => holds_global(n),
+            }
+    })
+}
+
 /// The names under which a program that holds only literals can still hand
 /// the `RegExp` constructor a pattern source or flags of its choosing: the
 /// constructor itself (`/a/.constructor`), and `@@split` (reached by
@@ -1607,9 +1662,23 @@ fn program_has_reflect(program: &IrProgram) -> bool {
     })
 }
 
+/// Whether `__get` / `__set` need their accessor dispatch for the program's
+/// own code (DESIGN.md §6.4 "Accessor gate"): it builds an accessor, reads a
+/// size inline, names a gated constructor or a name in the list below (a
+/// builtin whose `Get` reaches an intrinsic getter), uses a computed key, or
+/// meets a condition that leaves the module whole ([`shake::dynamic_key`],
+/// [`shake::runtime_key`], [`holds_global`]), under which such a builtin is
+/// reachable by a name no body mentions (`s["uni" + "on"](b)`).
 fn program_has_accessors(program: &IrProgram) -> bool {
     let computed = |key: &IrNode| !matches!(key, IrNode::Str(_) | IrNode::Num(_));
+    let (reflect, proxies) = (program_has_reflect(program), program_has_proxies(program));
     program_any(program, |n| match n {
+        _ if shake::dynamic_key(n)
+            || shake::runtime_key(n, reflect, proxies)
+            || holds_global(n) =>
+        {
+            true
+        }
         IrNode::MakeAccessor { .. }
         | IrNode::SizeRead { .. }
         | IrNode::Intrinsic(GlobalIntrinsic::Ctor(
@@ -1621,7 +1690,8 @@ fn program_has_accessors(program: &IrProgram) -> bool {
         IrNode::GlobalGet { global, .. } | IrNode::GlobalSet { global, .. } => {
             global.name == "Iterator" || BINARY_NAMES.contains(&global.name.as_str())
         }
-        IrNode::Str(s) => [
+        IrNode::Str(s) => {
+            [
             "caller",
             "arguments",
             "size",
@@ -1629,6 +1699,8 @@ fn program_has_accessors(program: &IrProgram) -> bool {
             "defineProperties",
             "create",
             "assign",
+            "allKeyed",
+            "allSettledKeyed",
             "__proto__",
             "__defineGetter__",
             "__defineSetter__",
@@ -1640,7 +1712,11 @@ fn program_has_accessors(program: &IrProgram) -> bool {
         ]
         .iter()
         .chain(&BINARY_NAMES)
-        .any(|name| s == name),
+        .any(|name| s == name)
+            // A set method reads `size` (the `%Set.prototype%` / `%Map.prototype%`
+            // getter, a user getter) off its argument (DESIGN.md §6.4).
+            || realm::SetMethodOp::ALL.iter().any(|op| s == op.name())
+        }
         IrNode::Index { index: key, .. }
         | IrNode::IndexSet { index: key, .. }
         | IrNode::IndexOpSet { index: key, .. }

@@ -328,12 +328,18 @@ impl LowerCtx<'_> {
         match body_kind {
             BodyKind::Block(stmts) => {
                 self.bind_vars(stmts, &mut body)?;
-                let start = body.len();
-                let lexical = self.predeclare_lexical(stmts, &mut body);
-                for stmt in stmts {
-                    self.lower_stmt(stmt, &mut body)?;
-                }
-                self.settle_lexical(&lexical, &mut body, start);
+                // A body holding a `using` declaration is a using scope
+                // (DESIGN.md §7.10.2).
+                let awaits = super::using::using_declarators(stmts);
+                self.using_scope(&awaits, &mut body, |this, body| {
+                    let start = body.len();
+                    let lexical = this.predeclare_lexical(stmts, body);
+                    for stmt in stmts {
+                        this.lower_stmt(stmt, body)?;
+                    }
+                    this.settle_lexical(&lexical, body, start);
+                    Ok(())
+                })?;
             }
             BodyKind::Expr(expr) => {
                 let node = self.lower_expr(expr)?;

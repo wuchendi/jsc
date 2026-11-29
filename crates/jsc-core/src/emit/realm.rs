@@ -176,11 +176,13 @@ pub(super) enum WellKnown {
     ToPrimitive,
     ToStringTag,
     Unscopables,
+    Dispose,
+    AsyncDispose,
 }
 
 impl WellKnown {
     /// Every well-known symbol, in image order.
-    const ALL: [WellKnown; 13] = [
+    const ALL: [WellKnown; 15] = [
         Self::AsyncIterator,
         Self::HasInstance,
         Self::IsConcatSpreadable,
@@ -194,6 +196,8 @@ impl WellKnown {
         Self::ToPrimitive,
         Self::ToStringTag,
         Self::Unscopables,
+        Self::Dispose,
+        Self::AsyncDispose,
     ];
 
     /// The `Symbol` static's key.
@@ -212,6 +216,8 @@ impl WellKnown {
             Self::ToPrimitive => "toPrimitive",
             Self::ToStringTag => "toStringTag",
             Self::Unscopables => "unscopables",
+            Self::Dispose => "dispose",
+            Self::AsyncDispose => "asyncDispose",
         }
     }
 
@@ -231,6 +237,8 @@ impl WellKnown {
             Self::ToPrimitive => "Symbol.toPrimitive",
             Self::ToStringTag => "Symbol.toStringTag",
             Self::Unscopables => "Symbol.unscopables",
+            Self::Dispose => "Symbol.dispose",
+            Self::AsyncDispose => "Symbol.asyncDispose",
         }
     }
 
@@ -548,6 +556,8 @@ pub(super) enum Builtin {
     BoundCall,
     /// `Error.prototype.toString`.
     ErrorToString,
+    /// `Error.isError`.
+    ErrorIsError,
     /// A `Math` method (`Math.floor`, `Math.max`, ..).
     Math(MathOp),
     /// `JSON.stringify`.
@@ -730,6 +740,9 @@ pub(super) enum Builtin {
     /// An internal builtin of the iteration protocol
     /// (DESIGN.md §7.8). Not installed on any intrinsic.
     Protocol(ProtocolOp),
+    /// An explicit-resource-management builtin (DESIGN.md §7.10), gated by
+    /// [`Helpers::disposal`](super::Helpers).
+    Disposal(DisposalOp),
     /// The global `isNaN`.
     IsNaN,
     /// The global `isFinite`.
@@ -1743,13 +1756,16 @@ const ITERATOR_STATICS: [Builtin; 4] = [
 ];
 
 /// The `Promise` statics, in installation order.
-const PROMISE_STATICS: [Builtin; 6] = [
+const PROMISE_STATICS: [Builtin; 9] = [
     Builtin::PromiseStatic(PromiseStaticOp::Combinator(CombinatorOp::All)),
+    Builtin::PromiseStatic(PromiseStaticOp::Combinator(CombinatorOp::AllKeyed)),
     Builtin::PromiseStatic(PromiseStaticOp::Combinator(CombinatorOp::AllSettled)),
+    Builtin::PromiseStatic(PromiseStaticOp::Combinator(CombinatorOp::AllSettledKeyed)),
     Builtin::PromiseStatic(PromiseStaticOp::Combinator(CombinatorOp::Any)),
     Builtin::PromiseStatic(PromiseStaticOp::Combinator(CombinatorOp::Race)),
     Builtin::PromiseStatic(PromiseStaticOp::Resolve),
     Builtin::PromiseStatic(PromiseStaticOp::Reject),
+    Builtin::PromiseStatic(PromiseStaticOp::Try),
 ];
 
 /// The `Promise` statics.
@@ -1759,7 +1775,10 @@ pub(super) enum PromiseStaticOp {
     Resolve,
     /// `Promise.reject`.
     Reject,
-    /// `Promise.all` / `allSettled` / `any` / `race`.
+    /// `Promise.try`.
+    Try,
+    /// `Promise.all` / `allSettled` / `any` / `race` / `allKeyed` /
+    /// `allSettledKeyed`.
     Combinator(CombinatorOp),
 }
 
@@ -1769,13 +1788,14 @@ impl PromiseStaticOp {
         match self {
             Self::Resolve => "resolve",
             Self::Reject => "reject",
+            Self::Try => "try",
             Self::Combinator(op) => op.name(),
         }
     }
 }
 
-/// The `Promise` combinators over an iterable (DESIGN.md
-/// §6.7).
+/// The `Promise` combinators over an iterable, and the keyed ones over the
+/// own enumerable properties of an object (DESIGN.md §6.7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CombinatorOp {
     /// `Promise.all`.
@@ -1786,11 +1806,22 @@ pub(super) enum CombinatorOp {
     Any,
     /// `Promise.race`.
     Race,
+    /// `Promise.allKeyed`.
+    AllKeyed,
+    /// `Promise.allSettledKeyed`.
+    AllSettledKeyed,
 }
 
 impl CombinatorOp {
     /// Every op, in [`Builtin::ALL`] order.
-    const ALL: [CombinatorOp; 4] = [Self::All, Self::AllSettled, Self::Any, Self::Race];
+    const ALL: [CombinatorOp; 6] = [
+        Self::All,
+        Self::AllSettled,
+        Self::Any,
+        Self::Race,
+        Self::AllKeyed,
+        Self::AllSettledKeyed,
+    ];
 
     /// The builtin's `name`.
     pub(super) fn name(self) -> &'static str {
@@ -1799,7 +1830,20 @@ impl CombinatorOp {
             Self::AllSettled => "allSettled",
             Self::Any => "any",
             Self::Race => "race",
+            Self::AllKeyed => "allKeyed",
+            Self::AllSettledKeyed => "allSettledKeyed",
         }
+    }
+
+    /// Whether the combinator walks the own enumerable properties of an
+    /// object rather than an iterable.
+    pub(super) fn keyed(self) -> bool {
+        matches!(self, Self::AllKeyed | Self::AllSettledKeyed)
+    }
+
+    /// Whether the combinator records `{ status, value | reason }` objects.
+    pub(super) fn settled(self) -> bool {
+        matches!(self, Self::AllSettled | Self::AllSettledKeyed)
     }
 }
 
@@ -1838,9 +1882,11 @@ pub(super) enum SpeciesOp {
     /// A resolve / reject element function of a `Promise` combinator: `env`
     /// is `[state, index, alreadyCalled]`, `state` the combinator's shared
     /// `[values, remainingElements, settle]` (`settle` the capability's
-    /// `resolve`, or its `reject` for `any`).
+    /// `resolve`, or its `reject` for `any`; a keyed combinator appends its
+    /// `keys`).
     Element {
-        /// The combinator (`all`, `allSettled` or `any`).
+        /// The combinator (`all`, `allSettled`, `any`, `allKeyed` or
+        /// `allSettledKeyed`).
         combinator: CombinatorOp,
         /// The rejection element (`allSettled`'s `onRejected`, `any`'s
         /// reject element) rather than the fulfillment one.
@@ -1850,7 +1896,7 @@ pub(super) enum SpeciesOp {
 
 impl SpeciesOp {
     /// Every op, in [`Builtin::ALL`] order.
-    const ALL: [SpeciesOp; 15] = [
+    const ALL: [SpeciesOp; 18] = [
         Self::Getter(BuiltinCtor::Array),
         Self::Getter(BuiltinCtor::Map),
         Self::Getter(BuiltinCtor::Set),
@@ -1876,6 +1922,18 @@ impl SpeciesOp {
         },
         Self::Element {
             combinator: CombinatorOp::Any,
+            reject: true,
+        },
+        Self::Element {
+            combinator: CombinatorOp::AllKeyed,
+            reject: false,
+        },
+        Self::Element {
+            combinator: CombinatorOp::AllSettledKeyed,
+            reject: false,
+        },
+        Self::Element {
+            combinator: CombinatorOp::AllSettledKeyed,
             reject: true,
         },
     ];
@@ -2027,6 +2085,18 @@ pub(super) enum ProtocolOp {
     /// `IterableToList`: `this` is the iterated value; returns a fresh array
     /// of the values its iterator yields.
     ToList,
+}
+
+/// An explicit-resource-management builtin (DESIGN.md §7.10.2, §7.10.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DisposalOp {
+    /// `__dispose_method`: `GetDisposeMethod` of the resource in `this` for
+    /// the lookup. Not installed on any intrinsic.
+    Method(DisposeLookup),
+    /// `%IteratorPrototype%[@@dispose]`.
+    IteratorDispose,
+    /// `%AsyncIteratorPrototype%[@@asyncDispose]`.
+    AsyncIteratorDispose,
 }
 
 /// An iteration builtin: an iterator-creating method, a builtin iterator
@@ -2661,7 +2731,7 @@ impl StringOp {
 
 impl Builtin {
     /// Every builtin, in funcref-table (and `__fn_info`) order.
-    pub(super) const ALL: [Builtin; 520] = [
+    pub(super) const ALL: [Builtin; 533] = [
         Self::FunctionPrototype,
         Self::HasOwnProperty,
         Self::ObjectToString,
@@ -3278,6 +3348,19 @@ impl Builtin {
         Self::RegExp(RegExpOp::ALL[19]),
         Self::RegExp(RegExpOp::ALL[20]),
         Self::RegExp(RegExpOp::ALL[21]),
+        Self::PromiseStatic(PromiseStaticOp::Try),
+        Self::PromiseStatic(PromiseStaticOp::Combinator(CombinatorOp::ALL[4])),
+        Self::PromiseStatic(PromiseStaticOp::Combinator(CombinatorOp::ALL[5])),
+        Self::Species(SpeciesOp::ALL[15]),
+        Self::Species(SpeciesOp::ALL[16]),
+        Self::Species(SpeciesOp::ALL[17]),
+        Self::ErrorIsError,
+        Self::Ctor(BuiltinCtor::Error(ErrorKind::SuppressedError)),
+        Self::Disposal(DisposalOp::Method(DisposeLookup::ALL[0])),
+        Self::Disposal(DisposalOp::Method(DisposeLookup::ALL[1])),
+        Self::Disposal(DisposalOp::Method(DisposeLookup::ALL[2])),
+        Self::Disposal(DisposalOp::IteratorDispose),
+        Self::Disposal(DisposalOp::AsyncIteratorDispose),
     ];
 
     /// The function's `name`.
@@ -3288,10 +3371,13 @@ impl Builtin {
             | Self::MethodCall
             | Self::BoundCall
             | Self::Protocol(_)
+            | Self::Disposal(DisposalOp::Method(_))
             | Self::AsyncGeneratorDrain
             | Self::AsyncGeneratorStep
             | Self::AsyncGeneratorReaction(_)
             | Self::Proxy(ProxyOp::Revoke | ProxyOp::Call) => "",
+            Self::Disposal(DisposalOp::IteratorDispose) => "[Symbol.dispose]",
+            Self::Disposal(DisposalOp::AsyncIteratorDispose) => "[Symbol.asyncDispose]",
             Self::ProtoGet => "get __proto__",
             Self::ProtoSet => "set __proto__",
             Self::CollectionSize { .. } => "get size",
@@ -3371,6 +3457,7 @@ impl Builtin {
             Self::ObjectStatic(ObjectBuiltinOp::Entries) => "entries",
             Self::ObjectReflect(op) => op.name(),
             Self::IsArray => "isArray",
+            Self::ErrorIsError => "isError",
             Self::ArrayOf => "of",
             Self::ArrayFrom => "from",
             Self::PromiseStatic(op) => op.name(),
@@ -3418,6 +3505,7 @@ impl Builtin {
             | Self::MethodCall
             | Self::BoundCall
             | Self::Protocol(_)
+            | Self::Disposal(_)
             | Self::AsyncGeneratorDrain
             | Self::AsyncGeneratorStep
             | Self::Proxy(ProxyOp::Revoke | ProxyOp::Call)
@@ -3496,7 +3584,10 @@ impl Builtin {
             Self::TypedArray(op) => op.length(),
             Self::Reflect(op) => op.length(),
             Self::RegExp(op) => op.length(),
-            Self::JsonStringify | Self::Ctor(BuiltinCtor::Typed(_)) => 3,
+            Self::JsonStringify
+            | Self::Ctor(BuiltinCtor::Typed(_) | BuiltinCtor::Error(ErrorKind::SuppressedError)) => {
+                3
+            }
             // Every other builtin takes one argument.
             _ => 1,
         }
@@ -3631,6 +3722,21 @@ pub(super) struct Entry {
 }
 
 impl Entry {
+    /// Whether the entry belongs to explicit resource management (DESIGN.md
+    /// §7.10.5): an own property of `%SuppressedError%` or its prototype, or
+    /// a disposal builtin (the symbol-keyed iterator dispose methods).
+    /// Runtime shaking ignores such an entry while the disposal gate is
+    /// closed.
+    pub(super) fn is_disposal(&self) -> bool {
+        let suppressed = BuiltinCtor::Error(ErrorKind::SuppressedError);
+        matches!(
+            self.intrinsic,
+            Intrinsic::Ctor(ctor) if ctor == suppressed
+        ) || self.intrinsic == Intrinsic::ErrorPrototype(ErrorKind::SuppressedError)
+            || matches!(self.value, Value::Method(builtin) if builtin.is_disposal())
+            || self.value == Value::Intrinsic(Intrinsic::Ctor(suppressed))
+    }
+
     /// Whether the entry belongs to binary data (DESIGN.md §6.4): it is an
     /// own property of a binary-data constructor or prototype, or its value
     /// is one, or a builtin of a binary-data family. Runtime shaking ignores
@@ -3696,6 +3802,16 @@ impl Builtin {
     pub(super) fn is_regexp(self) -> bool {
         matches!(self, Self::RegExp(_))
     }
+
+    /// Whether this is an explicit-resource-management builtin (DESIGN.md
+    /// §7.10.5): `%SuppressedError%` or a [`DisposalOp`], gated by
+    /// [`Helpers::disposal`](super::Helpers).
+    pub(super) fn is_disposal(self) -> bool {
+        matches!(
+            self,
+            Self::Disposal(_) | Self::Ctor(BuiltinCtor::Error(ErrorKind::SuppressedError))
+        )
+    }
 }
 
 /// Builtin methods and error `name`/`message`: writable, configurable, not
@@ -3758,7 +3874,7 @@ const NUMBER_CONSTANTS: [(&str, f64); 8] = [
 
 /// The global object's own properties, one line per global binding (design
 /// 4.2).
-const GLOBALS: [(&str, u32, Value); 57] = [
+const GLOBALS: [(&str, u32, Value); 58] = [
     (
         "globalThis",
         METHOD_ATTRS,
@@ -3846,6 +3962,13 @@ const GLOBALS: [(&str, u32, Value); 57] = [
         METHOD_ATTRS,
         Value::Intrinsic(Intrinsic::Ctor(BuiltinCtor::Error(
             ErrorKind::AggregateError,
+        ))),
+    ),
+    (
+        "SuppressedError",
+        METHOD_ATTRS,
+        Value::Intrinsic(Intrinsic::Ctor(BuiltinCtor::Error(
+            ErrorKind::SuppressedError,
         ))),
     ),
     (
@@ -4129,6 +4252,45 @@ pub(super) fn registry() -> Vec<Entry> {
     entries
 }
 
+/// The static methods installed on the constructor `ctor`.
+fn ctor_statics(ctor: BuiltinCtor) -> &'static [Builtin] {
+    match ctor {
+        BuiltinCtor::Object => &OBJECT_STATICS,
+        BuiltinCtor::Array => &[
+            Builtin::IsArray,
+            Builtin::ArrayOf,
+            Builtin::ArrayFrom,
+            Builtin::Iter(IterOp::Async(AsyncIterOp::FromAsync(FromAsyncOp::Entry))),
+        ],
+        BuiltinCtor::String => &[
+            Builtin::StringFromCharCode,
+            Builtin::StringFromCodePoint,
+            Builtin::StringRaw,
+        ],
+        BuiltinCtor::Promise => &PROMISE_STATICS,
+        BuiltinCtor::Error(ErrorKind::Error) => &[Builtin::ErrorIsError],
+        BuiltinCtor::Date => &[
+            Builtin::DateNow,
+            Builtin::DateBody(DateBodyOp::Utc),
+            Builtin::DateBody(DateBodyOp::Parse),
+        ],
+        BuiltinCtor::Iterator => &ITERATOR_STATICS,
+        BuiltinCtor::Symbol => &[
+            Builtin::Symbol(SymbolOp::For),
+            Builtin::Symbol(SymbolOp::KeyFor),
+        ],
+        BuiltinCtor::Number => &[
+            Builtin::NumberIs(NumberTest::Integer),
+            Builtin::NumberIs(NumberTest::SafeInteger),
+            Builtin::NumberIs(NumberTest::Finite),
+            Builtin::NumberIs(NumberTest::NaN),
+            Builtin::ParseFloat,
+            Builtin::ParseInt,
+        ],
+        _ => &[],
+    }
+}
+
 /// The constructors' own properties (`length`, `name`, the non-writable
 /// `prototype`, statics), each prototype's `constructor` back-link, and the
 /// prototype methods ([`Builtin::prototype`]).
@@ -4160,40 +4322,7 @@ fn constructor_entries(entries: &mut Vec<Entry>) {
             CONST_ATTRS,
             Value::Intrinsic(prototype),
         ));
-        let statics: &[Builtin] = match ctor {
-            BuiltinCtor::Object => &OBJECT_STATICS,
-            BuiltinCtor::Array => &[
-                Builtin::IsArray,
-                Builtin::ArrayOf,
-                Builtin::ArrayFrom,
-                Builtin::Iter(IterOp::Async(AsyncIterOp::FromAsync(FromAsyncOp::Entry))),
-            ],
-            BuiltinCtor::String => &[
-                Builtin::StringFromCharCode,
-                Builtin::StringFromCodePoint,
-                Builtin::StringRaw,
-            ],
-            BuiltinCtor::Promise => &PROMISE_STATICS,
-            BuiltinCtor::Date => &[
-                Builtin::DateNow,
-                Builtin::DateBody(DateBodyOp::Utc),
-                Builtin::DateBody(DateBodyOp::Parse),
-            ],
-            BuiltinCtor::Iterator => &ITERATOR_STATICS,
-            BuiltinCtor::Symbol => &[
-                Builtin::Symbol(SymbolOp::For),
-                Builtin::Symbol(SymbolOp::KeyFor),
-            ],
-            BuiltinCtor::Number => &[
-                Builtin::NumberIs(NumberTest::Integer),
-                Builtin::NumberIs(NumberTest::SafeInteger),
-                Builtin::NumberIs(NumberTest::Finite),
-                Builtin::NumberIs(NumberTest::NaN),
-                Builtin::ParseFloat,
-                Builtin::ParseInt,
-            ],
-            _ => &[],
-        };
+        let statics = ctor_statics(ctor);
         for &builtin in statics {
             let method = Value::Method(builtin);
             entries.push(entry(intrinsic, builtin.name(), METHOD_ATTRS, method));
@@ -4613,7 +4742,8 @@ fn well_known_entries(entries: &mut Vec<Entry>) {
 /// (`=== values`), `%Map.prototype%` (`=== entries`), `%Set.prototype%`
 /// (`=== values`, as is `keys`) and `%String.prototype%`, and the
 /// `[@@iterator]` / `[@@asyncIterator]` returning `this` of
-/// `%IteratorPrototype%` / `%AsyncIteratorPrototype%`.
+/// `%IteratorPrototype%` / `%AsyncIteratorPrototype%`, and their
+/// `[@@dispose]` / `[@@asyncDispose]` (DESIGN.md §7.10.4).
 fn iterator_entries(entries: &mut Vec<Entry>) {
     let symbol = |intrinsic, symbol, builtin| Entry {
         intrinsic,
@@ -4664,6 +4794,16 @@ fn iterator_entries(entries: &mut Vec<Entry>) {
             Intrinsic::AsyncIteratorPrototype,
             WellKnown::AsyncIterator,
             Builtin::Iter(IterOp::AsyncIteratorSelf),
+        ),
+        symbol(
+            Intrinsic::IteratorPrototype,
+            WellKnown::Dispose,
+            Builtin::Disposal(DisposalOp::IteratorDispose),
+        ),
+        symbol(
+            Intrinsic::AsyncIteratorPrototype,
+            WellKnown::AsyncDispose,
+            Builtin::Disposal(DisposalOp::AsyncIteratorDispose),
         ),
     ]);
 }

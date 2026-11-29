@@ -340,7 +340,7 @@ and the `Reflect` functions of §6.11), or, while the program can hold a
 proxy, reads the values under the own-key list of an object that may be one
 and hands them to user code (`shake::note_listed_values`: `Object.values` /
 `entries`, `Object.assign`, `CopyDataProperties`, `JSON.parse`'s reviver
-walk): either can reach a builtin by a name no body mentions. (An ordinary
+walk, `Promise.allKeyed` / `allSettledKeyed`): either can reach a builtin by a name no body mentions. (An ordinary
 object lists only enumerable keys and no builtin is enumerable unless a
 `defineProperty` above made it so; a proxy's `ownKeys` and
 `getOwnPropertyDescriptor` traps can list any key of its target as
@@ -1808,7 +1808,7 @@ Array exotic object whose element writes land in its watched table) followed
 by a full `TYPE_PROPS` table (flagged `PROPS_HAS_SYMBOL_KEYS` when it holds a symbol key); then one
 static `LAZY` `TYPE_FUNCTION` block per builtin method (`env = undefined`,
 `func_idx` = its builtin table slot); then one static `TYPE_ACCESSOR` block
-per accessor entry; then the 13 well-known symbols as static `TYPE_SYMBOL`
+per accessor entry; then the 15 well-known symbols as static `TYPE_SYMBOL`
 blocks (description `"Symbol.iterator"`, ..). Every intrinsic address is a
 compile-time constant and the realm costs nothing at startup; user mutation
 works like on any object.
@@ -1859,6 +1859,23 @@ configurable, not enumerable.
 `parseFloat`, `parseInt`, `decodeURI`, `decodeURIComponent`, `encodeURI`,
 `encodeURIComponent`.
 Top-level `this` is the global object.
+
+**Accessor gate.** The accessor dispatch of `__get` / `__set` (and the
+inline accessor arms) is compiled only when `Helpers::has_accessors` is
+true: `sections.rs::program_has_accessors` (the program builds an accessor,
+reads a size inline, holds a computed key, names a gated constructor, has
+an `IrNode::Str` in its name list, or meets any condition that leaves the
+module whole: `shake::dynamic_key`, `shake::runtime_key` or `holds_global`,
+under which a listed builtin is reachable by a name no body mentions, e.g.
+`s["uni" + "on"](b)` or `globalThis["Set"]`), or a proxy, `RegExp`, or BigInt
+binary-data program forces it. Without it `__get` returns an accessor pair
+as a raw value. So every builtin that performs a `Get` that can reach an
+accessor no user code builds (an intrinsic getter such as
+`%Set.prototype%`'s `size`) must list the names that keep it in
+`program_has_accessors`: the Set methods (`union` .. `isDisjointFrom`, which
+read `size` off their argument through `GetSetRecord`) are listed through
+`SetMethodOp::ALL`. A `Get` that can reach only a user accessor needs no
+name, because building that accessor (`MakeAccessor`) opens the gate.
 
 **Binary-data gate.** A program that never touches binary data emits and
 executes exactly what it would without it (every `tests/opcount` row is
@@ -1920,7 +1937,8 @@ names `defineProperty`, `defineProperties`, `create`,
 `stringify`; `get` while `%Reflect%` can be held, also as the method of a
 guarded builtin call whose key argument is not a constant (`Reflect.get(o,
 k)` lowers to an `IrNode::ProtoGuard` for `get`'s `Map` fast path and holds
-`get` as text, not as an `IrNode::Str`); `parse` or `assign`, an
+`get` as text, not as an `IrNode::Str`); `parse`, `assign`, `allKeyed` or
+`allSettledKeyed`, an
 inline `Object.values` / `entries`, `JSON.parse` or an object spread / rest
 while a proxy can be held);
 `replace` / `replaceAll` / `split` never create a `RegExp` and leave it
@@ -1931,7 +1949,10 @@ arm, and neither the engine's static strings nor the `RegExp`
 `__prop_throw` fragments (modes `52..=59`) are interned. An open gate also
 forces `has_accessors`: a `RegExp`'s `source`, `flags` and flag getters
 live on `%RegExp.prototype%`, so `__get` needs its accessor dispatch even
-when the program builds no accessor of its own. With it open,
+when the program builds no accessor of its own. (`program_has_accessors`
+likewise lists `allKeyed` / `allSettledKeyed` next to `assign`: like
+`Object.assign` they `[[Get]]` the value under every listed own key, which
+can be an accessor the program did not build.) With it open,
 runtime shaking applies the **holder rule**: an entry owned by `%RegExp%`,
 `%RegExp.prototype%` or `%RegExpStringIteratorPrototype%` (a method by its
 key, the Symbol methods, the getters, the species accessor, `prototype` /
@@ -2239,6 +2260,19 @@ promise operation calls the host.
   %Promise%` with its builtin `resolve`, its and `%Promise.prototype%`'s
   dirty bits clear and a `%Promise%` instance without own properties skips
   the `resolve` call and registers the reactions through `__promise_then`.
+  The keyed combinators `Promise.allKeyed` / `allSettledKeyed` share that
+  machinery over an object instead of an iterable: after `this.resolve` is
+  read a non-object argument rejects with a `TypeError`; each own key
+  (`[[OwnPropertyKeys]]`: strings, then symbols) that is an own enumerable
+  property when reached (`__own_enum`) is read with `[[Get]]`, appended to
+  a `keys` array (the state is `[values, remainingElements, settle, keys]`)
+  and handled like an iterated value; the result is a null-prototype object
+  with one data property per key, in walked order. Any throw rejects the
+  result promise. `Promise.try(callbackfn, ...args)` builds
+  `NewPromiseCapability(this)`, calls `callbackfn` with the copied rest
+  arguments, rejects the capability on a throw, returns a result promise
+  whose `constructor` is `this` as is, and resolves the capability with any
+  other result.
 - **`new Promise(executor)`** throws a `TypeError` for a non-callable
   executor (before `GetPrototypeFromConstructor`), then allocates a pending promise `P`
   (`__promise_new`) and its resolving `env` (`__promise_resolving`), then
@@ -3474,7 +3508,8 @@ are rejected by every receiver test, so most guards are already safe:
   is a computed access or a run-time-key builtin, already counted) or feeds
   a `[[Get]]` per listed key: the bodies doing that and handing the values
   to user code (`Object.values` / `entries`, `Object.assign`,
-  `CopyDataProperties`, `JSON.parse` with a reviver) record
+  `CopyDataProperties`, `JSON.parse` with a reviver, `Promise.allKeyed` /
+  `allSettledKeyed`) record
   `note_listed_values` while `proxies` is open, since a
   `getOwnPropertyDescriptor` trap can report a builtin enumerable (the
   renderer only prints the values). A get- or set-trap proxy program
@@ -3840,8 +3875,9 @@ listed is rejected at compile time with a spanned diagnostic (§8) or noted in
   `1 = 2`, `a + b = c`, `(a, b) = c`, `a?.b = 1`) is an early `SyntaxError`
   (`Invalid left-hand side in assignment`).
 - **Conditional** `c ? a : b`, optional chaining `a?.b`, `a?.[k]`, `a?.()`,
-  `a?.m()` (a nullish base short-circuits the rest of the chain to
-  `undefined`).
+  `a?.m()`, `o.m?.()`, `super.m?.()` (a nullish base short-circuits the rest
+  of the chain to `undefined`, before any argument runs; a member call binds
+  `this` as `o.m()` / `super.m()` do).
 - **Comma** `a, b, c` evaluates every operand left to right and yields the last
   (a plain value: `(0, o.m)()` calls without a receiver, while parentheses
   alone keep the reference: `(o.m)()` calls with `this = o`); `yield`/`await`
@@ -3967,7 +4003,8 @@ those of `switch` and loops are not tracked.
   `CLASS_ARGUMENTS` object from `argc`, the positional slots, and
   `$__spread_args`, with an own non-enumerable `@@iterator` =
   `%Array.prototype.values%`.
-- **Spread.** In calls, `new`, and array literals; a source is
+- **Spread.** In calls (optional-chain calls and `super.m(..)` included),
+  `new`, and array literals; a source is
   `IterableToList` over the `for-of` protocol (never closed). A clean array
   is appended directly, a clean string by character (`__str_to_array`) and
   a clean generator without a `yield*` drained by `__gen_to_array`; a
@@ -4364,7 +4401,8 @@ literal or object pattern key.
 ### 7.7 Errors
 
 - `Error`, `TypeError`, `RangeError`, `ReferenceError`, `SyntaxError`,
-  `EvalError`, `URIError`, `AggregateError` are `SELF_ALLOC` constructors
+  `EvalError`, `URIError`, `AggregateError`, `SuppressedError` are
+  `SELF_ALLOC` constructors
   (callable with or without `new`). An error object is a `CLASS_ERROR` object whose `proto` is
   `new.target.prototype` (one of the static `%…Error.prototype%` blocks unless
   subclassed) with own non-enumerable `message` (only when one was given) and
@@ -4374,12 +4412,20 @@ literal or object pattern key.
   non-enumerable `cause` = `options.cause`, read after the message's
   `ToString`; otherwise it has no `cause`.
   `Error.prototype.toString` formats `Name: message`.
+  `Error.isError(arg)` is `true` exactly for a `CLASS_ERROR` object (the
+  `[[ErrorData]]` slot): every native, engine-raised or `AggregateError`
+  instance and every subclass instance from `super()`, but not an ordinary
+  object inheriting from an error prototype, nor a proxy of an error.
 - `AggregateError(errors, message, options)` takes the message second and
   reads all three arguments first (past the `K` slots from a spread call's
   argument array), then runs `InstallErrorCause` from `options` and adds an
   own non-enumerable `errors` array of the values iterating `errors` yields
   (`TypeError` when it is not iterable). It always runs its constructor
   body.
+- `SuppressedError(error, suppressed, message)` (§7.10.3) reads its three
+  arguments first, then gives the instance own `message` (when not
+  `undefined`), `error`, `suppressed` and `stack`, in that order; no
+  `cause`. It always runs its constructor body.
 - `throw` accepts any value.
 - **Engine-raised errors** are real error objects linked to the same static
   prototypes, catchable with `try`/`catch` and recognised by `instanceof`:
@@ -4578,7 +4624,8 @@ result, array-like element and mapped value (one microtask turn per step); a
 reactions read the settled value from slot 0, so they trap when `K` = 0.
 
 **Promises.** `new Promise(executor)`, `Promise.resolve`, `Promise.reject`,
-`Promise.all` / `allSettled` / `any` / `race`, `Promise.prototype.then` /
+`Promise.try`, `Promise.all` / `allSettled` / `any` / `race` / `allKeyed` /
+`allSettledKeyed`, `Promise.prototype.then` /
 `catch` / `finally` (§6.7).
 
 ### 7.9 Built-ins
@@ -4602,19 +4649,398 @@ extra ones ignored). Inline code is only a guarded fast path over them.
 | `Map` / `Set` | `new Map(iterable)`, `new Set(iterable)`; Map `get`/`set`/`has`/`delete`/`clear`/`forEach`/`size`/`keys`/`values`/`entries` (also `[@@iterator]`); Set `add`/`has`/`delete`/`clear`/`forEach`/`size`/`values` (also `keys` and `[@@iterator]`)/`entries`; the iterators walk the live backing entries, so entries appended during iteration are seen. The Set methods `union`/`intersection`/`difference`/`symmetricDifference`/`isSubsetOf`/`isSupersetOf`/`isDisjointFrom` (`emit/builtins/set_methods.rs`) read their argument once through `GetSetRecord` (`size` by `ToNumber`, `NaN` a `TypeError`, negative a `RangeError`, then callable `has` and `keys`), then per the spec's `this.size <= other.size` branch either walk the live backing of `this` (or of the result copy, for `difference`) by slot index calling `has`, or step `keys()` (`next` read once; values canonicalized `-0` to `+0`); `isSupersetOf` / `isDisjointFrom` close that iterator on an early answer; results are fresh `%Set%` instances (no species) |
 | `WeakMap` / `WeakSet` | `new WeakMap(iterable)`, `new WeakSet(iterable)` (calling either without `new` is a `TypeError`; the iterable's entries go through the `set` / `add` read from the new object, like `Map` / `Set`); WeakMap `get`/`set`/`has`/`delete`, WeakSet `add`/`has`/`delete`. A key must be `CanBeHeldWeakly`: an object, or a symbol not in the `Symbol.for` registry (well-known symbols qualify). `set` / `add` of another key throws `TypeError: Invalid value used as weak map key` / `… in weak set`; `get` / `has` / `delete` of one return `undefined` / `false`. A wrong receiver throws `TypeError: Method WeakMap.prototype.set called on incompatible receiver` (per method). Entries die with their key: a value is reachable through the map only while its key is (ephemerons, §5.7); no size, iteration or `clear` |
 | `WeakRef` / `FinalizationRegistry` | `new WeakRef(target)` (`TypeError: WeakRef: target must be an object` unless `CanBeHeldWeakly`), `WeakRef.prototype.deref()` (the target, or `undefined` once collected); creation and every successful `deref()` keep the target alive until the end of the current job (`AddToKeptObjects`, cleared at the next microtask checkpoint, §6.7). `new FinalizationRegistry(cleanup)` (`TypeError: FinalizationRegistry: cleanup must be callable`), `register(target, held, token)` (`TypeError` for a target that cannot be held weakly, `SameValue(target, held)`, or a token that is neither `undefined` nor holdable weakly; returns `undefined`), `unregister(token)` (`TypeError` for a token that cannot be held weakly; removes every cell of `token`, collected or not, and returns whether any was removed). After a collection finds a registered target dead, the next `__drain()` checkpoint calls `cleanup(held)` once per cell (§6.7); a throwing `cleanup` ends the run like an uncaught exception. `cleanupSome` is not provided (a proposal, not ES2025). Both constructors require `new`; subclasses construct |
-| `Promise` | §6.7, §7.8; `then` / `finally` create their result through `SpeciesConstructor(this, %Promise%)` (`get [Symbol.species]` on `%Promise%`); `Promise.resolve` / `Promise.reject` construct from `this` (`PromiseResolve(C, x)` / `NewPromiseCapability(C)`; a non-constructor `this` throws `TypeError`); `Promise.all`, `allSettled`, `any` (all rejected: an `AggregateError` with `errors`), `race` over any iterable (§6.7) |
+| `Promise` | §6.7, §7.8; `then` / `finally` create their result through `SpeciesConstructor(this, %Promise%)` (`get [Symbol.species]` on `%Promise%`); `Promise.resolve` / `Promise.reject` construct from `this` (`PromiseResolve(C, x)` / `NewPromiseCapability(C)`; a non-constructor `this` throws `TypeError`); `Promise.all`, `allSettled`, `any` (all rejected: an `AggregateError` with `errors`), `race` over any iterable; `Promise.allKeyed` / `allSettledKeyed` over the own enumerable string and symbol keys of an object (a null-prototype result object; a non-object argument rejects with `TypeError`); `Promise.try(callbackfn, ...args)` (a throw rejects; a returned promise whose `constructor` is `this` is returned unwrapped) (§6.7) |
 | `Date` | `new Date()`, `new Date(value)` (a Date's time value, else `ToPrimitive(value)`: a string is parsed as by `Date.parse`, anything else `ToNumber`), `new Date(year, month[, date, hours, minutes, seconds, ms])` (UTC fields: `MakeDay` / `MakeTime`, `TimeClip`), `Date()` (current time as a string), `Date.now()`, `Date.UTC(year[, month, ..])`, `Date.parse(string)` (`ToString`, then a guest-side parser of exactly the Date Time String Format — `YYYY[-MM[-DD]]` or `±YYYYYY` (not `-000000`), optional `THH:mm[:ss[.sss]]` and `Z` / `±HH:mm`, range-checked fields, `24:00` only as `24:00:00.000`; date-only forms are UTC, a date-time without offset is local time = UTC — and the `toString` (`Www Mmm DD YYYY HH:mm:ss GMT±hhmm[ (..)]`) / `toUTCString` outputs; anything else is `NaN`, the result `TimeClip`ped); `getTime`, `valueOf`, `getFullYear`, `getMonth`, `getDate`, `getDay`, `getHours`, `getMinutes`, `getSeconds`, `getMilliseconds`, the `getUTC*` twins, `getTimezoneOffset` (`0`), Annex B `getYear`; `setMilliseconds`, `setSeconds`, `setMinutes`, `setHours`, `setDate`, `setMonth`, `setFullYear`, the `setUTC*` twins (same body, distinct functions), `setTime`, Annex B `setYear` (`thisTimeValue` first, then `ToNumber` of every argument in order, then a `NaN` time value returns `NaN` unstored — `setFullYear` / `setYear` start from `+0` — else `TimeClip` is stored and returned); `toISOString` (`RangeError` on an invalid date; expanded `±YYYYYY` years), `toJSON`, `toString` (`Thu Jan 01 1970 00:00:00 GMT+0000 (Coordinated Universal Time)`), `toDateString` (`Thu Jan 01 1970`), `toTimeString` (`00:00:00 GMT+0000 (Coordinated Universal Time)`), `toUTCString` (`Thu, 01 Jan 1970 00:00:00 GMT`; Annex B `toGMTString` is the same function object), `toLocaleString` / `toLocaleDateString` / `toLocaleTimeString` (the `toString` / `toDateString` / `toTimeString` texts) — the string forms sign a negative year and pad it to four digits (`-0001`) and render an invalid date as `Invalid Date` —, `[@@toPrimitive]` (configurable only) — local time is UTC (`LocalTZA = 0`), computed in wasm |
-| `Symbol` | `Symbol(desc)` (a fresh symbol; `new Symbol()` throws `TypeError`, though `Symbol` is a constructor for `IsConstructor`), `Symbol.for` / `Symbol.keyFor` (the hidden registry; `keyFor` of a non-symbol throws), the 13 well-known symbols (non-writable, non-enumerable, non-configurable); `Symbol.prototype.toString` (`Symbol(desc)`), `valueOf`, the `description` getter (a program that names `description` compiles the accessor dispatch of `__get`), `[@@toPrimitive]`, `[@@toStringTag]` `"Symbol"` (both configurable only), each over `thisSymbolValue` (a symbol or a `CLASS_SYMBOL` wrapper) |
+| `Symbol` | `Symbol(desc)` (a fresh symbol; `new Symbol()` throws `TypeError`, though `Symbol` is a constructor for `IsConstructor`), `Symbol.for` / `Symbol.keyFor` (the hidden registry; `keyFor` of a non-symbol throws), the 15 well-known symbols (non-writable, non-enumerable, non-configurable; `Symbol.dispose` / `Symbol.asyncDispose` per §7.10.4); `Symbol.prototype.toString` (`Symbol(desc)`), `valueOf`, the `description` getter (a program that names `description` compiles the accessor dispatch of `__get`), `[@@toPrimitive]`, `[@@toStringTag]` `"Symbol"` (both configurable only), each over `thisSymbolValue` (a symbol or a `CLASS_SYMBOL` wrapper) |
 | `BigInt` | §6.10: `BigInt(v)` (a number must be integral, else `RangeError`; strings in every `StringIntegerLiteral` radix, else `SyntaxError`; `new BigInt()` throws `TypeError`, though `BigInt` is a constructor for `IsConstructor`), `BigInt.asIntN` / `asUintN`; `BigInt.prototype.toString(radix)`, `toLocaleString` (`toString()`, no locale data), `valueOf`, `@@toStringTag`; `Number(1n)`; every arithmetic, bitwise, shift, relational, equality and update operator on BigInts (§7.2) |
 | `RegExp` | design/regexp.md (stage X1): regular expression literals (early errors at compile time, §8; each evaluation a fresh object over its site's cached program, §6.2 `__rx_literal`) and `RegExp(pattern, flags)` / `new RegExp(..)` (`IsRegExp`: `@@match`, else a `RegExp`; a call returns a regexp pattern whose `constructor` is `%RegExp%` when `flags` is `undefined`; a `RegExp` pattern gives its `[[OriginalSource]]` and, for `undefined` flags, `[[OriginalFlags]]`, a regexp-like one its `source` / `flags`; `GetPrototypeFromConstructor(new.target)`; pattern and flag errors are `SyntaxError`s with the literal's text), `get RegExp[@@species]`, `RegExp.escape` (a non-string a `TypeError`; a leading ASCII letter or decimal digit `\xHH`, `SyntaxCharacter` and `/` backslashed, the `ControlEscape` units `\t \n \v \f \r`, the other punctuators, white space, line terminators and lone surrogates `\xHH` / `\uHHHH` in lowercase hex, everything else copied); `exec` (`RegExpBuiltinExec`: `lastIndex = ToLength(Get(R, "lastIndex"))` on every call, `0` without `g` / `y`; the scan advances one unit, one code point under `u`; `g` / `y` store the match end and reset `lastIndex` to `0` on failure with a strict `Set`; the result array has `index`, `input`, `groups`: `undefined` without named groups, else a null-prototype object with one property per distinct name in first-appearance order, the participating group's text or `undefined`; with `d` then `indices`: a `[start, end]` pair per capture, `undefined` when unset, with `groups` holding the pairs by name, or `undefined`), `test` (`RegExpExec`, honouring a user `exec`, whose result must be an object or `null`), `toString` (generic), `source` (`EscapeRegExpPattern`), the generic `flags` getter (`dgimsuvy` from the eight getters) and the flag getters (on `%RegExp.prototype%` itself `undefined`, `source` `"(?:)"`, `flags` `""`; any other non-`RegExp` a `TypeError`); the Symbol methods, generic over an object `this` (else `TypeError`) and running `RegExpExec` with every `lastIndex` / `flags` / `exec` access in spec order: `[@@match]` (`flags` from `ToString(Get(rx, "flags"))`; without `g` one `RegExpExec`; with `g` `lastIndex = 0`, then each match's `ToString(result[0])` collected, an empty one advancing `lastIndex` by `AdvanceStringIndex` — a code point when `flags` holds `u` or `v` — and `null` when nothing matched), `[@@matchAll]` (`SpeciesConstructor(R, %RegExp%)`, `Construct(C, «R, flags»)`, the `ToLength`ed `lastIndex` copied onto the matcher, a RegExp String Iterator whose `next` yields each match — once without `g` — advancing past empty matches, completes on `null` or a throw, and throws `TypeError` on a foreign receiver or while running) `[@@search]` (`lastIndex` set to `0` and restored only when not already `SameValue`; the result's `index` or `-1`), `[@@replace]` (generic `this`; `flags = ToString(Get(rx, "flags"))`; with `g` `lastIndex` is reset and every `RegExpExec` result collected, an empty match advancing `lastIndex` by `AdvanceStringIndex`; each result's `length`, `0`, `index` (clamped), captures and `groups` are read in that order; a callable gets `(matched, …captures, position, S[, groups])`, else `GetSubstitution` with `$n` / `$nn` (the two-digit form when it names a capture) and `$<name>` (`ToString(Get(ToObject(groups), name))`, literal when `groups` is `undefined`); results before the previous match's end are skipped), `[@@split]` (`C = SpeciesConstructor(rx, %RegExp%)`, `splitter = Construct(C, «rx, flags + "y"»)` — `y` only when missing; a `RegExp` pattern whose new flags keep its `d i m s u v` bits reuses its program, so the intact `%RegExp%` does not recompile —, `lim = ToUint32(limit)` after the construction, `undefined` `2^32 − 1`; the sticky splitter is retried at each position, captures spliced in, an empty string `[]` when the splitter matches it, else `[S]`). The engine (§6.2): flags `d g i m s u v y`; lookahead and lookbehind, named groups and duplicate named groups with `\k<name>`, modifiers `(?ims-ims:…)` (X3); property escapes `\p{…}` / `\P{…}` (`General_Category`, `Script`, `Script_Extensions`, the 53 binary properties, and under `v` the seven properties of strings; exact names and aliases, Unicode 17.0.0) and the `v` flag (set operations `&&` / `--`, nested classes, `\q{…}`, classes with strings matched longest first) (X4); a backtrack stack past 4 Mi entries throws `RangeError: Maximum call stack size exceeded`. Not provided: `RegExp.prototype.compile` and the legacy statics (Annex B) |
 | errors | §7.7 |
 | generators | `%GeneratorPrototype%` `next`, `return`, `throw` |
-| iterators | `%IteratorPrototype%[@@iterator]`, `%AsyncIteratorPrototype%[@@asyncIterator]` (both return `this`); the `next` of the Array, String, Map and Set Iterator prototypes (a receiver that is not an iterator of the family throws `TypeError: next method called on incompatible receiver`); `Iterator` (abstract: calling it, or `new` with `new.target === Iterator`, throws `TypeError`; a subclass constructs), `Iterator.prototype` (`%IteratorPrototype%`, non-writable) with `constructor` (`%Iterator%`) and `@@toStringTag` (`"Iterator"`) accessors whose setters are `SetterThatIgnoresPrototypeProperties` (a `TypeError` on a non-object or on `Iterator.prototype` itself; an own data property on any other receiver); `Iterator.from(O)` (`GetIteratorFlattenable`: strings are iterated, other primitives throw `TypeError`; an iterator inheriting `Iterator.prototype` is returned as is, any other is wrapped in a `CLASS_ITERATOR` object of kind `16` over `%WrapForValidIteratorPrototype%`, whose `next` / `return` forward to the wrapped record, `next` read once); the lazy helpers `Iterator.prototype.map` / `filter` / `take` / `drop` / `flatMap` (`this` must be an object; the argument is validated first — a non-callable callback is a `TypeError`, a `take` / `drop` limit goes through `ToNumber` and `NaN` or a negative integer is a `RangeError` — closing `this` on failure; then `next` is read once and a helper object is returned without stepping). A helper's `next` steps the underlying iterator only on demand; a throwing callback, or a `flatMap` result that is not an object (a string included) or not iterable, closes the underlying iterator; `take` closes it once the limit is reached; a `next` / `return` while the helper runs throws `TypeError`; `return()` closes the underlying iterator (and a `flatMap`'s open inner one first) and completes the helper. The eager helpers `reduce` / `toArray` / `forEach` / `some` / `every` / `find` validate `this` and the callback the same way, read `next` once and consume the iterator, passing a counter as the callback's last argument (`reduce` without an initial value starts from the first value with counter `1`, and throws `TypeError` on an empty iterator); a throwing callback closes the iterator under its throw, `some` / `every` / `find` close it on an early result, and a throw from `next` or a result's `value` propagates without closing. `Iterator.concat(...items)` (`emit/builtins/iterator_zip.rs`) checks every item first (an object whose `@@iterator`, read once, is callable, else `TypeError`) and returns a helper (kind `23`) that opens the items one at a time (`Call(method, item)`, an object, `next` read once), yields each inner value in a fresh result (a done result's `value` is not read), and whose `return()` closes the open inner iterator (nothing before the first `next`); a throw from opening or stepping completes it without closing. `Iterator.zip(iterables, options)` / `Iterator.zipKeyed(iterables, options)` require an object `iterables`, then `options` (`undefined` or an object; `mode` is `undefined` = `"shortest"`, `"longest"` or `"strict"`, else `TypeError`; `padding` is read only for `"longest"`, `undefined` or an object); `zip` opens `GetIterator(iterables)` and each value with `GetIteratorFlattenable` (strings rejected), `zipKeyed` each own key (`[[OwnPropertyKeys]]` order, symbols included) whose `[[GetOwnProperty]]` is enumerable and whose value is not `undefined`; a throw closes the iterators opened so far in reverse order (then the input iterator, when opening a value threw). `"longest"` padding is `undefined`s, the first values of the `padding` iterable (closed when not exhausted; `zip`) or `Get(padding, key)` per key (`zipKeyed`). The helper (kind `24`) steps every iterator per `next` and yields a fresh array (`zip`) or null-prototype object (`zipKeyed`); a finished iterator ends `"shortest"` (closing the others), pads under `"longest"` until all are done, and under `"strict"` is a `TypeError` unless it is the first and every later one is done too; a throw from an iterator removes it and closes the others; `return()` closes every open iterator; all closing follows `IteratorCloseAll` (reverse order, the first throw wins). A program that names `Iterator`, `constructor`, `getPrototypeOf` or `setPrototypeOf` compiles the accessor dispatch of `__get` / `__set` |
+| iterators | `%IteratorPrototype%[@@iterator]`, `%AsyncIteratorPrototype%[@@asyncIterator]` (both return `this`); `%IteratorPrototype%[@@dispose]` and `%AsyncIteratorPrototype%[@@asyncDispose]` (§7.10.4); the `next` of the Array, String, Map and Set Iterator prototypes (a receiver that is not an iterator of the family throws `TypeError: next method called on incompatible receiver`); `Iterator` (abstract: calling it, or `new` with `new.target === Iterator`, throws `TypeError`; a subclass constructs), `Iterator.prototype` (`%IteratorPrototype%`, non-writable) with `constructor` (`%Iterator%`) and `@@toStringTag` (`"Iterator"`) accessors whose setters are `SetterThatIgnoresPrototypeProperties` (a `TypeError` on a non-object or on `Iterator.prototype` itself; an own data property on any other receiver); `Iterator.from(O)` (`GetIteratorFlattenable`: strings are iterated, other primitives throw `TypeError`; an iterator inheriting `Iterator.prototype` is returned as is, any other is wrapped in a `CLASS_ITERATOR` object of kind `16` over `%WrapForValidIteratorPrototype%`, whose `next` / `return` forward to the wrapped record, `next` read once); the lazy helpers `Iterator.prototype.map` / `filter` / `take` / `drop` / `flatMap` (`this` must be an object; the argument is validated first — a non-callable callback is a `TypeError`, a `take` / `drop` limit goes through `ToNumber` and `NaN` or a negative integer is a `RangeError` — closing `this` on failure; then `next` is read once and a helper object is returned without stepping). A helper's `next` steps the underlying iterator only on demand; a throwing callback, or a `flatMap` result that is not an object (a string included) or not iterable, closes the underlying iterator; `take` closes it once the limit is reached; a `next` / `return` while the helper runs throws `TypeError`; `return()` closes the underlying iterator (and a `flatMap`'s open inner one first) and completes the helper. The eager helpers `reduce` / `toArray` / `forEach` / `some` / `every` / `find` validate `this` and the callback the same way, read `next` once and consume the iterator, passing a counter as the callback's last argument (`reduce` without an initial value starts from the first value with counter `1`, and throws `TypeError` on an empty iterator); a throwing callback closes the iterator under its throw, `some` / `every` / `find` close it on an early result, and a throw from `next` or a result's `value` propagates without closing. `Iterator.concat(...items)` (`emit/builtins/iterator_zip.rs`) checks every item first (an object whose `@@iterator`, read once, is callable, else `TypeError`) and returns a helper (kind `23`) that opens the items one at a time (`Call(method, item)`, an object, `next` read once), yields each inner value in a fresh result (a done result's `value` is not read), and whose `return()` closes the open inner iterator (nothing before the first `next`); a throw from opening or stepping completes it without closing. `Iterator.zip(iterables, options)` / `Iterator.zipKeyed(iterables, options)` require an object `iterables`, then `options` (`undefined` or an object; `mode` is `undefined` = `"shortest"`, `"longest"` or `"strict"`, else `TypeError`; `padding` is read only for `"longest"`, `undefined` or an object); `zip` opens `GetIterator(iterables)` and each value with `GetIteratorFlattenable` (strings rejected), `zipKeyed` each own key (`[[OwnPropertyKeys]]` order, symbols included) whose `[[GetOwnProperty]]` is enumerable and whose value is not `undefined`; a throw closes the iterators opened so far in reverse order (then the input iterator, when opening a value threw). `"longest"` padding is `undefined`s, the first values of the `padding` iterable (closed when not exhausted; `zip`) or `Get(padding, key)` per key (`zipKeyed`). The helper (kind `24`) steps every iterator per `next` and yields a fresh array (`zip`) or null-prototype object (`zipKeyed`); a finished iterator ends `"shortest"` (closing the others), pads under `"longest"` until all are done, and under `"strict"` is a `TypeError` unless it is the first and every later one is done too; a throw from an iterator removes it and closes the others; `return()` closes every open iterator; all closing follows `IteratorCloseAll` (reverse order, the first throw wins). A program that names `Iterator`, `constructor`, `getPrototypeOf` or `setPrototypeOf` compiles the accessor dispatch of `__get` / `__set` |
 | `ArrayBuffer` | `new ArrayBuffer(length, options)` (`length` 1; calling it without `new` is a `TypeError`): `ToIndex(length)`, then `options.maxByteLength` (read only when `options` is an object; `undefined` means fixed) through `ToIndex`, `length > maxByteLength` is `RangeError: Invalid array buffer max length`, then `GetPrototypeFromConstructor` (subclassable through `new.target`), then the allocation (§6.2; past `2^29` `RangeError: Array buffer allocation failed`); `ArrayBuffer.isView(v)` (`true` only for a typed array or `DataView`), `get [@@species]`; prototype getters `byteLength` (`0` when detached), `maxByteLength` (`byteLength` for a fixed buffer), `resizable`, `detached`; `resize(newLength)` (resizable only: `ToIndex`, then a detached buffer is a `TypeError`, then past `maxByteLength` `RangeError: ArrayBuffer.prototype.resize: Invalid length parameter`; shrinking zeroes the dropped bytes and keeps the block, growing within the block's capacity raises the length, beyond it allocates `min(maxByteLength, max(n, 2·capacity))` bytes and copies; an allocation failure leaves the buffer unchanged with the `RangeError` pending), `slice(start, end)` (relative indices, `SpeciesConstructor(O, %ArrayBuffer%)`; the result must be a different, non-detached, large-enough `ArrayBuffer`; the source is re-checked for detachment after the constructor and the copy clamped to its current length; never detaches), `transfer(newLength)` / `transferToFixedLength(newLength)` (`ArrayBufferCopyAndDetach`: `newLength` defaults to the current length, else `ToIndex`; a detached receiver is a `TypeError`; `transfer` keeps resizability with the same maximum, `transferToFixedLength` makes a fixed buffer; the new buffer, always from `%ArrayBuffer%`, takes over the old byte block without copying when `newLength` fits its capacity, else copies; the receiver is then detached: `data = 0`, both lengths `0`, `AB_FLAG_DETACHED` — the only way a program detaches a buffer), `@@toStringTag` `"ArrayBuffer"`. A receiver that is not an `ArrayBuffer` throws `TypeError: Method ArrayBuffer.prototype.<m> called on incompatible receiver` (a getter too, and `resize` on a fixed buffer); a detached receiver of `resize` / `slice` / `transfer*` throws `TypeError: Cannot perform ArrayBuffer.prototype.<m> on a detached ArrayBuffer`. Rendered per §6.9 |
 | typed arrays | `%TypedArray%` (`length` 0; calling or constructing it is `TypeError: Abstract class TypedArray not directly constructable`) with `from(source, mapFn, thisArg)` (`this` must be a constructor; an `@@iterator` source is drained to a list first, then `TypedArrayCreateFromConstructor(this, [len])` and each mapped value `Set`; else an array-like), `of(...items)`, `get [@@species]`; the concrete constructors `Int8Array`, `Uint8Array`, `Uint8ClampedArray`, `Int16Array`, `Uint16Array`, `Int32Array`, `Uint32Array`, `Float16Array` (IEEE binary16, rounding half to even straight from the `f64`), `Float32Array`, `Float64Array`, `BigInt64Array`, `BigUint64Array` (`length` 3; own and prototype `BYTES_PER_ELEMENT`, constant; calling one without `new` is a `TypeError`; subclassable through `new.target`, `GetPrototypeFromConstructor` at the spec's point of each overload), one builtin body per kind (`Builtin::Ctor(BuiltinCtor::Typed(kind))`) covering every overload: no argument or a non-object → `ToIndex(length)` and a fresh zeroed buffer (`RangeError: Invalid typed array length` past `2^29` bytes); a typed array → a copy of its current elements (`TypeError` when out of bounds or of the other content type, checked after the allocation as the spec orders; same kind `memory.copy`, else per element); an `ArrayBuffer` → a view (`ToIndex(byteOffset)`, `RangeError: Start offset of <Name> should be a multiple of <size>`; `ToIndex(length)` unless `undefined`; then a detached buffer is a `TypeError`; then a length-tracking view over a resizable buffer with `length` `undefined`, or a fixed one with `RangeError`s `Invalid typed array length`, `Byte length of <Name> should be a multiple of <size>`, `Start offset is outside the bounds of the buffer`); any other object → its `@@iterator` drained to a list when present, else an array-like (`length`, then `Get` of each index, converted in index order after the allocation). The BigInt kinds store through `ToBigInt` (a Number is a `TypeError`), keep the low 64 bits and read `BigInt`s, and never mix with the Number kinds: the typed-array overload, `set` and `TypedArraySpeciesCreate` throw `TypeError: Cannot mix BigInt and other types, use explicit conversions`. `%TypedArray.prototype%`: getters `buffer`, `byteLength`, `byteOffset`, `length` (the numeric ones `0` when out of bounds or detached; a non-typed-array receiver is the incompatible-receiver `TypeError`), `get [@@toStringTag]` (the kind's name, `undefined` for any other value, never throwing); `keys` / `values` (also `[@@iterator]`, the same function object) / `entries` (`CLASS_ITERATOR` kinds `0`..`2` over `%ArrayIteratorPrototype%`, whose `next` reads a typed array's length from the buffer witness, throws `TypeError: Cannot perform %ArrayIteratorPrototype%.next on a detached or out-of-bounds TypedArray` when it is out of bounds, and reads elements through `__ta_get`; the `GetIterator` fast paths do not cover typed arrays); `at`, `copyWithin`, `every`, `fill`, `filter`, `find`, `findIndex`, `findLast`, `findLastIndex`, `forEach`, `includes`, `indexOf`, `join`, `lastIndexOf`, `map`, `reduce`, `reduceRight`, `reverse`, `set` (array-like and typed-array sources; a same-buffer source of another kind goes through a temporary list, the same kind through an overlap-safe `memory.copy`), `slice`, `some`, `sort` (numeric with `-0 < +0` and `NaN` last, by value for the BigInt kinds, or by comparator; the stable merge sort of `Array.prototype.sort` over a private list, written back through `__ta_set`), `subarray` (never validates: an out-of-bounds source counts as length `0`; a length-tracking source with `end` `undefined` gives a length-tracking result), `toLocaleString`, `toReversed`, `toSorted`, `with`, and `toString` (the `Array.prototype.toString` function object) — each starts with `__ta_validate` (`set` / `subarray` only check the receiver) and follows the re-validation rule (§6.2); `map` / `filter` / `slice` / `subarray` create through `TypedArraySpeciesCreate` (the result is validated, must have at least the requested length and the same content type, else `TypeError`), `toReversed` / `toSorted` / `with` the receiver's kind; the integer-indexed exotic hooks (§6.3); `Object.prototype.toString` tags them through `get [@@toStringTag]`; rendered per §6.9. Base64 / hex, in the guest over code units: `Uint8Array.fromBase64(string, options)`, `Uint8Array.fromHex(string)`, `Uint8Array.prototype.toBase64(options)`, `toHex()`, `setFromBase64(string, options)`, `setFromHex(string)` (`setFrom*` return `{ read, written }`); a non-string argument is a `TypeError`, an `alphabet` other than `"base64"` / `"base64url"` or a `lastChunkHandling` other than `"loose"` / `"strict"` / `"stop-before-partial"` a `TypeError`, malformed input a `SyntaxError` thrown after writing the bytes decoded before it, `omitPadding` is `ToBoolean`, ASCII whitespace is skipped in base64; the options are read in spec order after the receiver and string checks and before the receiver's out-of-bounds `TypeError`; the decoder runs no user code (`setFrom*` write each byte straight into the target, the statics decode twice: counting, then into a fresh `Uint8Array`). Messages: `The input must be a string`, `The options argument must be an object`, `The receiver must be a Uint8Array`, `Invalid base64 string` / `Invalid hex string` (`SyntaxError`), `Invalid string length` (`RangeError`) |
 | `DataView` | `new DataView(buffer, byteOffset, byteLength)` (`length` 1; calling it without `new` is a `TypeError`): a non-`ArrayBuffer` is `TypeError: First argument to DataView constructor must be an ArrayBuffer`, `ToIndex(byteOffset)`, a detached buffer is a `TypeError`, an offset past the buffer `RangeError: Start offset is outside the bounds of the buffer`, an `undefined` `byteLength` takes the rest of the buffer (a length-tracking view when it is resizable), else `ToIndex(byteLength)` and `RangeError: Invalid DataView length` past the buffer's end; then `GetPrototypeFromConstructor` (subclassable through `new.target`), then the buffer is re-checked (detached: `TypeError`; shrunk below the view: `RangeError`); getters `buffer`, `byteLength`, `byteOffset` (the last two throw `TypeError` on an out-of-bounds or detached view); `get` / `set` of `Int8`, `Uint8`, `Int16`, `Uint16`, `Int32`, `Uint32`, `Float16`, `Float32`, `Float64`, `BigInt64`, `BigUint64` (getters `length` 1, setters 2; one builtin body per `(kind, get|set)`): `ToIndex(byteOffset)`, the setter's `ToNumber(value)` (`ToBigInt(value)` for the BigInt pairs), `ToBoolean(littleEndian)`, then `TypeError: Cannot perform DataView.prototype.<m> on a detached or out-of-bounds DataView`, then `RangeError: Offset is outside the bounds of the DataView` when `index + size` exceeds the view, then `__raw_load` / `__raw_store` (§6.2) with `swap = !littleEndian` (big-endian unless `littleEndian` is truthy; a NaN reads as the canonical NaN); `@@toStringTag` `"DataView"`; rendered per §6.9 |
 
 No input produces an invalid wasm module.
+
+### 7.10 Explicit resource management (phase 5c)
+
+**Status: stage T2 implemented; stage T3 (`DisposableStack` /
+`AsyncDisposableStack`, §7.10.4) is a design pending its L1-allocated CLASS
+byte.** `using` / `await using`, `SuppressedError`, `Symbol.dispose` /
+`Symbol.asyncDispose` and the two iterator dispose methods work as below;
+`explicit-resource-management` stays in
+`tests/test262/unsupported-features.txt` until T3. Scope: `using` and
+`await using` (ES2026 proposal text, as test262 pins it), `SuppressedError`,
+`Symbol.dispose` / `Symbol.asyncDispose`, `%IteratorPrototype%[@@dispose]`,
+`%AsyncIteratorPrototype%[@@asyncDispose]`, `DisposableStack` and
+`AsyncDisposableStack`. Modules are out of scope (L2-M), so a module's
+top-level disposal is not designed here.
+
+#### 7.10.1 Syntax and early errors
+
+swc parses both declarations (`Decl::Using` / `ForHead::UsingDecl`, the
+`is_await` flag; `frontend.rs` turns on `explicit_resource_management` for
+JavaScript, TypeScript always has it) and owns the lexical ambiguities: `for (using of xs)` is a
+`for-of` over the identifier `using`, `for (using of of xs)` likewise (the
+iterable is `of[..]`), while `for (await using of of xs)` declares `of`; a
+line terminator after `using` (or between `await` and `using`) makes
+`using` an identifier. A declaration is accepted in a block, a function /
+generator / async / async generator body (arrows and methods included), a
+class static block, a `for-of` / `for await` head, and a block nested in a
+`case` clause. swc 46 has no `using` in a `for (;;)` head (its
+`VarDeclOrExpr` has no such variant), so `for (using x = e; ;)` is a parse
+error (§13). swc rejects the statement positions, binding patterns, a
+missing or extra initializer, a `for-in` head and `await using` outside an
+`await` context (a static block included); `codegen/early.rs` adds the
+rest, each a spanned `SyntaxError`:
+
+- either form directly in `main`'s outermost statement list (the Script top
+  level, or a program swc classifies as a module for its top-level `await`)
+  or directly in a `case` / `default` clause's statement list
+  (`` `using` declarations are not allowed at the top level of a script ``,
+  `` .. directly in a `case` or `default` clause ``);
+- the `const` rules for the bound names: their names join the lexical names
+  of the list (`lexical_names`), so duplicates in one list, a redeclaration
+  by a `let` / `const` / `class` / `var` / function of the same scope or by a
+  parameter of the function whose body list holds it, and a `for (using x
+  of ..)` name redeclared by `var` in the body are the existing `already
+  declared` errors. `await using` in a nested block of `main` is allowed
+  (jsc's top-level `await`, Q2).
+
+A `using` binding resolves like a `const` (an immutable binding in
+`lexical_bindings`, declared on scope entry in its TDZ, `NamedEvaluation` of
+an anonymous function initializer), so a write to it is the existing
+compile error for a constant binding (Q3).
+
+#### 7.10.2 Lowering
+
+A statement list whose top level holds a declaration is a **using scope**: a
+block, a function body (after the parameter prologue; a generator or async
+body too), a class static block (a lifted function body), the
+per-iteration body of `for (using x of ..)`. A scope with at least one
+`await using` declarator is an **async scope**. Codegen (`codegen/using.rs`,
+entered from `lower_stmts`, the generator body and `lower_for_of`) lowers a
+using scope to existing IR — one `IrStmt::Try`, `IrNode::IsHole` / `Hole`,
+`IrNode::Await` — plus one new node, so `emit/stmt.rs` and the generator
+CFG builder (`codegen/generator.rs`) see an ordinary `try` and every
+`yield` / `await` inside the scope or its disposal is a normal suspend (the
+same desugaring style as the async `IteratorClose`, §7.8). Per scope it
+allocates hidden bindings (`Shared::hidden_ids`): for declarator `i` (source
+order) `x_i` (the resource value, beside its binding), `m_i` (the dispose
+method; `HOLE` until added), for an `await using` declarator also `s_i`
+(`true` when `m_i` came from the `@@dispose` fallback), and `err` /
+`has_err`, plus `needs` / `awaited` in an async scope: fresh locals
+initialized before the `try`, which a generator body promotes to frame
+cells like any temporary that lives across a suspend. Each declaration of a scope executes at most once per scope entry
+and in source order (loops open fresh scopes, labelled declarations are
+early errors), so a fixed, statically unrolled list replaces the spec's
+`[[DisposableResourceStack]]` and a scope allocates nothing.
+
+```
+try { BODY } catch (t) { err = t; has_err = true }
+finally { DISPOSE(n) .. DISPOSE(1); if (needs && !awaited) await undefined; if (has_err) throw err }
+```
+
+(the `needs` test exists only in an async scope).
+
+- **`AddDisposableResource`** (`using x_i = e`): `x_i = e`, then for
+  `using` `if (!IsNullish(x_i)) m_i = DisposeMethod(x_i, Sync)` (a nullish
+  value adds nothing); for `await using` `m_i = undefined` when nullish (the
+  spec's method-less resource, which only forces an await), else
+  `m_i = DisposeMethod(x_i, Async)` and, when that is `undefined`,
+  `m_i = DisposeMethod(x_i, AsyncFallback); s_i = true`. A throw leaves `m_i`
+  unchanged and escapes into the scope's `catch`, so the resources added
+  before it are disposed.
+- **`IrNode::DisposeMethod { value, lookup }`** (the one new node) calls the
+  internal builtin `__dispose_method` of `lookup` (`Builtin::Disposal(
+  DisposalOp::Method(lookup))`, one body per `DisposeLookup`, in
+  `emit/builtins/disposal.rs`, gated, §7.10.5) with the resource as `this`,
+  the `K` slots `undefined`, `env` `0` and `argc` `0` (so `K` = 0 needs no
+  spread array): `Sync` / `Async` throw
+  mode `68` for a non-object, then `GetMethod(value, @@dispose)` /
+  `GetMethod(value, @@asyncDispose)` (the getter runs once; `null` /
+  `undefined` is `undefined`; a non-callable throws mode `69` keyed
+  `Symbol.dispose` / `Symbol.asyncDispose`); `Sync` throws mode `70` when
+  there is none, `Async` returns `undefined`; `AsyncFallback` reads
+  `@@dispose` the same way and throws mode `70` keyed
+  `Symbol.asyncDispose or Symbol.dispose` when there is none.
+- **`DisposeResources`**, `DISPOSE(i)` in reverse source order, skipped
+  while `IsHole(m_i)` (never reached, or a nullish `using` value); a call
+  is an `IrNode::ThisCall` of `m_i` with `this` = `x_i` and no argument:
+  - `using` declarator: in an async scope first
+    `if (needs && !awaited) { await undefined; needs = false }`; then
+    `try { Call(m_i, x_i) } catch (t) { RECORD(t) }`.
+  - `await using` declarator with `m_i === undefined`: `needs = true`.
+  - with `s_i` (the spec's wrapper closure, never observable, so not
+    allocated): `try { Call(m_i, x_i) } catch (t) { .. }`, the result
+    discarded, then `await undefined; awaited = true`, then `RECORD(t)` if
+    the call threw.
+  - otherwise: `r = Call(m_i, x_i)` (a throw: `RECORD`, no await), then
+    `awaited = true; await r` (a rejection: `RECORD`); `Await` takes
+    `PromiseResolve(%Promise%, r)` as every `await` does (§7.8).
+  - `RECORD(t)`: `err = has_err ? SuppressedError(t, err) : t; has_err =
+    true` (§7.10.3), so the error of a later-disposed (outer) resource wraps
+    the earlier one as `suppressed`.
+- **Completions.** The `catch` takes a throw from `BODY` (a generator's
+  injected `throw(e)` included); `return` / `break` / `continue` / labelled
+  jumps leave through the `finally` routing of §6.6, whose final `throw err`
+  overrides them, as `DisposeResources(completion)` does. `return e`
+  evaluates `e` before disposal. The try's completion value (`-p`, §7.3) is
+  `BODY`'s.
+
+| construct | lowering |
+|---|---|
+| block, function / generator / async body, static block | the list itself is the scope |
+| `for (using x of it) S` / `for (await using x of it) S` | `for (const x of it) { scope[x] { S } }`: the add runs first in each iteration, so a non-disposable value throws inside the body and the loop closes the iterator with that throw; disposal ends each iteration before the next step or `IteratorClose` |
+| `for await (using x of it) S` / `for await (await using x of it) S` | the same inside a `for await` |
+| `for (using a = e1, b = e2; c; u) S` | not parsed by swc 46 (§13); when it is, `scope[a, b] { add a; add b; for (; c; u) S }`, labels moving to the inner `for`, no per-iteration copies |
+| `switch` | only a block nested in a clause can hold a declaration; it is an ordinary block scope |
+
+**Generators and async bodies.** The hidden bindings are frame cells like
+every generator local, so they survive suspends. A suspended generator's
+`return(v)` resumes its `yield` into the return block, which runs the
+scope's `finally` (the disposal; in an async generator it may `await`)
+before completing; `throw(e)` reaches the scope's `catch`. A generator
+never started or already completed has no live scope. An async function
+settles its promise only after the body scope's disposal (and its awaits)
+has run. An async scope whose `await using` declarations never ran
+(`m_i` still `HOLE`) does not await at all.
+
+#### 7.10.3 `SuppressedError`
+
+`ErrorKind::SuppressedError`, appended to `ErrorKind::ALL` (its prototype
+follows `%AggregateError.prototype%` in the image, its constructor
+`%AggregateError%` in `BuiltinCtor::ALL`, its body the end of
+`Builtin::ALL`) and, like `AggregateError`, excluded from
+`ErrorKind::from_name` (its message is the third argument).
+`%SuppressedError%` is a `SELF_ALLOC` constructor
+(`length` 3, `[[Prototype]]` `%Error%`, callable with or without `new`):
+`SuppressedError(error, suppressed, message)` captures its three arguments
+first (past `K` from a spread call's array, as `AggregateError` does),
+takes `GetPrototypeFromConstructor(new.target, or the active function)`,
+then gives the `CLASS_ERROR` instance own non-enumerable `message`
+(`ToString(message)`, only when not `undefined`), `error`, `suppressed`
+and `stack` (`SuppressedError: message`, or `SuppressedError`), in that
+order: test262 requires `error` right after `message` and allows extra keys
+only before `message` or after `suppressed`. There is no `cause` (no
+options argument). `%SuppressedError.prototype%` (`[[Prototype]]`
+`%Error.prototype%`) owns `constructor`, `message` `""` and `name`
+`"SuppressedError"`, and no `error` / `suppressed`. Identity follows §7.7:
+the kind is the prototype, so `instanceof Error`, `Error.prototype.toString`
+and the renderer's `Name: message` apply unchanged.
+
+`RECORD` (and, in T3, the stacks' disposal) build the error with
+`IrNode::suppressed_error(error, suppressed)` (`ir.rs`, beside
+`error_object`): an `IrNode::Object` of class `CLASS_ERROR` whose `proto`
+is `IrNode::ErrorProto(ErrorKind::SuppressedError)` (the intrinsic, never a
+`prototype` lookup), with hidden `error`, `suppressed` and `stack`
+`"SuppressedError"` and no `message`; no user code runs.
+
+#### 7.10.4 Built-ins
+
+- **Well-known symbols.** `WellKnown::Dispose` / `AsyncDispose`, appended to
+  `WellKnown::ALL` (15 static `TYPE_SYMBOL` blocks, descriptions
+  `"Symbol.dispose"` / `"Symbol.asyncDispose"`), and the `%Symbol%` statics
+  `dispose` / `asyncDispose` (non-writable, non-enumerable,
+  non-configurable). Both are well-known, so `CanBeHeldWeakly`.
+- **`%IteratorPrototype%[@@dispose]()`** (`length` 0, name
+  `"[Symbol.dispose]"`): `GetMethod(this, "return")`; when defined, its call
+  with `this` and no argument, the result ignored; returns `undefined`.
+- **`%AsyncIteratorPrototype%[@@asyncDispose]()`** (`length` 0, name
+  `"[Symbol.asyncDispose]"`): never throws synchronously.
+  `GetMethod(this, "return")` (`undefined` / `null` `this` is the
+  `ToObject` `TypeError`); none returns `__promise_resolve(undefined)`;
+  otherwise its call with no argument, `__promise_resolve(result)`, then
+  the derived promise of `__promise_then(wrapper, %Function.prototype%,
+  undefined)` (§6.7): `%Function.prototype%` is callable and returns
+  `undefined`, so it fulfills with `undefined` one reaction later, and the
+  pass-through rejection carries a rejected result. A throw anywhere on the
+  way returns `__promise_reject(e)`. (`%IteratorPrototype%[@@dispose]`
+  likewise throws the `ToObject` `TypeError` for a nullish `this`.)
+- **Representation.** **NEEDS L1 ALLOCATION: CLASS byte for
+  `DisposableStack` / `AsyncDisposableStack`** (`CLASS_DISPOSABLE_STACK =
+  <L1>`, one byte for both). A stack is a 32-byte `TYPE_OBJECT` block:
+  prefix, `[[DisposeCapability]]: i64 @16` (`undefined` while empty, else an
+  internal dense `TYPE_ARRAY`, `proto` `null`, never handed to user code, of
+  flattened `(value, method, mode)` triples appended by `__array_push`),
+  `state: u32 @24` (bit `1` disposed, bit `2` async: an
+  `AsyncDisposableStack`), reserved `u32 @28`. The brand check is
+  `TYPE_OBJECT`, this class and the `state & 2` of the method's family (a
+  proxy is `TYPE_PROXY`, so it fails, as `RequireInternalSlot` does). An
+  ordinary object is not enough: the slots must be unforgeable,
+  unreachable by reflection and writable after `Object.freeze`, which
+  rules out own data entries; the hidden-slot `CLASS_ITERATOR` kinds carry
+  iterator tracing and rendering, and private-name entries (§7.6) would need
+  realm-owned private symbols and a private lookup per call (the fallback
+  if L1 declines, Q1). Modes: `0` call `method` with `this = value` (`use`;
+  `defer`, whose value is `undefined`); `1` call `method(value)` with
+  `this` `undefined` (`adopt`, the spec's closure); `2` (async only) the
+  `@@dispose` fallback of `use`, called like `0` with the result discarded
+  and an `await undefined` before a throw is recorded; `method` `undefined`
+  (async `use(null)` / `use(undefined)`) is the needs-await marker.
+- **Constructors.** `DisposableStack()` / `AsyncDisposableStack()`
+  (`length` 0, `CONSTRUCTOR | SELF_ALLOC`; called without `new`:
+  `TypeError: Constructor DisposableStack requires 'new'`, as the binary
+  constructors): `GetPrototypeFromConstructor(new.target)` (an abrupt
+  `prototype` getter propagates; a non-object falls back to the realm's
+  prototype), then a fresh pending block. Instances are extensible.
+- **`%DisposableStack.prototype%`**: `get disposed` (bit `1`); `use(value)`
+  (`length` 1: receiver check, then a disposed stack throws
+  `ReferenceError: DisposableStack already disposed`, then nullish adds
+  nothing, else `__dispose_method(value, Sync)` and a mode-`0` triple;
+  returns `value`); `adopt(value, onDispose)` (`length` 2: receiver,
+  disposed, then a non-callable `onDispose` throws mode `69` keyed
+  `onDispose`; a mode-`1` triple; returns `value`); `defer(onDispose)`
+  (`length` 1: the same checks; `(undefined, onDispose, 0)`; returns
+  `undefined`); `move()` (`length` 0: receiver, disposed; a new block over
+  `%DisposableStack.prototype%` — never `new.target` or a species, so a
+  subclass instance moves into a plain `DisposableStack` — takes the
+  capability, the receiver gets `undefined` and the disposed bit); `dispose()`
+  (`length` 0, also the value of `@@dispose`, the same function object:
+  receiver; a disposed stack returns `undefined`; else sets the bit,
+  detaches the capability into a local, walks the triples from the top
+  calling each by its mode with `RECORD` of §7.10.2, then throws `err` or
+  returns `undefined`); `constructor`; `@@toStringTag` `"DisposableStack"`
+  (configurable only). A bad receiver throws mode `71` keyed by the member
+  name (`disposed` for the getter).
+- **`%AsyncDisposableStack.prototype%`**: `get disposed`, `use(value)`
+  (nullish: the `(undefined, undefined, 0)` marker; else
+  `__dispose_method(value, Async)`, falling back to `AsyncFallback` with
+  mode `2`; `ReferenceError: AsyncDisposableStack already disposed`),
+  `adopt(value, onDisposeAsync)`, `defer(onDisposeAsync)`, `move()` (over
+  `%AsyncDisposableStack.prototype%`), `disposeAsync()` (also
+  `@@asyncDispose`), `constructor`, `@@toStringTag`
+  `"AsyncDisposableStack"`; a bad receiver is mode `72` (for `disposeAsync`
+  a rejected promise). `disposeAsync()` never throws synchronously: a fresh
+  `%Promise%` `P`; a disposed stack fulfills it with `undefined`; else it
+  sets the bit, detaches the capability and runs a builtin promise-reaction
+  state machine like `Array.fromAsync` (§7.8) over a `TYPE_ENV` state block
+  (`P`, the triples, the index, `err`, and `has_err` / `needs` / `awaited`
+  / phase packed in one slot): from the top, a marker sets `needs`; a call
+  that throws synchronously (modes `0` / `1`) records and moves on;
+  otherwise it awaits `PromiseResolve(%Promise%, result)` (mode `2`:
+  `undefined`) through internal `Resume` / `Reject` reactions, sets
+  `awaited` and records a rejection; after the last triple
+  `needs && !awaited` awaits `undefined` once; then `P` rejects with `err`
+  or fulfills with `undefined`. The reactions read the settled value from
+  slot 0, so a program that can reach them has `K` ≥ 1
+  (`codegen/mod.rs`, beside `has_for_await`).
+- **Rendering** (§6.9): no new arm; a stack renders through the ordinary
+  object path as `DisposableStack {}` / `AsyncDisposableStack {}`.
+
+#### 7.10.5 Gate and `__prop_throw` modes
+
+`Helpers::disposal` (`DisposalGate`, `sections.rs::program_has_disposal`)
+is open iff the IR has an `IrNode::DisposeMethod` (any using scope), names
+(a `GlobalGet` / `GlobalSet`, an `IrNode::Str`, a guarded method key)
+`DisposableStack`, `AsyncDisposableStack`,
+`SuppressedError`, `dispose`, `asyncDispose` or `disposeAsync` (`dispose` /
+`asyncDispose` cover `Symbol.dispose`, whose key reaches the iterator
+methods), holds the global object, or meets a condition that leaves the
+module whole (`shake.rs::dynamic_key` / `runtime_key`), as the RegExp gate
+does (§6.4). With it closed:
+
+- every `Builtin::is_disposal` builtin (`%SuppressedError%`, the
+  `__dispose_method` bodies, the iterator dispose methods; in T3 the
+  stacks') is an `unreachable` stub that records no shake uses
+  (`builtins::gated_off`), and no `Entry::is_disposal` realm entry (owned
+  by `%SuppressedError%` or its prototype, valued by one of those builtins
+  or by `%SuppressedError%`; in T3 the stacks') is a shaking root;
+- (T3) the collector's `CLASS_DISPOSABLE_STACK` arm (jsval `@16`, joining
+  the wrapper arm of §5.7) is not emitted;
+- the mode `68..=75` fragments and the disposal bodies' strings
+  (`builtins::disposal_strings`) are not interned, and their entries are
+  left out of `__prop_throw`'s `select` chain (unlike `52..=59`, which stay
+  in it): a new chain arm runs on every keyed throw and would move the
+  `fuel` of any `tests/opcount` row that throws one.
+
+Every `tests/opcount` row is unchanged. The realm image still grows (two
+symbols, six intrinsics with their tables, the method blocks), as data
+segments are not shaken, and later intrinsic addresses shift, as with every
+image change.
+
+| mode | name | message (`key` = `String(key)`) | stage |
+|---|---|---|---|
+| `68` | `PROP_THROW_DISPOSE_NOT_OBJECT` | `Disposable resource <value> is not an object` | T2 |
+| `69` | `PROP_THROW_DISPOSE_NOT_CALLABLE` | `<key> is not a function` (`Symbol.dispose`, `Symbol.asyncDispose`, `onDispose`, `onDisposeAsync`) | T2 |
+| `70` | `PROP_THROW_NOT_DISPOSABLE` | `Object does not have a <key> method` | T2 |
+| `71` | `PROP_THROW_DSTACK_RECEIVER` | `Method DisposableStack.prototype.<key> called on incompatible receiver` | T3 |
+| `72` | `PROP_THROW_ADSTACK_RECEIVER` | `Method AsyncDisposableStack.prototype.<key> called on incompatible receiver` | T3 |
+| `73..=75` | reserved | | |
+
+`is_disposal_prop_mode(mode)` (`68..=75`) filters them as
+`is_regexp_prop_mode` does. Mode `68`'s `key` is the resource itself. The
+two `already disposed` errors (T3) are `ReferenceError`s, so they are static
+`error_object` texts, not modes.
+
+#### 7.10.6 GC
+
+- The hidden bindings of §7.10.2 are ordinary jsval locals: shadow-stack
+  slots across safepoints (enforced by the builder, §5.7) in plain
+  functions, frame cells (`TYPE_ENV`, traced) in generator and async
+  bodies, so values (held by the bindings themselves), methods, `err` and
+  the caught `t` survive every call, allocation, `yield` and `await`;
+  `RECORD` allocates the `SuppressedError` while both operands are locals.
+- `__dispose_method` keeps the resource in a rooted builtin jsval temp; the
+  getter call is its safepoint.
+- A stack's triples are reachable from the stack (`@16`). `dispose()` and
+  `disposeAsync()` move the array into a rooted local or the state block
+  before the first disposer runs (a disposer may drop the last reference to
+  the stack); the state block is reachable from the pending reaction
+  records across turns.
+- `gc_stress` (`assert_same_under_gc_stress`): a scope with many resources
+  and a 3-deep `SuppressedError` chain; `for (using ..)` allocating per
+  iteration; a generator suspended inside a scope, then `return()` with
+  allocating disposers; `await using` with allocation between awaits; a
+  `DisposableStack` with 1 000 `use` / `defer` / `adopt` entries, `move()`,
+  then `dispose()`; `disposeAsync()` with allocating async disposers.
+
+#### 7.10.7 Stages and tests
+
+test262: 408 rows are skipped by the feature (`language/statements/using`
+74, `await-using` 90, `for-of` 6, `for-await-of` 2, `SuppressedError` 22,
+`Symbol/dispose` + `asyncDispose` 2, the two iterator dispose methods 15,
+`DisposableStack` 93, `AsyncDisposableStack` 104); 3 also need
+`cross-realm` and stay skipped.
+
+| stage | scope | files | tests (written failing-first, not run locally; CI runs them) |
+|---|---|---|---|
+| **T2** language | §7.10.1 early errors; §7.10.2 lowering (`IrNode::DisposeMethod`, `IrNode::suppressed_error`, `__dispose_method`); `WellKnown::Dispose` / `AsyncDispose` and the `Symbol` statics; `SuppressedError` (§7.10.3); the two iterator dispose methods; `Helpers::disposal`, `Builtin::is_disposal` / `Entry::is_disposal`; modes `68..=70`; §7.9 symbol count 13 → 15 | `ir.rs`, `codegen/{early,stmt,scope,arity,generator}.rs`, `emit/{mod,sections,shake,realm,object}.rs`, new `emit/builtins/disposal.rs`, `emit/builtins/{mod,ctor,iterator,async_iter}.rs`, `DESIGN.md` | new `tests/resource_management.rs` (reverse order; `null` / `undefined`; each `TypeError` mode; getter read once; `this` of the call; break / continue / return / labelled exits; throw in body plus 1 and 2 throwing disposers → `SuppressedError` nesting; a later initializer throwing; `for (using ..)` per-iteration disposal before `IteratorClose`; `for (;;)` head; static block; generators: `return()` / `throw()` while suspended inside a scope, `yield` in body; async: `await using` tick counts — no await when unevaluated, one for `null`, the sync fallback, a rejected `@@asyncDispose`, `needs` / `awaited` with mixed declarators; async generator `return()`); `tests/early_errors.rs` (every §7.10.1 rule, the `for (using of ..)` forms parse); `tests/errors.rs` (`SuppressedError` ctor, key order, prototype); `tests/well_known.rs` (15 symbols); `tests/iterator_protocol.rs` / `tests/async_iteration.rs` (the dispose methods); `tests/shake.rs` / `tests/gate_soundness.rs` (`Symbol.dispose` found by a computed key with the shaken and full runtime); `gc_stress` per §7.10.6 |
+| **T3** stacks | `DisposableStack` / `AsyncDisposableStack` (§7.10.4) on the L1-allocated `CLASS_DISPOSABLE_STACK`; the `disposeAsync` state machine; modes `71` / `72`; the collector arm; `K` ≥ 1; `explicit-resource-management` out of `unsupported-features.txt`; §7.9 rows, §14 | `abi.rs`, `emit/builtins/disposal.rs`, `emit/{realm,gc,mod}.rs`, `codegen/mod.rs`, `tests/test262/unsupported-features.txt`, `DESIGN.md` | new `tests/disposable_stack.rs` (each method's checks in spec order, `ReferenceError` on a disposed stack, receiver `TypeError`s incl. a proxy and the other family, `move` from a subclass, `@@dispose` / `@@asyncDispose` identity, `@@toStringTag`, reverse order and `SuppressedError` from `dispose` / `disposeAsync`, `disposeAsync` tick counts and rejected promises, `Object.freeze` then `use`); `gc_stress` per §7.10.6 |
+
+T2 tests (written failing-first, not run locally): `tests/resource_management.rs`
+(the families above, `gc_stress` per §7.10.6), additions to
+`tests/early_errors.rs`, `tests/errors.rs`, `tests/well_known.rs`,
+`tests/iterator_protocol.rs`, `tests/async_iteration.rs`, `tests/shake.rs`
+and `tests/gate_soundness.rs`.
+
+Expected test262 delta: T2 `0` in CI (the feature still skips its rows),
+with about 200 of its 210 eligible rows passing once counted; T3 about
+`+390` (those plus about 190 of the 195 stack rows), and about 405 rows join
+the eligible total. Known failures: `cptn-value.js` and the two
+`*-not-allowed-at-top-level-of-eval.js` tests (`eval`), the two
+`*-invalid-assignment-next-expression-for.js` tests (a write to a `using`
+binding is a compile error, Q3), and every test with a `for (using ..; ;)`
+or `for (await using ..; ;)` head (swc 46 does not parse it, §13: about 8
+rows, e.g. `using-for-statement.js`,
+`initializer-disposed-at-end-of-forstatement.js`).
+
+#### 7.10.8 Open questions
+
+- **Q1** — the stack representation needs an L1-allocated `TYPE_OBJECT`
+  CLASS byte (§7.10.4). Default: one `CLASS_DISPOSABLE_STACK` for both
+  families, the async bit in `state`. If declined: ordinary objects with two
+  realm-owned private-symbol entries (brand + capability).
+- **Q2** — `await using` in a nested block of `main` (jsc's top-level
+  `await` extension; a script forbids it). Default: allowed wherever `main`
+  allows `await`; the outermost list still rejects both forms.
+- **Q3** — a write to a `using` binding is a compile error, as for `const`
+  (the spec throws `TypeError` at run time). Default: keep; changing it
+  belongs to a separate `const`-wide change.
+- **Q4** — the gate opens on any `dispose` / `asyncDispose` /
+  `disposeAsync` name, including unrelated user methods. Default: keep (sound
+  and cheap; those programs only get the disposal bodies).
 
 ---
 
@@ -4963,6 +5389,11 @@ Each item below is current behaviour of this tree.
   (§6.4).
 - An assignment to an unresolvable name evaluates its right-hand side before
   the `HasProperty` check throws the `ReferenceError`.
+- `using` / `await using` (§7.10): a `for (;;)` head declaration
+  (`for (using x = e; ;)`) is a parse error, since swc 46 has no such head;
+  a write to a `using` binding is a compile error (like `const`) rather than
+  a run-time `TypeError`; `DisposableStack` / `AsyncDisposableStack` do not
+  exist yet (stage T3).
 - `-p` completion values come from expression statements and `try`
   statements; `switch` and loops contribute none.
 - Runtime shaking (§4.2) gives up on any member access whose key is a
@@ -5231,6 +5662,10 @@ steps.
   BigInt kinds), `DataView`, `Math.f16round`, `Uint8Array` base64 / hex
   (phase 5b, done: §5.2, §6.2, §6.3, §7.9).
 - `Proxy` and `Reflect` (phase 5b, done; §6.11, stages P2a-P4).
+- Explicit resource management: `using` / `await using`, `SuppressedError`,
+  `Symbol.dispose` / `Symbol.asyncDispose`, the iterator dispose methods
+  (phase 5c, stage T2 done: §7.10); `DisposableStack` /
+  `AsyncDisposableStack` (stage T3, pending its CLASS byte).
 
 ### Phase 6 — Performance
 

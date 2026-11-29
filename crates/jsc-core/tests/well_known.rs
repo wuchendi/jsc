@@ -606,3 +606,29 @@ fn is_regexp_uses_regexp_matcher() {
     assert_string("'aXa'.replaceAll(/a/g, 'b')", "bXb");
     assert_number("[...'aXa'.matchAll(/a/g)].length", 2.0);
 }
+
+// --- Symbol.dispose / Symbol.asyncDispose (DESIGN.md §7.10.4) --------------------
+
+#[test]
+fn dispose_symbols_are_well_known() {
+    assert_string("Symbol.dispose.toString()", "Symbol(Symbol.dispose)");
+    assert_string("Symbol.asyncDispose.description", "Symbol.asyncDispose");
+    assert_string(
+        "const d = Object.getOwnPropertyDescriptor(Symbol, 'dispose'); \
+         '' + d.writable + d.enumerable + d.configurable",
+        "falsefalsefalse",
+    );
+    assert_string(
+        "const d = Object.getOwnPropertyDescriptor(Symbol, 'asyncDispose'); \
+         '' + d.writable + d.enumerable + d.configurable",
+        "falsefalsefalse",
+    );
+    assert_bool("Symbol.dispose !== Symbol.asyncDispose", true);
+    assert_bool("Symbol.for('Symbol.dispose') !== Symbol.dispose", true);
+    assert_bool("Symbol.keyFor(Symbol.dispose) === undefined", true);
+    // Well-known, so `CanBeHeldWeakly`.
+    assert_bool(
+        "new WeakSet().add(Symbol.asyncDispose) instanceof WeakSet",
+        true,
+    );
+}

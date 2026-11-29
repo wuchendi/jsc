@@ -212,6 +212,7 @@ pub(super) fn fragment(ctor: BuiltinCtor, k: u32) -> IrNode {
             conversion(&body, ctor, [ConvertOp::ToBoolean; 2], IrNode::Bool(false))
         }
         BuiltinCtor::Error(ErrorKind::AggregateError) => aggregate_error(&body),
+        BuiltinCtor::Error(ErrorKind::SuppressedError) => suppressed_error(&body),
         // The message is read after `GetPrototypeFromConstructor`.
         BuiltinCtor::Error(kind) => {
             let (body, capture) = Body::snapshotted(k, 1);
@@ -347,6 +348,83 @@ fn aggregate_error(body: &Body) -> IrNode {
                 IrNode::ArraySpread(vec![SpreadElem::Spread(IrNode::Local(errors))]),
             )],
         },
+    ])
+}
+
+/// `SuppressedError(error, suppressed, message)` (called or constructed,
+/// DESIGN.md §7.10.3): the arguments captured first (a spread call's past
+/// the `K` slots too), then `GetPrototypeFromConstructor`, then the
+/// `CLASS_ERROR` instance with own non-enumerable `message`
+/// (`ToString(message)`, only when not `undefined`), `error`, `suppressed`
+/// and `stack`, in that order. No `cause`.
+fn suppressed_error(body: &Body) -> IrNode {
+    let ctor = BuiltinCtor::Error(ErrorKind::SuppressedError);
+    let proto = body.temp(1);
+    let frame = Frame::new(body.k);
+    let (error, suppressed, message, msg) =
+        (frame.y64(0), frame.y64(1), frame.y64(2), frame.y64(3));
+    let capture = |local: u32, i: u32| IrNode::Assign {
+        local,
+        value: Box::new(body.arg(i)),
+    };
+    let name = ErrorKind::SuppressedError.name();
+    let instance = |message: Option<IrNode>, stack: IrNode| {
+        let message = message.map(|m| (PropKey::Hidden("message".into()), m));
+        IrNode::Object {
+            entries: message
+                .into_iter()
+                .chain([
+                    (PropKey::Hidden("error".into()), IrNode::Local(error)),
+                    (
+                        PropKey::Hidden("suppressed".into()),
+                        IrNode::Local(suppressed),
+                    ),
+                    (PropKey::Hidden("stack".into()), stack),
+                ])
+                .collect(),
+            proto: Some(Box::new(IrNode::Local(proto))),
+            class: abi::CLASS_ERROR,
+            reserve: 0,
+        }
+    };
+    let text = IrNode::Assign {
+        local: msg,
+        value: Box::new(IrNode::ConvertCall {
+            op: ConvertOp::ToString,
+            arg: Box::new(IrNode::Local(message)),
+            radix: None,
+        }),
+    };
+    let stack = ternary(
+        IrNode::Binary {
+            op: BinOp::Eq,
+            lhs: Box::new(IrNode::Local(msg)),
+            rhs: Box::new(IrNode::Str("".into())),
+        },
+        IrNode::Str(name.into()),
+        IrNode::Binary {
+            op: BinOp::Add,
+            lhs: Box::new(IrNode::Str(format!("{name}: ").into())),
+            rhs: Box::new(IrNode::Local(msg)),
+        },
+    );
+    IrNode::Seq(vec![
+        capture(error, 0),
+        capture(suppressed, 1),
+        capture(message, 2),
+        IrNode::Assign {
+            local: proto,
+            value: Box::new(body.proto(ctor)),
+        },
+        ternary(
+            IrNode::Binary {
+                op: BinOp::Eq,
+                lhs: Box::new(IrNode::Local(message)),
+                rhs: Box::new(IrNode::Undefined),
+            },
+            instance(None, IrNode::Str(name.into())),
+            instance(Some(text), stack),
+        ),
     ])
 }
 
