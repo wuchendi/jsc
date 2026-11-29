@@ -1827,10 +1827,18 @@ is open iff the IR has a regular expression literal (`IrNode::RegExp`),
 names `RegExp` (a `GlobalGet` / `GlobalSet` or an `IrNode::Str`), names
 `match`, `matchAll` or `search` (an `IrNode::Str`: a member or property key
 or a string — those `String.prototype` methods `RegExpCreate` a primitive
-argument, §7.9), holds the global object, or converts a member key that
-may be a string at run time (`shake.rs::dynamic_key`, the same test that
-leaves the module whole, §4.2: `"xa"[k]("a")` can reach `search`; a key
-that is never a string, such as `arr[0]` or `arr[i | 0]`, does not count);
+argument, §7.9), holds the global object, or meets any condition that
+leaves the module whole (§4.2), under which `search` is reachable by a name
+no body mentions: it converts a member key that may be a string at run time
+(`shake.rs::dynamic_key`: `"xa"[k]("a")`; a key that is never a string,
+such as `arr[0]` or `arr[i | 0]`, does not count), or it can keep a body
+that hands out a property chosen by a run-time key (`shake.rs::runtime_key`,
+an IR mirror of every `note_runtime_key` / `note_listed_values` site: it
+names `defineProperty`, `defineProperties`, `create`,
+`getOwnPropertyDescriptor(s)`, `__lookupGetter__` / `__lookupSetter__` or
+`stringify`; `get` while `%Reflect%` can be held; `parse` or `assign`, an
+inline `Object.values` / `entries`, `JSON.parse` or an object spread / rest
+while a proxy can be held);
 `replace` / `replaceAll` / `split` never create a `RegExp` and leave it
 closed. With it closed the `RegExp` builtin bodies and `String.prototype`'s
 `match` / `matchAll` / `search` are `unreachable` stubs
@@ -4835,15 +4843,9 @@ Each item below is current behaviour of this tree.
   variable or another non-literal, non-arithmetic expression, `a[i]` in a
   loop included, and on any use of `JSON.stringify`, `Object.create`,
   `Object.defineProperty` / `defineProperties` or descriptor reflection:
-  such a module carries the whole runtime. The member-key case also opens
-  the `RegExp` gate (§6.4), so it carries the regexp engine too. The
+  such a module carries the whole runtime. Each of these also opens the
+  `RegExp` gate (§6.4), so it carries the regexp engine too. The
   Unicode tables and the realm image are in every module.
-- The `RegExp` gate (§6.4) does not open on the run-time-key reflection
-  that leaves a module whole (`Object.getOwnPropertyDescriptor(s)`,
-  `Reflect.get` and the like with a computed key): a `String.prototype`
-  `match` / `matchAll` / `search` reached only that way, in a program that
-  never names them, `RegExp`, the global object or a computed member key,
-  is an `unreachable` stub and traps.
 - The call-stack guard (§6.6) counts user-function calls only. Recursion
   inside the runtime that depends on data depth (`JSON.parse` /
   `JSON.stringify` nesting, the console renderer, a chain of proxies whose

@@ -49,7 +49,7 @@ use wasmparser::{BinaryReader, FunctionBody, Operator};
 
 use super::realm::{self, Builtin, Entry, Intrinsic, Key, Value};
 use super::roots::{classify_is_numeric, never_string};
-use super::{Helpers, IMPORT_FUNC_COUNT, IrNode, PropKey, StrOffsets};
+use super::{Helpers, IMPORT_FUNC_COUNT, IrNode, ObjectBuiltinOp, PropKey, StrOffsets};
 use crate::ir::KEY_SECOND;
 
 /// What the emission of one body (or one family of bodies) used.
@@ -100,7 +100,8 @@ pub(super) fn note_intrinsic(intrinsic: Intrinsic) {
 }
 
 /// Record the conversion of the run-time value `key` to a property key,
-/// unless inside [`quiet`].
+/// unless inside [`quiet`]. Every call site is mirrored, at IR level, by
+/// [`dynamic_key`]: a new site must be added there too.
 pub(super) fn note_key(key: &IrNode) {
     if QUIET.get() == 0 && !constant_key(key) {
         USES.with_borrow_mut(|uses| uses.dynamic_key = true);
@@ -110,7 +111,8 @@ pub(super) fn note_key(key: &IrNode) {
 /// Record that the runtime body being emitted returns, or changes the
 /// attributes of, a property its caller picks by a run-time key: a
 /// descriptor read, a `defineProperty`, the property list of
-/// `JSON.stringify`.
+/// `JSON.stringify`. Every call site is mirrored, at IR level, by
+/// [`runtime_key`]: a new site must be added there too.
 pub(super) fn note_runtime_key() {
     USES.with_borrow_mut(|uses| uses.runtime_key = true);
 }
@@ -122,7 +124,8 @@ pub(super) fn note_runtime_key() {
 /// keys and no builtin is enumerable, but a proxy's `ownKeys` and
 /// `getOwnPropertyDescriptor` traps can list any key of its target as
 /// enumerable, whose value the `[[Get]]` then forwards: a use only while the
-/// program can hold a proxy (DESIGN.md §6.11).
+/// program can hold a proxy (DESIGN.md §6.11). Every call site is mirrored,
+/// at IR level, by [`runtime_key`]: a new site must be added there too.
 pub(super) fn note_listed_values(helpers: Helpers<'_>) {
     if helpers.proxies() {
         note_runtime_key();
@@ -161,6 +164,59 @@ pub(super) fn dynamic_key(node: &IrNode) -> bool {
         | IrNode::ObjectDelete { key, .. }
         | IrNode::ToPropertyKey(key) => !constant_key(key),
         IrNode::Object { entries: e, .. } | IrNode::DefineProps { entries: e, .. } => entries(e),
+        _ => false,
+    }
+}
+
+/// The realm keys of the builtins whose bodies call [`note_runtime_key`]
+/// whatever the gates: `Object.defineProperty`, `defineProperties` and
+/// `create` (both through `ObjectDefineProperties`),
+/// `getOwnPropertyDescriptor(s)`, `__lookupGetter__` / `__lookupSetter__`,
+/// and `JSON.stringify` (its builtin calls `__json_rep`).
+const RUNTIME_KEY_NAMES: [&str; 8] = [
+    "defineProperty",
+    "defineProperties",
+    "create",
+    "getOwnPropertyDescriptor",
+    "getOwnPropertyDescriptors",
+    "__lookupGetter__",
+    "__lookupSetter__",
+    "stringify",
+];
+
+/// The realm keys of the `Reflect` functions that call [`note_runtime_key`]
+/// (only while `%Reflect%` can be held: otherwise their bodies are stubs).
+const REFLECT_RUNTIME_KEY_NAMES: [&str; 3] = ["defineProperty", "get", "getOwnPropertyDescriptor"];
+
+/// The realm keys of the builtins that call [`note_listed_values`] (a use
+/// only while the program can hold a proxy): `JSON.parse`, `Object.assign`.
+const LISTED_VALUES_NAMES: [&str; 2] = ["parse", "assign"];
+
+/// Whether the user node `node` can keep a body that calls
+/// [`note_runtime_key`] or [`note_listed_values`], which leaves the program
+/// whole: it names the realm key of such a builtin (a member or property key
+/// or a string; a builtin of those reachable no other way, as no runtime
+/// body names one), or lowers to such code (`JSON.stringify`'s
+/// `__json_rep`; with proxies, the inline `Object.values` / `entries`,
+/// `CopyDataProperties`'s `__copy_data`, the inline `JSON.parse`). `reflect`
+/// and `proxies` are the program's `Reflect` and `Proxy` gates. A sound
+/// superset of the shaker's record: it ignores the constant-key-callee and
+/// unkept-builtin exemptions (design/regexp.md §3.8).
+pub(super) fn runtime_key(node: &IrNode, reflect: bool, proxies: bool) -> bool {
+    let named = |names: &[&str], s: &crate::ir::JsStr| names.iter().any(|name| s == *name);
+    match node {
+        IrNode::Str(s) => {
+            named(&RUNTIME_KEY_NAMES, s)
+                || (reflect && named(&REFLECT_RUNTIME_KEY_NAMES, s))
+                || (proxies && named(&LISTED_VALUES_NAMES, s))
+        }
+        IrNode::JsonStringify { .. } => true,
+        IrNode::ObjectBuiltin {
+            op: ObjectBuiltinOp::Values | ObjectBuiltinOp::Entries,
+            ..
+        }
+        | IrNode::CopyDataProperties { .. }
+        | IrNode::JsonParse { .. } => proxies,
         _ => false,
     }
 }
