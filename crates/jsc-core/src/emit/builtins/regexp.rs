@@ -107,6 +107,41 @@ fn is_regexp(function: &mut impl Sink, local: u32) {
     emit_is_wrapper(function, local, abi::CLASS_REGEXP);
 }
 
+/// `IsRegExp` (§7.2.8, design/regexp.md §6.2) of the object in i64 `v`:
+/// push i32 `1` when `Get(v, @@match)` (left in i64 `m`) is truthy, or,
+/// when it is `undefined`, when `v` has `[[RegExpMatcher]]` (a
+/// `CLASS_REGEXP` object). A throw returns. The `RegExp` constructor and the
+/// `String.prototype` methods (`includes` / `startsWith` / `endsWith`
+/// refusal, `matchAll` / `replaceAll` flags check) share it.
+pub(super) fn emit_is_regexp(
+    function: &mut FnBuilder<'_>,
+    frame: Frame,
+    v: u32,
+    m: u32,
+    strings: &StrOffsets,
+    helpers: Helpers<'_>,
+) {
+    wasm!(function;
+        LocalGet(v), I32Const(realm::symbol_addr(WellKnown::Match, helpers)),
+        Call(helpers.symbol_get()), LocalSet(m),
+    );
+    return_if_pending(function);
+    wasm!(function;
+        LocalGet(m), I64Const(UNDEFINED_BITS), I64Eq,
+        If(BlockType::Result(ValType::I32)),
+    );
+    is_regexp(function, v);
+    wasm!(function; Else);
+    emit_cond(
+        &IrNode::Local(m),
+        function,
+        frame.scratch(),
+        strings,
+        helpers,
+    );
+    wasm!(function; End);
+}
+
 /// `__prop_throw(recv, key, mode)` with the static string `key`, then return
 /// `undefined`.
 pub(super) fn throw_keyed(
@@ -778,28 +813,10 @@ fn emit_ctor(
     wasm!(function; LocalSet(flags), I32Const(0), LocalSet(is_rx));
     // patternIsRegExp = IsRegExp(pattern).
     emit_is_object(function, pattern);
-    wasm!(function;
-        If(BlockType::Empty),
-        LocalGet(pattern), I32Const(realm::symbol_addr(WellKnown::Match, helpers)),
-        Call(helpers.symbol_get()), LocalSet(m),
-    );
-    return_if_pending(function);
-    wasm!(function;
-        LocalGet(m), I64Const(UNDEFINED_BITS), I64Eq,
-        If(BlockType::Empty),
-    );
-    is_regexp(function, pattern);
-    wasm!(function; LocalSet(is_rx), Else);
-    emit_cond(
-        &IrNode::Local(m),
-        function,
-        frame.scratch(),
-        strings,
-        helpers,
-    );
+    wasm!(function; If(BlockType::Empty));
+    emit_is_regexp(function, frame, pattern, m, strings, helpers);
     wasm!(function;
         LocalSet(is_rx),
-        End,
         End,
         // A call: newTarget is %RegExp%; `RegExp(re)` may return `re` itself.
         LocalGet(constructing), I32Eqz,

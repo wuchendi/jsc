@@ -23,8 +23,9 @@ enum Coerce {
     Number,
 }
 
-/// The coercions of `op`'s first two arguments (`concat`, `matchAll`,
-/// `replace` and `replaceAll` coerce in their own bodies).
+/// The coercions of `op`'s first two arguments (`concat`, `match`,
+/// `matchAll`, `search`, `replace` and `replaceAll` coerce in their own
+/// bodies).
 fn coercions(op: StringOp) -> [Coerce; 2] {
     match op {
         StringOp::IndexOf
@@ -44,7 +45,7 @@ fn coercions(op: StringOp) -> [Coerce; 2] {
         | StringOp::PadEnd => [Coerce::Number, Coerce::None],
         StringOp::Split => [Coerce::OptString, Coerce::Number],
         StringOp::LocaleCompare => [Coerce::String, Coerce::None],
-        StringOp::Normalize | StringOp::Search | StringOp::Match => {
+        StringOp::Normalize => {
             [Coerce::OptString, Coerce::None]
         }
         StringOp::ToUpperCase
@@ -55,6 +56,8 @@ fn coercions(op: StringOp) -> [Coerce; 2] {
         | StringOp::TrimStart
         | StringOp::TrimEnd
         | StringOp::Concat
+        | StringOp::Search
+        | StringOp::Match
         | StringOp::MatchAll
         | StringOp::Replace
         | StringOp::ReplaceAll
@@ -202,20 +205,13 @@ const NOT_STRING_VALUE_OF: CalleeErrorText<'static> = [
     "TypeError: String.prototype.valueOf requires that 'this' be a String",
 ];
 
-/// The `TypeError` of `search` / `match` with a pattern holding `RegExp` syntax.
-const SEARCH_REGEXP: CalleeErrorText<'static> = [
-    "String.prototype.search does not support RegExp patterns yet",
-    "TypeError: String.prototype.search does not support RegExp patterns yet",
-];
-const MATCH_REGEXP: CalleeErrorText<'static> = [
-    "String.prototype.match does not support RegExp patterns yet",
-    "TypeError: String.prototype.match does not support RegExp patterns yet",
-];
-
-/// The `TypeError` of `matchAll`, whose result is a `RegExp` string iterator.
-const MATCH_ALL_REGEXP: CalleeErrorText<'static> = [
-    "String.prototype.matchAll needs RegExp, which is not supported yet",
-    "TypeError: String.prototype.matchAll needs RegExp, which is not supported yet",
+/// The `TypeError` of `match` / `matchAll` / `search` with a primitive
+/// argument in a program whose `RegExp` gate is closed (design/regexp.md
+/// §3.8): the method was reached by a run-time key, so no `RegExp` code was
+/// emitted for the `RegExpCreate` it needs.
+const REGEXP_UNREACHABLE: CalleeErrorText<'static> = [
+    "RegExp is not available: this program never names RegExp, match, matchAll or search",
+    "TypeError: RegExp is not available: this program never names RegExp, match, matchAll or search",
 ];
 
 /// The `TypeError` of `includes` / `startsWith` / `endsWith` with an
@@ -302,9 +298,6 @@ const STRING_LENGTH: [&str; 2] = ["Invalid string length", "RangeError: Invalid 
 /// units (`2^29 - 24`, as V8).
 pub(in crate::emit) const MAX_STRING_LENGTH: f64 = 536_870_888.0;
 
-/// The own keys of a `match` result besides its element.
-const MATCH_KEYS: [&str; 3] = ["index", "input", "groups"];
-
 /// `StrWhiteSpaceChar` (`WhiteSpace` ∪ `LineTerminator`) as inclusive
 /// code-unit ranges: the set `trim` / `trimStart` / `trimEnd` strip.
 const WHITESPACE: [(i32, i32); 10] = [
@@ -320,19 +313,13 @@ const WHITESPACE: [(i32, i32); 10] = [
     (0xFEFF, 0xFEFF),
 ];
 
-/// The units of `RegExp` pattern syntax: a `search` / `match` string pattern
-/// holding one needs the absent `RegExp`; one without matches its own text.
-const REGEXP_SYNTAX: &[u8] = b"\\^$.*+?()[]{}|";
-
 /// The static strings of this family.
 pub(super) fn strings() -> impl Iterator<Item = &'static str> {
     OPS.into_iter()
         .flat_map(nullish_text)
         .chain(NOT_STRING_TO_STRING)
         .chain(NOT_STRING_VALUE_OF)
-        .chain(SEARCH_REGEXP)
-        .chain(MATCH_REGEXP)
-        .chain(MATCH_ALL_REGEXP)
+        .chain(REGEXP_UNREACHABLE)
         .chain(REGEXP_INCLUDES)
         .chain(REGEXP_STARTS_WITH)
         .chain(REGEXP_ENDS_WITH)
@@ -345,7 +332,6 @@ pub(super) fn strings() -> impl Iterator<Item = &'static str> {
         .chain(NULLISH_TO_OBJECT)
         .chain(REPEAT_COUNT)
         .chain(STRING_LENGTH)
-        .chain(MATCH_KEYS)
         .chain(["", " ", "raw"])
 }
 
@@ -379,8 +365,9 @@ pub(super) fn emit_this_value(
 /// The generic `String.prototype.<op>(a0, a1)`: `ToString(this)` (a
 /// `null`/`undefined` receiver throws), the argument coercions of
 /// [`coercions`] in [`coercion_order`], `repeat`'s count check, then the
-/// code-unit body ([`emit_units`]); `match` builds its result array.
-/// `concat`, `matchAll`, `replace` and `replaceAll` continue in their own bodies after the receiver. Before
+/// code-unit body ([`emit_units`]). `concat`, `match`, `matchAll`,
+/// `search`, `replace` and `replaceAll` continue in their own bodies after
+/// the receiver. Before
 /// `ToString(this)`, an object first argument of `match` / `matchAll` /
 /// `replace` / `replaceAll` / `search` / `split` with the method's
 /// well-known symbol is called instead ([`emit_dispatch`]); after it,
@@ -393,7 +380,7 @@ pub(super) fn emit_method(
     helpers: Helpers<'_>,
 ) {
     let frame = frame.snapshot(function, method_arg_reads(op));
-    let (s, a0, a1, r) = (frame.i64(0), frame.i64(1), frame.i64(2), frame.i64(3));
+    let (s, a0, a1) = (frame.i64(0), frame.i64(1), frame.i64(2));
     let count = frame.f64(0);
     if op == StringOp::Concat {
         // The spread argument array, before `ToString(this)` can republish it.
@@ -402,8 +389,8 @@ pub(super) fn emit_method(
     emit_receiver(op, function, frame, strings, helpers);
     match op {
         StringOp::Concat => return emit_concat(function, frame, s, helpers),
-        StringOp::MatchAll => {
-            return throw_type_error(function, frame, MATCH_ALL_REGEXP, strings, helpers);
+        StringOp::Match | StringOp::MatchAll | StringOp::Search => {
+            return emit_create_invoke(op, function, frame, strings, helpers);
         }
         StringOp::Replace | StringOp::ReplaceAll => {
             return emit_replace(op, function, frame, strings, helpers);
@@ -466,12 +453,6 @@ pub(super) fn emit_method(
         throw_range_error(function, frame, STRING_LENGTH, None, strings, helpers);
         wasm!(function; End, End);
     }
-    if matches!(op, StringOp::Search | StringOp::Match) {
-        // `RegExpCreate(undefined)` is the empty pattern.
-        wasm!(function; LocalGet(a0), I64Const(UNDEFINED_BITS), I64Eq, If(BlockType::Empty));
-        push_str(function, strings, "");
-        wasm!(function; LocalSet(a0), End);
-    }
     if let Some(upper) = case_upper(op) {
         emit_case_map(upper, function, frame, strings, helpers);
         return;
@@ -488,10 +469,6 @@ pub(super) fn emit_method(
         return;
     }
     emit_units(op, function, frame, strings, helpers);
-    if op == StringOp::Match {
-        wasm!(function; LocalSet(r));
-        emit_match_result(function, frame, s, a0, r, strings, helpers);
-    }
 }
 
 /// The receiver of [`emit_method`] into i64 temp 0: `this`, a
@@ -680,31 +657,6 @@ fn not_callable_text(symbol: WellKnown) -> CalleeErrorText<'static> {
     }
 }
 
-/// Push i32 `1` when `IsRegExp` of the object in i64 `v`:
-/// `ToBoolean(Get(v, @@match))` (no object has `[[RegExpMatcher]]`); the
-/// `@@match` value is left in i64 `m`. A throw returns.
-fn emit_is_regexp(
-    function: &mut FnBuilder<'_>,
-    frame: Frame,
-    v: u32,
-    m: u32,
-    strings: &StrOffsets,
-    helpers: Helpers<'_>,
-) {
-    wasm!(function;
-        LocalGet(v), I32Const(realm::symbol_addr(WellKnown::Match, helpers)),
-        Call(helpers.symbol_get()), LocalSet(m),
-    );
-    return_if_pending(function);
-    let truthy = IrNode::ConvertCall {
-        op: ConvertOp::ToBoolean,
-        arg: Box::new(IrNode::Local(m)),
-        radix: None,
-    };
-    emit_node(&truthy, function, frame.scratch(), strings, helpers);
-    wasm!(function; I64Const(TRUE_BITS), I64Eq);
-}
-
 /// `includes` / `startsWith` / `endsWith`: an object first argument that
 /// `IsRegExp` throws `text`.
 fn emit_refuse_regexp(
@@ -719,7 +671,7 @@ fn emit_refuse_regexp(
     wasm!(function; LocalSet(a0));
     emit_is_object(function, a0);
     wasm!(function; If(BlockType::Empty));
-    emit_is_regexp(function, frame, a0, m, strings, helpers);
+    super::regexp::emit_is_regexp(function, frame, a0, m, strings, helpers);
     wasm!(function; If(BlockType::Empty));
     throw_type_error(function, frame, text, strings, helpers);
     wasm!(function; End, End);
@@ -755,7 +707,7 @@ fn emit_dispatch(
         let locals = i32_locals(frame);
         let (fv, g) = (Str::at(frame, &locals, 0), Str::at(frame, &locals, 3));
         let [from, at, j, ok] = [locals[9], locals[10], locals[11], locals[12]];
-        emit_is_regexp(function, frame, a0, m, strings, helpers);
+        super::regexp::emit_is_regexp(function, frame, a0, m, strings, helpers);
         wasm!(function;
             If(BlockType::Empty),
             LocalGet(a0), I32Const(static_key(strings, FLAGS_KEY)), Call(helpers.get),
@@ -806,6 +758,61 @@ fn emit_dispatch(
     wasm!(function; Return, End, End);
 }
 
+/// `match` / `matchAll` / `search` past [`emit_dispatch`] (a primitive or
+/// `undefined` first argument) over `S` = the string in i64 temp 0
+/// (§22.1.3.13, .14, .21): `rx = RegExpCreate(regexp, undefined)` (`"g"`
+/// for `matchAll`; `undefined` is the empty pattern) — a pattern or flags
+/// `SyntaxError` stays pending — then `Invoke(rx, symbol, «S»)`: the
+/// `Get` of the method on the fresh `RegExp` is observable, so a patched
+/// `%RegExp.prototype%` method is called. With the `RegExp` gate closed
+/// the method was reached by a run-time key and throws
+/// [`REGEXP_UNREACHABLE`].
+fn emit_create_invoke(
+    op: StringOp,
+    function: &mut FnBuilder<'_>,
+    frame: Frame,
+    strings: &StrOffsets,
+    helpers: Helpers<'_>,
+) {
+    if !helpers.regexp() {
+        throw_type_error(function, frame, REGEXP_UNREACHABLE, strings, helpers);
+        return;
+    }
+    let (s, a0, rx, m) = (frame.i64(0), frame.i64(1), frame.i64(2), frame.i64(3));
+    let symbol = if op == StringOp::Search {
+        WellKnown::Search
+    } else if op == StringOp::MatchAll {
+        WellKnown::MatchAll
+    } else {
+        WellKnown::Match
+    };
+    frame.arg(function, 0);
+    wasm!(function;
+        LocalSet(a0),
+        I64Const(intrinsic_bits(Intrinsic::RegExpPrototype, helpers)), Call(helpers.rx_alloc()),
+        LocalSet(rx),
+    );
+    return_if_pending(function);
+    wasm!(function; LocalGet(rx), LocalGet(a0));
+    if op == StringOp::MatchAll {
+        push_str(function, strings, GLOBAL_FLAG);
+    } else {
+        wasm!(function; I64Const(UNDEFINED_BITS));
+    }
+    wasm!(function; Call(helpers.rx_init()), LocalSet(rx));
+    return_if_pending(function);
+    wasm!(function;
+        LocalGet(rx), I32Const(realm::symbol_addr(symbol, helpers)), Call(helpers.symbol_get()),
+        LocalSet(m),
+    );
+    return_if_pending(function);
+    emit_is_function(function, m, helpers);
+    wasm!(function; I32Eqz, If(BlockType::Empty));
+    throw_type_error(function, frame, not_callable_text(symbol), strings, helpers);
+    wasm!(function; End);
+    push_call(function, frame, m, rx, &[CallArg::Val(s)], helpers);
+}
+
 /// Throw a `RangeError` with `text` (`[message, stack]`), followed by the
 /// jsval in i64 local `value` when given.
 fn throw_range_error(
@@ -826,39 +833,6 @@ fn throw_range_error(
     };
     let error = IrNode::error_object(ErrorKind::RangeError, Some(part(text[0])), part(text[1]));
     emit_throw_error(&error, function, frame.scratch(), strings, helpers);
-}
-
-/// The `match` result of the `RegExp`-free pattern in `p` at the index in `r`
-/// over the string in `s`: `null` for `-1`, else `[p]` with the own data
-/// properties `index`, `input` and `groups` (`undefined`).
-fn emit_match_result(
-    function: &mut FnBuilder<'_>,
-    frame: Frame,
-    s: u32,
-    p: u32,
-    r: u32,
-    strings: &StrOffsets,
-    helpers: Helpers<'_>,
-) {
-    let result = frame.x64(0);
-    wasm!(function;
-        LocalGet(r), I64Const((-1.0f64).to_bits().cast_signed()), I64Eq,
-        If(BlockType::Empty), I64Const(NULL_BITS), Return, End,
-    );
-    let array = IrNode::Array(vec![IrNode::Local(p)]);
-    emit_node(&array, function, frame.scratch(), strings, helpers);
-    wasm!(function; LocalSet(result));
-    for (key, value) in MATCH_KEYS.into_iter().zip([r, s]) {
-        wasm!(function;
-            LocalGet(result), I32WrapI64, I32Const(static_key(strings, key)), LocalGet(value),
-            I32Const(abi::ATTRS_DEFAULT.cast_signed()), Call(helpers.define),
-        );
-    }
-    wasm!(function;
-        LocalGet(result), I32WrapI64, I32Const(static_key(strings, MATCH_KEYS[2])),
-        I64Const(UNDEFINED_BITS), I32Const(abi::ATTRS_DEFAULT.cast_signed()), Call(helpers.define),
-        LocalGet(result),
-    );
 }
 
 /// Append the string in i64 `v` to the string in i64 `acc`.
@@ -1287,9 +1261,7 @@ fn emit_units(
         | StringOp::Includes
         | StringOp::StartsWith
         | StringOp::EndsWith
-        | StringOp::LastIndexOf
-        | StringOp::Search
-        | StringOp::Match => emit_search(op, function, frame, strings, helpers),
+        | StringOp::LastIndexOf => emit_search(op, function, frame),
         StringOp::Split => emit_split(function, frame, helpers),
         StringOp::IsWellFormed | StringOp::ToWellFormed => {
             emit_well_formed(op, function, frame, helpers);
@@ -1594,15 +1566,8 @@ fn emit_pad(
 /// or `undefined` in i64 temp 2): `indexOf` / `includes` from the clamped
 /// position (default `0`); `startsWith` at it; `endsWith` ending at it
 /// (default the length); `lastIndexOf` at or before it (`NaN` and the
-/// default: the end); `search` / `match` from `0` after the `RegExp`-syntax
-/// check.
-fn emit_search(
-    op: StringOp,
-    function: &mut FnBuilder<'_>,
-    frame: Frame,
-    strings: &StrOffsets,
-    helpers: Helpers<'_>,
-) {
+/// default: the end).
+fn emit_search(op: StringOp, function: &mut FnBuilder<'_>, frame: Frame) {
     let locals = i32_locals(frame);
     let s = Str::at(frame, &locals, 0);
     let t = Str::at(frame, &locals, 3);
@@ -1611,27 +1576,6 @@ fn emit_search(
     let a1 = frame.i64(2);
     t.open(function, frame.i64(1));
     match op {
-        StringOp::Search | StringOp::Match => {
-            let text = if op == StringOp::Search {
-                SEARCH_REGEXP
-            } else {
-                MATCH_REGEXP
-            };
-            wasm!(function; I32Const(0), LocalSet(k));
-            count_loop(function, k, t.n, |function| {
-                t.unit_at(function, k);
-                wasm!(function; LocalSet(c));
-                emit_unit_in(
-                    function,
-                    c,
-                    REGEXP_SYNTAX.iter().map(|&b| (b.into(), b.into())),
-                );
-                wasm!(function; If(BlockType::Empty));
-                throw_type_error(function, frame, text, strings, helpers);
-                wasm!(function; End);
-            });
-            wasm!(function; I32Const(0), LocalSet(k));
-        }
         StringOp::EndsWith => {
             emit_int(function, a1, |f| wasm!(f; LocalGet(s.n)), k);
             emit_clamp(function, k, s.n);

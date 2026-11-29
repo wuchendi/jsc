@@ -1486,14 +1486,19 @@ fn program_has_proxies(program: &IrProgram) -> bool {
 
 /// Whether the program can create a `RegExp` (design/regexp.md §3.8): it has
 /// a regular expression literal, names `RegExp` as a global, a member or
-/// property key or a string literal, or it [`holds_global`] (which can find
-/// `RegExp` by a run-time key). When not, the `RegExp` builtins are stubs,
+/// property key or a string literal, names `match` / `matchAll` / `search`
+/// as a member or property key or a string literal (`String.prototype`'s
+/// methods `RegExpCreate` a primitive argument), or it [`holds_global`]
+/// (which can find `RegExp` by a run-time key). When not, the `RegExp`
+/// builtins are stubs,
 /// the collector and renderer carry no `CLASS_REGEXP` arm and none of the
 /// engine's static strings is interned.
 fn program_has_regexp(program: &IrProgram) -> bool {
     program_any(program, |n| match n {
         IrNode::RegExp { .. } => true,
-        IrNode::Str(s) => s == "RegExp",
+        IrNode::Str(s) => ["RegExp", "match", "matchAll", "search"]
+            .iter()
+            .any(|&k| s == k),
         IrNode::GlobalGet { global, .. } | IrNode::GlobalSet { global, .. }
             if global.name == "RegExp" =>
         {
