@@ -659,11 +659,17 @@ fn programs_without_regexp_drop_the_engine() {
     same("new RegExp('a', 'g').flags", "g");
     same("String(globalThis.RegExp('x+', 'y'))", "/x+/y");
     // Naming a `test` / `exec` method elsewhere keeps no `RegExp` body: the
-    // holder rule keys them on `%RegExp.prototype%` being held.
-    let methods = "const o = { test() { return 1 }, exec() { return 2 } }; \
-                   console.log(o.test() + o.exec(), globalThis.x)";
+    // holder rule keys them on `%RegExp.prototype%` being held. The calls go
+    // through a parameter so they stay dynamic; the program must not name
+    // `globalThis`, which holds the global object and so opens the gate.
+    let methods = "function call(p) { return p.test() + p.exec() } \
+                   console.log(call({ test() { return 1 }, exec() { return 2 } }))";
+    let held_wasm = compile_with(methods, options(false)).expect("compiles");
+    for text in engine_texts {
+        assert!(!carries(&held_wasm, text), "`{methods}` carries `{text}`");
+    }
     let (held, named) = (
-        size(methods, false),
+        held_wasm.len(),
         size(&format!("{methods}; console.log(typeof RegExp)"), false),
     );
     assert!(
