@@ -424,7 +424,7 @@ pub(super) fn emit_includes(
 ) {
     let (o, search, next, saved) = (frame.i64(0), frame.i64(1), frame.i64(2), frame.i64(3));
     let (skip, r, v) = (frame.y64(0), frame.y64(1), frame.y64(2));
-    let (to_skip, skipped) = (frame.f64(0), frame.f64(1));
+    let (to_skip, skipped) = (frame.yf64(0), frame.yf64(1));
     this_object(function, frame, o, 6, strings, helpers);
     frame.arg(function, 0);
     wasm!(function; LocalSet(search));
