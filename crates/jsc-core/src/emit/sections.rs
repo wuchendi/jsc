@@ -1621,7 +1621,8 @@ fn program_has_accessors(program: &IrProgram) -> bool {
         IrNode::GlobalGet { global, .. } | IrNode::GlobalSet { global, .. } => {
             global.name == "Iterator" || BINARY_NAMES.contains(&global.name.as_str())
         }
-        IrNode::Str(s) => [
+        IrNode::Str(s) => {
+            [
             "caller",
             "arguments",
             "size",
@@ -1640,7 +1641,11 @@ fn program_has_accessors(program: &IrProgram) -> bool {
         ]
         .iter()
         .chain(&BINARY_NAMES)
-        .any(|name| s == name),
+        .any(|name| s == name)
+            // A set method reads `size` (the `%Set.prototype%` / `%Map.prototype%`
+            // getter, a user getter) off its argument (DESIGN.md §6.4).
+            || realm::SetMethodOp::ALL.iter().any(|op| s == op.name())
+        }
         IrNode::Index { index: key, .. }
         | IrNode::IndexSet { index: key, .. }
         | IrNode::IndexOpSet { index: key, .. }
