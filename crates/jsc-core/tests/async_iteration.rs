@@ -412,3 +412,44 @@ fn from_async_constructs_a_subclass() {
         "true 1 1\n",
     );
 }
+
+// --- %AsyncIteratorPrototype%[@@asyncDispose] (DESIGN.md §7.10.4) ---------------
+
+#[test]
+fn async_iterator_prototype_async_dispose() {
+    assert_output(
+        "async function* ag() {}
+         const AIP = Object.getPrototypeOf(Object.getPrototypeOf(ag.prototype));
+         const f = AIP[Symbol.asyncDispose];
+         console.log(typeof f, f.length, f.name);
+         const it = Object.create(AIP);
+         let args = -1;
+         it.return = async function () { args = arguments.length; return 'x'; };
+         const p = it[Symbol.asyncDispose]();
+         console.log(p instanceof Promise);
+         p.then(v => console.log('fulfilled', v, args));",
+        "function 0 [Symbol.asyncDispose]\ntrue\nfulfilled undefined 0\n",
+    );
+    assert_output(
+        "async function* ag() {}
+         const AIP = Object.getPrototypeOf(Object.getPrototypeOf(ag.prototype));
+         const f = AIP[Symbol.asyncDispose];
+         f.call({}).then(v => console.log('none', v));
+         f.call({ return() { throw new Error('sync'); } }).catch(e => console.log('threw', e.message));
+         f.call({ return() { return Promise.reject(new Error('rej')); } }).catch(e => console.log('rejected', e.message));
+         f.call({ get return() { throw new Error('getter'); } }).catch(e => console.log('getter', e.message));
+         f.call({ return: 1 }).catch(e => console.log(e instanceof TypeError));",
+        "none undefined\nthrew sync\ngetter getter\ntrue\nrejected rej\n",
+    );
+}
+
+#[test]
+fn await_using_an_async_generator_returns_it() {
+    assert_output(
+        "const log = [];
+         async function* ag() { try { yield 1; yield 2; } finally { log.push('fin'); } }
+         async function main() { { await using it = ag(); log.push((await it.next()).value); } log.push('after'); }
+         main().then(() => console.log(log.join()));",
+        "1,fin,after\n",
+    );
+}

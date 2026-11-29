@@ -29,6 +29,7 @@ mod ctor;
 mod data_view;
 mod date;
 mod date_parse;
+mod disposal;
 mod error;
 mod function;
 mod generator;
@@ -60,6 +61,7 @@ pub(super) use async_iter::{
     emit_async_iterator_complete, emit_async_iterator_next, emit_async_iterator_return,
     emit_iterator_result_check, emit_open_async_iterator,
 };
+pub(super) use disposal::{emit_dispose_method, strings as disposal_strings};
 pub(super) use iter::{
     CloseMode, ST_ARRAY, ST_GEN, ST_STRING, emit_get_iterator, emit_iter_classify,
     emit_iterator_close, emit_iterator_step, emit_iterator_value, emit_open_iterator,
@@ -417,7 +419,9 @@ pub(super) fn emit_builtin(
 /// builtin ([`Builtin::is_bigint`]) while the `bigints` gate is closed
 /// (DESIGN.md §6.10.9), a `RegExp` builtin or `String.prototype.match` /
 /// `matchAll` / `search` (which `RegExpCreate`) while the `RegExp` gate is
-/// closed (design/regexp.md §3.8). Its body is then an `unreachable` stub
+/// closed (design/regexp.md §3.8), a disposal builtin
+/// ([`Builtin::is_disposal`]) while the disposal gate is closed (DESIGN.md
+/// §7.10.5). Its body is then an `unreachable` stub
 /// that records no shake uses, so a name-only registry match (`"get"`,
 /// `"set"`, `"apply"`, ...) keeps nothing behind it.
 fn gated_off(builtin: Builtin, helpers: Helpers<'_>) -> bool {
@@ -426,6 +430,7 @@ fn gated_off(builtin: Builtin, helpers: Helpers<'_>) -> bool {
         Builtin::Reflect(_) => !helpers.reflect(),
         _ if builtin.is_bigint() => !helpers.bigints(),
         _ if builtin.is_regexp() => !helpers.regexp(),
+        _ if builtin.is_disposal() => !helpers.disposal(),
         Builtin::StringMethod(StringOp::Match | StringOp::MatchAll | StringOp::Search) => {
             !helpers.regexp()
         }
@@ -539,8 +544,8 @@ fn emit_builtin_body(
         | Builtin::IsArray
         | Builtin::DateNow => emit_fragment(builtin, f, frame, strings, helpers),
         // `WeakOp`, `WeakCell`, `ArrayBuffer`, `DataView`, `TypedArray`, `Proxy`,
-        // `Reflect`, `Base64`, `Uri`, `SetMethod`, `Error.prototype.toString`,
-        // `Error.isError`.
+        // `Reflect`, `Base64`, `RegExp`, `Disposal`, `Uri`, `SetMethod`,
+        // `Error.prototype.toString`, `Error.isError`.
         _ => emit_handle_family(builtin, f, frame, strings, helpers),
     }
 }
@@ -574,6 +579,7 @@ fn emit_handle_family(
         Builtin::RegExp(op) => regexp::emit(op, f, frame, strings, helpers),
         Builtin::Uri(op) => uri::emit(op, f, frame, strings, helpers),
         Builtin::SetMethod(op) => set_methods::emit(op, f, frame, strings, helpers),
+        Builtin::Disposal(op) => disposal::emit(op, f, frame, strings, helpers),
         _ => weak::emit(builtin, f, frame, strings, helpers),
     }
 }

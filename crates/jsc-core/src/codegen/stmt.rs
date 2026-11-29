@@ -41,6 +41,9 @@ impl LowerCtx<'_> {
             // `let`/`const`/`var` declarations. An uninitialized `let x;` binds
             // `undefined` (a `const` with no initializer is a parser error).
             Stmt::Decl(Decl::Var(var_decl)) => self.lower_var_decl(var_decl, out),
+            // `using` / `await using` (DESIGN.md §7.10.2): its statement list
+            // is a using scope (`lower_stmts`).
+            Stmt::Decl(Decl::Using(using_decl)) => self.lower_using_decl(using_decl, out),
             // A nested `function foo(){ .. }` declaration reached outside a
             // hoisting statement list (see `lower_stmts`) lowers in place to a
             // first-class function value bound to `foo` in the current scope.
@@ -152,16 +155,22 @@ impl LowerCtx<'_> {
     /// TDZ-checked.
     ///
     /// A generator (`env_backed`) frame keeps the in-order lowering.
+    ///
+    /// A list holding a `using` / `await using` declaration is a using scope
+    /// (DESIGN.md §7.10.2): all of it lowers inside the scope's `try`.
     pub(super) fn lower_stmts(
         &mut self,
         stmts: &[Stmt],
         out: &mut Vec<IrStmt>,
     ) -> anyhow::Result<()> {
-        let start = out.len();
-        let lexical = self.predeclare_lexical(stmts, out);
-        let result = self.lower_stmts_hoisting(stmts, &lexical, out);
-        self.settle_lexical(&lexical, out, start);
-        result
+        let awaits = using::using_declarators(stmts);
+        self.using_scope(&awaits, out, |this, out| {
+            let start = out.len();
+            let lexical = this.predeclare_lexical(stmts, out);
+            let result = this.lower_stmts_hoisting(stmts, &lexical, out);
+            this.settle_lexical(&lexical, out, start);
+            result
+        })
     }
 
     /// [`Self::lower_stmts`] once the list's lexical bindings (ids `lexical`)
@@ -2151,8 +2160,10 @@ impl LowerCtx<'_> {
     ///
     /// The head is a `const`/`let` identifier or destructuring binding (a
     /// duplicate name is a spanned error), a `var` head assigning its hoisted
-    /// binding(s), or an assignment target (`x`, `o.x`, `[o.a, b]`) written each
-    /// iteration; several declarators or a `using` head is a spanned error.
+    /// binding(s), an assignment target (`x`, `o.x`, `[o.a, b]`) written each
+    /// iteration, or a `using` / `await using` identifier whose iteration is a
+    /// using scope (DESIGN.md §7.10.2); several declarators are a spanned
+    /// error.
     fn lower_for_of(
         &mut self,
         for_of: &swc_ecma_ast::ForOfStmt,
@@ -2182,9 +2193,27 @@ impl LowerCtx<'_> {
             self.breakable_inc();
             self.loopable_inc();
             let mut body = Vec::new();
-            let bound = self
-                .bind_for_of_target(target, IrNode::IteratorValue(rec.clone()), &mut body)
-                .and_then(|()| self.lower_for_of_body(&for_of.body, &mut body));
+            let value = IrNode::IteratorValue(rec.clone());
+            let bound = if let ForOfTarget::Using(local, is_await) = target {
+                // `for (using x of it) S`: each iteration is a using scope
+                // adding `x` first (DESIGN.md §7.10.2), so a throw of the add
+                // closes the iterator and the disposal ends the iteration.
+                self.using_scope(&[is_await], &mut body, |this, body| {
+                    this.add_resource(
+                        value,
+                        is_await,
+                        |this, value, body| {
+                            this.push_binding(local, value, body);
+                            Ok(())
+                        },
+                        body,
+                    )?;
+                    this.lower_for_of_body(&for_of.body, body)
+                })
+            } else {
+                self.bind_for_of_target(target, value, &mut body)
+                    .and_then(|()| self.lower_for_of_body(&for_of.body, &mut body))
+            };
             self.loopable_dec();
             self.breakable_dec();
             bound?;
@@ -2299,6 +2328,10 @@ impl LowerCtx<'_> {
             ForOfHead::Pattern(pat, mutable) => ForOfTarget::Pattern(pat, mutable),
             ForOfHead::Var(pat) => ForOfTarget::Var(pat),
             ForOfHead::Assign(pat) => ForOfTarget::Assign(pat),
+            ForOfHead::Using(ident, is_await) => ForOfTarget::Using(
+                self.declare(ident.id.sym.as_ref(), false, binding_id(ident)),
+                is_await,
+            ),
         }
     }
 
@@ -2325,6 +2358,9 @@ impl LowerCtx<'_> {
                 result
             }
             ForOfTarget::Assign(pat) => self.assign_to_target(pat, elem, body),
+            // Bound by `lower_for_of` inside the iteration's using scope; a
+            // `for-in` head is a parse error.
+            ForOfTarget::Using(..) => Err(anyhow!("unexpected `using` loop head")),
         }
     }
 
@@ -2481,6 +2517,8 @@ enum ForOfHead<'a> {
     Pattern(&'a Pat, bool),
     Var(&'a Pat),
     Assign(&'a Pat),
+    /// A `using` (`false`) / `await using` (`true`) binding.
+    Using(&'a swc_ecma_ast::BindingIdent, bool),
 }
 
 /// A declared `for-of` head: the per-iteration binding local, the binding
@@ -2491,6 +2529,8 @@ enum ForOfTarget<'a> {
     Pattern(&'a Pat, bool),
     Var(&'a Pat),
     Assign(&'a Pat),
+    /// The per-iteration `using` binding local and its `await` flag.
+    Using(u32, bool),
 }
 
 /// Classify a `for-of` / `for-in` (`loop_kind`) head: a single `const`/`let`
@@ -2542,13 +2582,22 @@ fn for_of_head<'a>(left: &'a ForHead, loop_kind: &str) -> anyhow::Result<ForOfHe
             }
         }
         ForHead::Pat(pat) => ForOfHead::Assign(pat),
-        ForHead::UsingDecl(using) => {
-            return Err(CompileError::spanned(
-                using.span(),
-                format!("unsupported `using` {loop_kind} head"),
-            )
-            .into());
-        }
+        ForHead::UsingDecl(using) => match using.decls.as_slice() {
+            [
+                swc_ecma_ast::VarDeclarator {
+                    name: Pat::Ident(ident),
+                    init: None,
+                    ..
+                },
+            ] => ForOfHead::Using(ident, using.is_await),
+            _ => {
+                return Err(CompileError::spanned(
+                    using.span(),
+                    format!("a `using` {loop_kind} head binds one identifier"),
+                )
+                .into());
+            }
+        },
     })
 }
 
@@ -2737,6 +2786,13 @@ fn collect_fields_stmt(stmt: &Stmt, fields: &mut Vec<JsStr>) {
         Stmt::Expr(e) => collect_fields_expr(&e.expr, fields),
         Stmt::Decl(Decl::Var(v)) => {
             for d in &v.decls {
+                if let Some(init) = &d.init {
+                    collect_fields_expr(init, fields);
+                }
+            }
+        }
+        Stmt::Decl(Decl::Using(u)) => {
+            for d in &u.decls {
                 if let Some(init) = &d.init {
                     collect_fields_expr(init, fields);
                 }

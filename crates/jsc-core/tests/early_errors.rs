@@ -500,3 +500,71 @@ fn a_for_head_needs_its_second_semicolon() {
     }
     assert_runs("for (var i = 0; i < 1 /* c */\n ; i++) {} for (;;) { break; } for (; false;) {}");
 }
+
+// --- `using` / `await using` (DESIGN.md §7.10.1) ---------------------------------
+
+#[test]
+fn using_is_rejected_at_the_top_level_and_directly_in_a_case() {
+    assert_early_error(
+        "using x = null;",
+        "`using` declarations are not allowed at the top level of a script",
+    );
+    assert_early_error(
+        "await using x = null;",
+        "`await using` declarations are not allowed",
+    );
+    assert_early_error(
+        "switch (0) { case 0: using x = null; }",
+        "`using` declarations are not allowed directly in a `case` or `default` clause",
+    );
+    assert_early_error(
+        "switch (0) { default: using x = null; }",
+        "directly in a `case` or `default` clause",
+    );
+    assert_runs("switch (0) { case 0: { using x = null; } }");
+}
+
+#[test]
+fn using_names_follow_the_const_rules() {
+    for src in [
+        "{ using f = null, f = null; }",
+        "{ using f = null; let f; }",
+        "{ let f; using f = null; }",
+        "{ using f = null; var f; }",
+        "{ using f = null; function f() {} }",
+        "{ using f = null; class f {} }",
+        "function g(f) { using f = null; }",
+        "for (using f of []) { var f; }",
+    ] {
+        assert_early_error(src, "`f` has already been declared");
+    }
+}
+
+#[test]
+fn using_rejects_the_forms_swc_parses_as_errors() {
+    for src in [
+        "{ using {a} = null; }",
+        "{ using [a] = null; }",
+        "{ using x; }",
+        "for (using x = null of []) {}",
+        "for (using x in {}) {}",
+        "if (true) using x = null;",
+        "while (false) using x = null;",
+        "{ label: using x = null; }",
+        "function f() { await using x = null; }",
+        "class C { static { await using x = null; } }",
+        "function* g() { using yield = null; }",
+        "async function h() { using await = null; }",
+    ] {
+        assert!(common::fails(src), "`{src}` should be an early error");
+    }
+}
+
+#[test]
+fn using_is_still_an_identifier_where_no_declaration_starts() {
+    assert_runs("let using = [1]; for (using of [2]) {} using\n[0];");
+    assert_runs("{ let using = 1; using\nx = 2; var x; }");
+    assert_runs("async function f() { for (await using of of []) {} }");
+    assert_runs("async function f() { { await using x = null; } }");
+    assert_runs("{ await using x = null; }");
+}

@@ -749,6 +749,13 @@ fn emit_node_inner(
         IrNode::PromiseResolve(value) => {
             emit_promise_resolve(value, function, scratch, strings, helpers);
         }
+        // `GetDisposeMethod` (DESIGN.md §7.10.2): the internal builtin for the
+        // lookup, with the resource as `this`.
+        IrNode::DisposeMethod { value, lookup } => {
+            emit_node(value, function, scratch, strings, helpers);
+            builtins::emit_dispose_method(*lookup, function, helpers);
+            emit_propagate_if_pending(function, helpers);
+        }
         IrNode::PromiseReject(value) => {
             emit_node(value, function, scratch, strings, helpers);
             function.instruction(&Instruction::Call(helpers.promise_reject()));
