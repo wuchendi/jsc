@@ -13,16 +13,18 @@
 //! number of its first capturing group). Class items live after the nodes
 //! as `(lo, hi)` u32 pairs; a class escape is `(ESCAPE | letter, 0)`.
 //!
-//! The grammar is ES2025 §22.2.1 with Annex B off (design §4.1). Every
-//! early error leaves a `SyntaxError` with a [`reason`] pending; a construct
-//! of a later stage (named groups, lookbehind, property escapes,
-//! modifiers) a `TypeError` naming it ([`later`]).
+//! It runs after [`super::validate`] accepted the pattern (the grammar of
+//! design §4.1, exactly as the compile-time parser reads it), so its own
+//! error exits only guard parity. Outside `u` a class range with a class
+//! escape end is the union of its three atoms, as the compile-time parser
+//! accepts it.
 
 use wasm_encoder::{BlockType, Instruction};
 
 use super::super::static_key;
 use super::compile::{Ctx, E_SYNTAX, E_TYPE};
-use super::{Asm, Input, MAX_SOURCE_LENGTH, alloc_raw, later, m8, m32, read_char, reason, unit};
+use super::{Asm, Input, alloc_raw, m8, m32, read_char, unit};
+use crate::regexp::SyntaxIssue;
 
 /// Bytes of a node.
 pub(super) const NODE_SIZE: i32 = 16;
@@ -106,20 +108,28 @@ fn is_ascii_word(a: &mut Asm<'_>, ch: u32) {
     );
 }
 
-/// Raise the error `kind` with `text` (a reason or a [`later`] message).
-pub(super) fn fail(a: &mut Asm<'_>, cx: &Ctx<'_>, kind: i32, text: &str) {
+/// Raise `issue` (a `SyntaxError`, or the `TypeError` of a later-stage
+/// construct). [`super::validate`] has accepted every pattern this parser
+/// sees, so these exits are a parity guard only: they throw the issue the
+/// shared table names rather than build a wrong program.
+pub(super) fn fail(a: &mut Asm<'_>, cx: &Ctx<'_>, issue: SyntaxIssue) {
     let l = &cx.l;
+    let kind = if issue.is_not_supported() {
+        E_TYPE
+    } else {
+        E_SYNTAX
+    };
     wasm!(a;
-        I32Const(static_key(cx.strings, text)), LocalSet(l.reason),
+        I32Const(static_key(cx.strings, issue.message())), LocalSet(l.reason),
         I32Const(kind), LocalSet(l.ekind),
     );
     a.br(cx.err);
 }
 
-/// Raise the `SyntaxError` `text` when the i32 on the stack is non-zero.
-fn fail_if(a: &mut Asm<'_>, cx: &Ctx<'_>, text: &str) {
+/// Raise `issue` when the i32 on the stack is non-zero.
+fn fail_if(a: &mut Asm<'_>, cx: &Ctx<'_>, issue: SyntaxIssue) {
     wasm!(a; If(BlockType::Empty));
-    fail(a, cx, E_SYNTAX, text);
+    fail(a, cx, issue);
     wasm!(a; End);
 }
 
@@ -196,6 +206,15 @@ fn term(a: &mut Asm<'_>, cx: &Ctx<'_>, kind: i32, b: impl Fn(&mut Asm<'_>), quan
     wasm!(a; I32Const(i32::from(quantifiable)), LocalSet(l.qok));
 }
 
+/// Push the i64 size `size` pushes as an i32, clamped to a size no
+/// allocation satisfies.
+pub(super) fn clamped(a: &mut Asm<'_>, size: impl Fn(&mut Asm<'_>)) {
+    size(a);
+    wasm!(a; I64Const(0x7FFF_0000));
+    size(a);
+    wasm!(a; I64Const(0x7FFF_0000), I64LtU, Select, I32WrapI64);
+}
+
 /// Continue the parse loop.
 fn next(a: &mut Asm<'_>, parse: u32) {
     a.br(parse);
@@ -206,21 +225,23 @@ fn next(a: &mut Asm<'_>, parse: u32) {
 pub(super) fn emit_parse(a: &mut Asm<'_>, cx: &Ctx<'_>) {
     let l = &cx.l;
     count_groups(a, cx);
-    wasm!(a; LocalGet(l.len), I32Const(MAX_SOURCE_LENGTH), I32GtU);
-    fail_if(a, cx, reason::TOO_LARGE);
     // At most three nodes per unit (a group: its node, its state, its first
     // alternative) plus the null node and the top alternative; at most one
-    // class item per unit.
+    // class item per unit. A size past the memory limit is clamped, so the
+    // allocation fails with the out-of-memory `RangeError` (this also keeps
+    // every program offset within the 28 bits of a backtrack entry).
     wasm!(a; LocalGet(l.len), I32Const(3), I32Mul, I32Const(2), I32Add, LocalSet(l.nmax));
     alloc_raw(
         a,
         cx.helpers,
         l.nb,
         |a| {
-            wasm!(a;
-                LocalGet(l.nmax), I32Const(NODE_SIZE), I32Mul,
-                LocalGet(l.len), I32Const(1), I32Add, I32Const(3), I32Shl, I32Add,
-            );
+            clamped(a, |a| {
+                wasm!(a;
+                    LocalGet(l.len), I64ExtendI32U, I64Const(3 * i64::from(NODE_SIZE) + 8), I64Mul,
+                    I64Const(2 * i64::from(NODE_SIZE) + 8), I64Add,
+                );
+            });
         },
         cx.oom,
     );
@@ -294,11 +315,11 @@ pub(super) fn emit_parse(a: &mut Asm<'_>, cx: &Ctx<'_>) {
         LocalGet(l.c), I32Const(i32::from(b'}')), I32Eq,
         LocalGet(l.c), I32Const(i32::from(b']')), I32Eq, I32Or,
     );
-    fail_if(a, cx, reason::LONE_BRACKET);
+    fail_if(a, cx, SyntaxIssue::LoneBracket);
     term(a, cx, N_CHAR, |a| wasm!(a; LocalGet(l.c)), true);
     next(a, parse);
     wasm!(a; End, End, LocalGet(l.open));
-    fail_if(a, cx, reason::UNTERMINATED_GROUP);
+    fail_if(a, cx, SyntaxIssue::UnterminatedGroup);
 }
 
 /// Pass 1: `ncap` = the capturing groups (a `(` outside a class not
@@ -362,9 +383,9 @@ fn open_group(a: &mut Asm<'_>, cx: &Ctx<'_>) {
         LocalGet(l.z), I32Const(i32::from(b'!')), I32Eq, I32Or,
         If(BlockType::Empty),
     );
-    fail(a, cx, E_TYPE, later::LOOKBEHIND);
+    fail(a, cx, SyntaxIssue::UnsupportedLookbehind);
     wasm!(a; End);
-    fail(a, cx, E_TYPE, later::NAMED_GROUPS);
+    fail(a, cx, SyntaxIssue::UnsupportedNamedGroup);
     wasm!(a; End);
     modifiers(a, cx);
     wasm!(a; End, End);
@@ -416,7 +437,7 @@ fn modifiers(a: &mut Asm<'_>, cx: &Ctx<'_>) {
         LocalTee(l.t), If(BlockType::Empty),
         LocalGet(l.y), LocalGet(l.z), I32Or, LocalGet(l.t), I32And,
     );
-    fail_if(a, cx, reason::INVALID_GROUP);
+    fail_if(a, cx, SyntaxIssue::InvalidGroup);
     wasm!(a;
         LocalGet(l.k), If(BlockType::Empty),
         LocalGet(l.z), LocalGet(l.t), I32Or, LocalSet(l.z),
@@ -438,8 +459,8 @@ fn modifiers(a: &mut Asm<'_>, cx: &Ctx<'_>) {
         LocalGet(l.c), I32Const(i32::from(b':')), I32Ne,
         LocalGet(l.y), LocalGet(l.z), I32Or, I32Eqz, I32Or,
     );
-    fail_if(a, cx, reason::INVALID_GROUP);
-    fail(a, cx, E_TYPE, later::MODIFIERS);
+    fail_if(a, cx, SyntaxIssue::InvalidGroup);
+    fail(a, cx, SyntaxIssue::UnsupportedModifiers);
     wasm!(a; End);
 }
 
@@ -447,7 +468,7 @@ fn modifiers(a: &mut Asm<'_>, cx: &Ctx<'_>) {
 fn close_group(a: &mut Asm<'_>, cx: &Ctx<'_>) {
     let l = &cx.l;
     wasm!(a; LocalGet(l.open), I32Eqz);
-    fail_if(a, cx, reason::UNMATCHED_PAREN);
+    fail_if(a, cx, SyntaxIssue::UnmatchedParen);
     wasm!(a; LocalGet(l.open), LocalSet(l.x));
     node_get(a, cx, l.x, 16 + B);
     wasm!(a; LocalSet(l.alt));
@@ -486,7 +507,7 @@ fn braces(a: &mut Asm<'_>, cx: &Ctx<'_>) {
     let l = &cx.l;
     digits(a, cx);
     wasm!(a; I32Eqz);
-    fail_if(a, cx, reason::INCOMPLETE_QUANTIFIER);
+    fail_if(a, cx, SyntaxIssue::LoneBracket);
     wasm!(a; LocalGet(l.num), LocalSet(l.num2));
     peek_at(a, cx, 0);
     wasm!(a;
@@ -503,12 +524,12 @@ fn braces(a: &mut Asm<'_>, cx: &Ctx<'_>) {
     );
     peek_at(a, cx, 0);
     wasm!(a; I32Const(i32::from(b'}')), I32Ne);
-    fail_if(a, cx, reason::INCOMPLETE_QUANTIFIER);
+    fail_if(a, cx, SyntaxIssue::LoneBracket);
     wasm!(a;
         LocalGet(l.i), I32Const(1), I32Add, LocalSet(l.i),
         LocalGet(l.num2), I64Const(0), I64GeS, LocalGet(l.num), LocalGet(l.num2), I64GtS, I32And,
     );
-    fail_if(a, cx, reason::QUANTIFIER_ORDER);
+    fail_if(a, cx, SyntaxIssue::QuantifierOutOfOrder);
 }
 
 /// Quantify the last term by `num` .. `num2` (`num2` [`INFINITE`] = ∞),
@@ -516,7 +537,7 @@ fn braces(a: &mut Asm<'_>, cx: &Ctx<'_>) {
 fn quantifier(a: &mut Asm<'_>, cx: &Ctx<'_>) {
     let l = &cx.l;
     wasm!(a; LocalGet(l.qok), I32Eqz);
-    fail_if(a, cx, reason::NOTHING_TO_REPEAT);
+    fail_if(a, cx, SyntaxIssue::NothingToRepeat);
     peek_at(a, cx, 0);
     wasm!(a;
         I32Const(i32::from(b'?')), I32Eq, LocalTee(l.y),
@@ -582,7 +603,7 @@ fn is_class_escape(a: &mut Asm<'_>, ch: u32) {
 fn escape(a: &mut Asm<'_>, cx: &Ctx<'_>) {
     let l = &cx.l;
     wasm!(a; LocalGet(l.i), LocalGet(l.len), I32GeU);
-    fail_if(a, cx, reason::ESCAPE_AT_END);
+    fail_if(a, cx, SyntaxIssue::TrailingBackslash);
     unit(a, l.src, l.i, l.w);
     wasm!(a;
         LocalSet(l.c), LocalGet(l.i), I32Const(1), I32Add, LocalSet(l.i),
@@ -617,7 +638,7 @@ fn escape(a: &mut Asm<'_>, cx: &Ctx<'_>) {
     );
     digits(a, cx);
     wasm!(a; Drop, LocalGet(l.num), LocalGet(l.ncap), I64ExtendI32U, I64GtU);
-    fail_if(a, cx, reason::INVALID_DECIMAL_ESCAPE);
+    fail_if(a, cx, SyntaxIssue::DecimalEscapeOutOfRange);
     term(
         a,
         cx,
@@ -629,9 +650,9 @@ fn escape(a: &mut Asm<'_>, cx: &Ctx<'_>) {
     wasm!(a; End, LocalGet(l.c), I32Const(i32::from(b'k')), I32Eq, If(BlockType::Empty));
     peek_at(a, cx, 0);
     wasm!(a; I32Const(i32::from(b'<')), I32Eq, If(BlockType::Empty));
-    fail(a, cx, E_TYPE, later::NAMED_GROUPS);
+    fail(a, cx, SyntaxIssue::UnsupportedNamedReference);
     wasm!(a; End);
-    fail(a, cx, E_SYNTAX, reason::INVALID_NAMED_REFERENCE);
+    fail(a, cx, SyntaxIssue::InvalidNamedReference);
     wasm!(a; End);
     property_escape(a, cx);
     char_escape(a, cx);
@@ -647,9 +668,9 @@ fn property_escape(a: &mut Asm<'_>, cx: &Ctx<'_>) {
         LocalGet(l.c), I32Const(0x20), I32Or, I32Const(i32::from(b'p')), I32Eq, If(BlockType::Empty),
         LocalGet(l.umode), If(BlockType::Empty),
     );
-    fail(a, cx, E_TYPE, later::PROPERTY_ESCAPES);
+    fail(a, cx, SyntaxIssue::UnsupportedPropertyEscape);
     wasm!(a; End);
-    fail(a, cx, E_SYNTAX, reason::INVALID_ESCAPE);
+    fail(a, cx, SyntaxIssue::InvalidEscape);
     wasm!(a; End);
 }
 
@@ -718,7 +739,7 @@ fn char_escape(a: &mut Asm<'_>, cx: &Ctx<'_>) {
         LocalTee(l.z), I32Const(0x20), I32Or, I32Const(0x61), I32Sub, I32Const(26), I32GeU,
         LocalGet(l.z), I32Const(0x80), I32GeU, I32Or,
     );
-    fail_if(a, cx, reason::INVALID_ESCAPE);
+    fail_if(a, cx, SyntaxIssue::InvalidEscape);
     wasm!(a;
         LocalGet(l.z), I32Const(31), I32And, LocalSet(l.c),
         LocalGet(l.i), I32Const(1), I32Add, LocalSet(l.i),
@@ -728,14 +749,14 @@ fn char_escape(a: &mut Asm<'_>, cx: &Ctx<'_>) {
     wasm!(a; End, LocalGet(l.c), I32Const(i32::from(b'0')), I32Eq, If(BlockType::Empty));
     peek_at(a, cx, 0);
     wasm!(a; I32Const(0x30), I32Sub, I32Const(10), I32LtU);
-    fail_if(a, cx, reason::INVALID_DECIMAL_ESCAPE);
+    fail_if(a, cx, SyntaxIssue::InvalidDecimalEscape);
     wasm!(a; I32Const(0), LocalSet(l.c));
     a.br(done);
     // `\xHH`.
     wasm!(a; End, LocalGet(l.c), I32Const(i32::from(b'x')), I32Eq, If(BlockType::Empty));
     hex_digits(a, cx, l.i, 2, l.c);
     wasm!(a; I32Eqz);
-    fail_if(a, cx, reason::INVALID_ESCAPE);
+    fail_if(a, cx, SyntaxIssue::InvalidEscape);
     wasm!(a; LocalGet(l.i), I32Const(2), I32Add, LocalSet(l.i));
     a.br(done);
     wasm!(a; End, LocalGet(l.c), I32Const(i32::from(b'u')), I32Eq, If(BlockType::Empty));
@@ -766,15 +787,15 @@ fn unicode_escape(a: &mut Asm<'_>, cx: &Ctx<'_>) {
         LocalGet(l.c), I32Const(4), I32Shl, LocalGet(l.z), I32Or, LocalTee(l.c),
         I32Const(0x10_FFFF), I32GtU, I32Or,
     );
-    fail_if(a, cx, reason::INVALID_UNICODE_ESCAPE);
+    fail_if(a, cx, SyntaxIssue::InvalidUnicodeEscape);
     wasm!(a; LocalGet(l.i), I32Const(1), I32Add, LocalSet(l.i));
     a.br(again);
     wasm!(a; End, End, LocalGet(l.i), LocalGet(l.n), I32Eq);
-    fail_if(a, cx, reason::INVALID_UNICODE_ESCAPE);
+    fail_if(a, cx, SyntaxIssue::InvalidUnicodeEscape);
     wasm!(a; LocalGet(l.i), I32Const(1), I32Add, LocalSet(l.i), Else);
     hex_digits(a, cx, l.i, 4, l.c);
     wasm!(a; I32Eqz);
-    fail_if(a, cx, reason::INVALID_UNICODE_ESCAPE);
+    fail_if(a, cx, SyntaxIssue::InvalidUnicodeEscape);
     wasm!(a;
         LocalGet(l.i), I32Const(4), I32Add, LocalSet(l.i),
         LocalGet(l.umode), LocalGet(l.c), I32Const(0xFC00), I32And, I32Const(0xD800), I32Eq, I32And,
@@ -802,19 +823,17 @@ fn unicode_escape(a: &mut Asm<'_>, cx: &Ctx<'_>) {
 }
 
 /// An `IdentityEscape` of the letter in `c`: under `u` a `SyntaxCharacter`
-/// or `/`; otherwise any character but `IDContinue` (non-ASCII ones wait
-/// for the property data of X4).
+/// or `/`; otherwise any character but `IDContinue` (non-ASCII ones are
+/// decided by [`super::validate`]).
 fn identity_escape(a: &mut Asm<'_>, cx: &Ctx<'_>) {
     let l = &cx.l;
     wasm!(a; LocalGet(l.umode), If(BlockType::Empty));
     in_set(a, l.c, SYNTAX_CHARACTERS);
     wasm!(a; LocalGet(l.c), I32Const(i32::from(b'/')), I32Eq, I32Or, I32Eqz);
-    fail_if(a, cx, reason::INVALID_ESCAPE);
-    wasm!(a; Else, LocalGet(l.c), I32Const(0x80), I32GeU, If(BlockType::Empty));
-    fail(a, cx, E_TYPE, later::NON_ASCII_IDENTITY_ESCAPE);
-    wasm!(a; End);
+    fail_if(a, cx, SyntaxIssue::InvalidEscape);
+    wasm!(a; Else);
     is_ascii_word(a, l.c);
-    fail_if(a, cx, reason::INVALID_ESCAPE);
+    fail_if(a, cx, SyntaxIssue::InvalidEscape);
     wasm!(a; End);
 }
 
@@ -829,7 +848,7 @@ fn class(a: &mut Asm<'_>, cx: &Ctx<'_>) {
     );
     let (done, again) = (a.label() - 1, a.label());
     wasm!(a; LocalGet(l.i), LocalGet(l.len), I32GeU);
-    fail_if(a, cx, reason::UNTERMINATED_CLASS);
+    fail_if(a, cx, SyntaxIssue::UnterminatedClass);
     peek_at(a, cx, 0);
     wasm!(a; I32Const(i32::from(b']')), I32Eq, If(BlockType::Empty));
     wasm!(a; LocalGet(l.i), I32Const(1), I32Add, LocalSet(l.i));
@@ -847,17 +866,37 @@ fn class(a: &mut Asm<'_>, cx: &Ctx<'_>) {
         LocalGet(l.lo), LocalSet(l.hi), LocalGet(l.esc), LocalSet(l.cesc),
     );
     class_atom(a, cx);
-    wasm!(a; LocalGet(l.esc), LocalGet(l.cesc), I32Or);
-    fail_if(a, cx, reason::CLASS_RANGE_ESCAPE);
-    wasm!(a; LocalGet(l.hi), LocalGet(l.lo), I32GtU);
-    fail_if(a, cx, reason::CLASS_RANGE_ORDER);
+    // Outside `u` a class escape end makes the three atoms a union (the
+    // compile-time parser accepts it there).
+    wasm!(a; LocalGet(l.esc), LocalGet(l.cesc), I32Or, If(BlockType::Empty), LocalGet(l.umode));
+    fail_if(a, cx, SyntaxIssue::ClassEscapeInRange);
+    item(
+        a,
+        cx,
+        |a| wasm!(a; LocalGet(l.hi)),
+        |a| wasm!(a; LocalGet(l.hi), I32Const(0), LocalGet(l.cesc), I32Eqz, Select),
+    );
+    item(
+        a,
+        cx,
+        |a| wasm!(a; I32Const(i32::from(b'-'))),
+        |a| wasm!(a; I32Const(i32::from(b'-'))),
+    );
+    item(
+        a,
+        cx,
+        |a| wasm!(a; LocalGet(l.lo)),
+        |a| wasm!(a; LocalGet(l.lo), I32Const(0), LocalGet(l.esc), I32Eqz, Select),
+    );
+    wasm!(a; Else, LocalGet(l.hi), LocalGet(l.lo), I32GtU);
+    fail_if(a, cx, SyntaxIssue::ClassRangeOutOfOrder);
     item(
         a,
         cx,
         |a| wasm!(a; LocalGet(l.hi)),
         |a| wasm!(a; LocalGet(l.lo)),
     );
-    wasm!(a; Else);
+    wasm!(a; End, Else);
     item(
         a,
         cx,
@@ -893,7 +932,7 @@ fn class_atom(a: &mut Asm<'_>, cx: &Ctx<'_>) {
         Else,
         LocalGet(l.i), LocalGet(l.len), I32GeU,
     );
-    fail_if(a, cx, reason::ESCAPE_AT_END);
+    fail_if(a, cx, SyntaxIssue::TrailingBackslash);
     unit(a, l.src, l.i, l.w);
     wasm!(a;
         LocalSet(l.c), LocalGet(l.i), I32Const(1), I32Add, LocalSet(l.i),

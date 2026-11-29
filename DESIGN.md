@@ -496,9 +496,11 @@ interned property key.
 **Passive segments and the data count section.** The data section starts
 with the passive RegExp segments (design/regexp.md §3.8), before every active
 segment, so `memory.init` names them by a fixed index: segment `0` is
-`FOLD` (simple case folding runs, generated into `emit/regexp_data.rs` by
-`tools/unicode-tables` from the vendored `data/CaseFolding.txt`, Unicode
-17.0.0). Each has a loader (`__rx_load_fold`) that on first use allocates a
+`FOLD` (simple case folding runs, from the vendored `data/CaseFolding.txt`,
+Unicode 17.0.0) followed by `ID_START` / `ID_CONTINUE` (the non-ASCII
+identifier ranges of `unicode-id-start` 1.5.0, the crate behind swc's
+identifier rules, for the guest parser's group names and identity escapes),
+all generated into `emit/regexp_data.rs` by `tools/unicode-tables`. Each has a loader (`__rx_load_fold`) that on first use allocates a
 `TYPE_RAW` block, `memory.init`s the segment into it, stores the block in
 its global (`$__rx_fold`) and `data.drop`s the segment. The data section is
 built after the shake: a segment whose loader body was shaken is written with
@@ -1292,7 +1294,7 @@ function-index order:
 | promise engine (§6.7), after the Unicode and libm helpers | `__promise_new(proto)`, `__promise_enqueue(rec)`, `__promise_react(p, on_f, on_r, result, kind)`, `__promise_settle(p, state, v)`, `__promise_then(p, on_f, on_r)`, `__promise_resolve(v)`, `__promise_reject(v)`, `__promise_finally(p, on_finally)`, `__run_job(rec)`, `__drain()`, `__first_unhandled()`, `__promise_await(v)`, `__promise_resolving(p)`, `__async_spawn(gen)`, `__async_drive(gen, result, sent)` |
 | allocator and collector (§5.6, §5.7), after the promise engine | `__alloc_small(class)`, `__gc_take_pages(k)`, `__gc_release_pages(base, k)`, `__gc_sweep()`, `__gc_collect()`, `__gc_visit(ref)`, `__gc_trace(block)`, `__gc_drain()`, `__alloc_fixed(size)` |
 | binary data (`emit/binary.rs`, `Group::Binary`, below), after the extra helpers | `__ab_alloc(size)`, `__render_binary(p, depth)` (§6.9), `__dv_length(view)`, `__ta_length(o)`, `__ta_oob(o)`, `__ta_validate(o, name)`, `__ta_canonical(key)` (§6.3), `__ta_get(o, i)`, `__ta_set(o, i, n)`, `__ta_set_value(o, i, v)`, `__ta_index_get(o, k)`, `__ta_index_set(o, k, v)` (§6.3), `__raw_load(addr, kind, swap)`, `__raw_store(addr, kind, n, swap)`, `__f16_encode(x)`, `__f16_decode(h)` |
-| RegExp engine (`emit/regexp/`, `Group::Regexp`, design/regexp.md §3), the last group | `__rx_compile(src, flags)` — parse, validate and compile a pattern string under a flags string into a program block (`0` with the `SyntaxError`, a later-stage construct's `TypeError`, or out of memory pending); `__rx_flags(flags)` — the flag bits (`d g i m s u v y` = `1 … 128`), `-1` when invalid; `__rx_match(prog, s, at, caps)` — run a program on a string from unit index `at`, `1` with the capture slots in `caps` (a `TYPE_RAW` block of `2 · ncap + nregs` i32 slots: the captures' `(start, end)`, `-1` unset, then the loop registers), `0` on failure or with the backtrack-stack `RangeError` / out of memory pending; `__rx_canon(cp, mode)` — `Canonicalize` (`mode` `1`: simple case folding over `FOLD`, `0`: the non-unicode `toUppercase` rule), a leaf; `__rx_class_has(prog, class, cp)` — binary search of a class's ranges, a leaf; `__rx_load_fold()` — the `FOLD` block (§4.2) |
+| RegExp engine (`emit/regexp/`, `Group::Regexp`, design/regexp.md §3), the last group | `__rx_compile(src, flags)` — validate and compile a pattern string under a flags string into a program block (`0` with the `SyntaxError`, a later-stage construct's `TypeError`, or out of memory pending); `__rx_flags(flags)` — the flag bits (`d g i m s u v y` = `1 … 128`), `-1` when invalid; `__rx_match(prog, s, at, caps)` — run a program on a string from unit index `at`, `1` with the capture slots in `caps` (a `TYPE_RAW` block of `2 · ncap + nregs` i32 slots: the captures' `(start, end)`, `-1` unset, then the loop registers), `0` on failure or with the backtrack-stack `RangeError` / out of memory pending; `__rx_canon(cp, mode)` — `Canonicalize` (`mode` `1`: simple case folding over `FOLD`, `0`: the non-unicode `toUppercase` rule), a leaf; `__rx_class_has(prog, class, cp)` — binary search of a class's ranges, a leaf; `__rx_load_fold()` — the block of segment `0` (§4.2); `__rx_validate(src, bits)` — the guest port of the compile-time parser: `0`, a `SyntaxIssue` message key, the key with bit 31 for a later-stage construct, or `1` when out of memory |
 
 The string helpers work on code units at either width: `__concat` makes a
 two-byte result iff either operand is two-byte (widening the one-byte side)
@@ -1305,8 +1307,15 @@ width); `__str_index` is the fresh one-unit string at an index;
 helper that builds a string narrows a two-byte result whose units are all
 `<= 0xFF` (§5.2).
 
-**RegExp engine** (`emit/regexp/`). `__rx_compile` reads the pattern as
-code points under `u` and as code units otherwise and builds a 16-byte node
+**RegExp engine** (`emit/regexp/`). `__rx_compile` first asks
+`__rx_validate`, a routine-by-routine port of the compile-time parser
+(`crates/jsc-core/src/regexp`, the full grammar including named groups,
+`\p` syntax and the `v`-mode set grammar), so a constructor and a literal
+reject exactly the same patterns with the same `SyntaxIssue`: a real syntax
+error anywhere wins over a later-stage construct, and of those the first
+(the `d`, then the `v` flag, then pattern order) is reported. It then reads
+the accepted pattern as code points under `u` and as code units otherwise
+and builds a 16-byte node
 buffer in a `TYPE_RAW` block (open groups are kept in the buffer; a first
 pass counts the capturing groups), then compiles it with an explicit frame
 stack into a program block: header (`bits`, `ncap`, `nregs`, `names`, `code`,
@@ -1315,12 +1324,16 @@ class a count and sorted, merged `(lo, hi)` pairs, canonicalized under `i`),
 then the code (one opcode word, operands after it; the instruction set is
 listed in `emit/regexp/mod.rs`). The block holds no heap reference. Class
 escapes, `.`, `^` / `$` (with `m`), `\b` / `\B`, backreferences, lookahead,
-greedy and lazy quantifiers are X1; `d`, `v`, named groups, lookbehind,
-`\p` and modifiers raise `TypeError: … is not supported yet` (as does a
-non-ASCII identity escape without `u`, which needs `ID_Continue` data);
-invalid patterns raise `SyntaxError: Invalid regular expression:
-/<source>/<flags>: <reason>`, invalid flags `SyntaxError: Invalid flags
-supplied to RegExp constructor '<flags>'`. `__rx_match` is a loop over `pc`
+greedy and lazy quantifiers are X1 (outside `u` a class range with a class
+escape end is the union of its three atoms, as the compile-time parser
+accepts it); `d`, `v`, named groups and references, lookbehind, `\p` and
+modifiers raise `TypeError: regular expression /<source>/<flags>: <construct>
+… not supported yet`; invalid patterns raise `SyntaxError: Invalid regular
+expression: /<source>/<flags>: <message>`, invalid flags `SyntaxError:
+Invalid flags supplied to RegExp constructor '<flags>'` — the texts of
+`SyntaxIssue::render`, the messages from its table (`regexp/syntax.rs`).
+The `{n,m}` order check compares the exact decimal values; the program
+stores the bounds saturated. `__rx_match` is a loop over `pc`
 whose backtrack stack (`$__rx_stack`) holds 12-byte entries `(kind << 28 |
 pc, pos, aux)`: choices, undo records for capture and register writes (the
 trail), the greedy / lazy single-character loop entries, and lookahead

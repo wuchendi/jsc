@@ -20,14 +20,16 @@ use super::parse::{
     self, B, C, FLAGS, N_ANY, N_BACKREF, N_BOL, N_CHAR, N_CLASS, N_EOL, N_GROUP, N_LOOK, N_NCGROUP,
     N_NWORDB, N_WORDB, NEXT, NODE_DATA, node, node_get, node_kind,
 };
+use super::validate::VALIDATE_PENDING;
 use super::{
     Asm, BIT_IGNORE_CASE_UNICODE, BIT_UNICODE_MODE, COLON, COPY, ErrorLocals, FLAG_D, FLAG_G,
-    FLAG_I, FLAG_M, FLAG_S, FLAG_U, FLAG_V, FLAG_Y, FLAGS_PREFIX, FLAGS_SUFFIX, OP_ANY, OP_ANY_ALL,
-    OP_BACKREF, OP_BOL, OP_CHAR, OP_CLASS, OP_CLEAR, OP_EOL, OP_JMP, OP_LOOK, OP_LOOK_END,
-    OP_MATCH, OP_NCLASS, OP_NWORDB, OP_POS_SET, OP_PROGRESS, OP_REG_SET, OP_REPEAT, OP_REPEAT_LAZY,
-    OP_SAVE, OP_SPLIT, OP_STAR, OP_STAR_LAZY, OP_WORDB, PROG_BITS, PROG_CLASSES, PROG_CODE,
-    PROG_CODE_LEN, PROG_DATA, PROG_NAMES, PROG_NCAP, PROG_NREGS, PROG_STRINGS, PROGRAM_FLAGS,
-    RAW_DATA, SLASH, SYNTAX_PREFIX, alloc_raw, later, m8, m32, m64, raise,
+    FLAG_I, FLAG_M, FLAG_S, FLAG_U, FLAG_V, FLAG_Y, FLAGS_PREFIX, FLAGS_SUFFIX,
+    NOT_SUPPORTED_PREFIX, OP_ANY, OP_ANY_ALL, OP_BACKREF, OP_BOL, OP_CHAR, OP_CLASS, OP_CLEAR,
+    OP_EOL, OP_JMP, OP_LOOK, OP_LOOK_END, OP_MATCH, OP_NCLASS, OP_NWORDB, OP_POS_SET, OP_PROGRESS,
+    OP_REG_SET, OP_REPEAT, OP_REPEAT_LAZY, OP_SAVE, OP_SPLIT, OP_STAR, OP_STAR_LAZY, OP_WORDB,
+    PROG_BITS, PROG_CLASSES, PROG_CODE, PROG_CODE_LEN, PROG_DATA, PROG_NAMES, PROG_NCAP,
+    PROG_NREGS, PROG_STRINGS, PROGRAM_FLAGS, RAW_DATA, SLASH, SYNTAX_PREFIX, alloc_raw, m8, m32,
+    m64, raise,
 };
 use crate::ir::ErrorKind;
 
@@ -146,8 +148,8 @@ pub(super) fn emit_compile(
     a.finish()
 }
 
-/// The flags: invalid ones are a `SyntaxError`, `d` and `v` later-stage
-/// `TypeError`s; `i` with `u` loads the fold table.
+/// The flags (invalid ones are a `SyntaxError`; `i` with `u` loads the fold
+/// table), then the pattern's validation.
 fn flags_phase(a: &mut Asm<'_>, cx: &Ctx<'_>) {
     let l = &cx.l;
     wasm!(a;
@@ -156,11 +158,6 @@ fn flags_phase(a: &mut Asm<'_>, cx: &Ctx<'_>) {
     );
     a.br(cx.err);
     wasm!(a; End);
-    for (bit, text) in [(FLAG_D, later::FLAG_D), (FLAG_V, later::FLAG_V)] {
-        wasm!(a; LocalGet(l.bits), I32Const(bit), I32And, If(BlockType::Empty));
-        parse::fail(a, cx, E_TYPE, text);
-        wasm!(a; End);
-    }
     wasm!(a;
         LocalGet(l.bits), I32Const(FLAG_U), I32And, I32Const(0), I32Ne, LocalSet(l.umode),
         LocalGet(l.bits), I32Const(FLAG_I), I32And, I32Const(0), I32Ne, LocalTee(l.icase),
@@ -173,7 +170,22 @@ fn flags_phase(a: &mut Asm<'_>, cx: &Ctx<'_>) {
         LocalGet(l.src), I32Load(m32(abi::STR_LEN_OFFSET)), LocalSet(l.len),
     );
     emit_str_two_byte(a, l.src);
-    wasm!(a; LocalSet(l.w));
+    // The compile-time parser's verdict (design §3.6): a `SyntaxError`, or
+    // a later stage's construct (the `d` / `v` flags first).
+    wasm!(a;
+        LocalSet(l.w),
+        LocalGet(l.src), LocalGet(l.bits), Call(cx.helpers.rx_validate()), LocalTee(l.reason),
+        I32Const(VALIDATE_PENDING), I32Eq,
+    );
+    a.br_if(cx.oom);
+    wasm!(a;
+        LocalGet(l.reason), If(BlockType::Empty),
+        I32Const(E_TYPE), I32Const(E_SYNTAX), LocalGet(l.reason), I32Const(0), I32LtS, Select,
+        LocalSet(l.ekind),
+        LocalGet(l.reason), I32Const(i32::MAX), I32And, LocalSet(l.reason),
+    );
+    a.br(cx.err);
+    wasm!(a; End);
 }
 
 /// Append the code word `value` pushes.
@@ -229,10 +241,20 @@ fn alloc(a: &mut Asm<'_>, cx: &Ctx<'_>, local: u32, size: impl Fn(&mut Asm<'_>))
 fn compile_phase(a: &mut Asm<'_>, cx: &Ctx<'_>) {
     let l = &cx.l;
     alloc(a, cx, l.cb, |a| {
-        wasm!(a; LocalGet(l.nn), I32Const(WORDS_PER_NODE), I32Mul, I32Const(8), I32Add, I32Const(2), I32Shl);
+        parse::clamped(a, |a| {
+            wasm!(a;
+                LocalGet(l.nn), I64ExtendI32U, I64Const(i64::from(WORDS_PER_NODE) * 4), I64Mul,
+                I64Const(32), I64Add,
+            );
+        });
     });
     alloc(a, cx, l.cs, |a| {
-        wasm!(a; LocalGet(l.nn), I32Const(4), I32Mul, I32Const(8), I32Add, I32Const(FRAME_SIZE), I32Mul);
+        parse::clamped(a, |a| {
+            wasm!(a;
+                LocalGet(l.nn), I64ExtendI32U, I64Const(4 * i64::from(FRAME_SIZE)), I64Mul,
+                I64Const(8 * i64::from(FRAME_SIZE)), I64Add,
+            );
+        });
     });
     wasm!(a; I32Const(256), LocalSet(l.plcap), I32Const(64), LocalSet(l.clcap));
     alloc(a, cx, l.pl, |a| wasm!(a; LocalGet(l.plcap)));
@@ -933,10 +955,17 @@ fn error_exit(a: &mut Asm<'_>, cx: &Ctx<'_>) {
     };
     let key = |text: &str| static_key(cx.strings, text);
     let concat = cx.helpers.concat;
-    wasm!(a;
-        LocalGet(l.ekind), I32Const(E_TYPE), I32Eq, If(BlockType::Empty),
-        LocalGet(l.reason), LocalSet(l.text),
-    );
+    let source = |a: &mut Asm<'_>, prefix: &str| {
+        wasm!(a;
+            I32Const(key(prefix)), LocalGet(l.src), Call(concat),
+            I32Const(key(SLASH)), Call(concat),
+            LocalGet(l.flags), Call(concat),
+            I32Const(key(COLON)), Call(concat),
+            LocalGet(l.reason), Call(concat), LocalSet(l.text),
+        );
+    };
+    wasm!(a; LocalGet(l.ekind), I32Const(E_TYPE), I32Eq, If(BlockType::Empty));
+    source(a, NOT_SUPPORTED_PREFIX);
     raise(a, ErrorKind::TypeError, locals, cx.strings, cx.helpers);
     wasm!(a;
         I32Const(0), Return,
@@ -945,13 +974,9 @@ fn error_exit(a: &mut Asm<'_>, cx: &Ctx<'_>) {
         I32Const(key(FLAGS_PREFIX)), LocalGet(l.flags), Call(concat),
         I32Const(key(FLAGS_SUFFIX)), Call(concat), LocalSet(l.text),
         Else,
-        I32Const(key(SYNTAX_PREFIX)), LocalGet(l.src), Call(concat),
-        I32Const(key(SLASH)), Call(concat),
-        LocalGet(l.flags), Call(concat),
-        I32Const(key(COLON)), Call(concat),
-        LocalGet(l.reason), Call(concat), LocalSet(l.text),
-        End,
     );
+    source(a, SYNTAX_PREFIX);
+    wasm!(a; End);
     raise(a, ErrorKind::SyntaxError, locals, cx.strings, cx.helpers);
     wasm!(a; I32Const(0));
 }

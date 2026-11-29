@@ -3,12 +3,15 @@
 //!
 //! `FOLD` is simple case folding (statuses `C` and `S`) from the vendored
 //! `data/CaseFolding.txt`, checked against the file over all code points
-//! before it is written.
+//! before it is written. `ID_START` / `ID_CONTINUE` are the non-ASCII
+//! `ID_Start` / `ID_Continue` scalars of `unicode-id-start`, the crate behind
+//! swc's identifier rules, so the guest parser's group names and identity
+//! escapes agree with the compile-time parser (`crates/jsc-core/src/regexp`).
 
 use std::collections::HashMap;
 
 use crate::Table;
-use crate::case::u24;
+use crate::case::{scalars, u24};
 
 /// The vendored Unicode Character Database file the fold table comes from.
 const CASE_FOLDING: &str = include_str!("../data/CaseFolding.txt");
@@ -128,14 +131,55 @@ fn encode(runs: &[Run]) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// The `RegExp` tables.
+/// The `unicode-id-start` release the identifier tables come from.
+pub(crate) const ID_VERSION: &str = "1.5.0";
+
+/// The sorted inclusive ranges of the non-ASCII scalars satisfying `set`, as
+/// `(start: u24, end: u24)`, checked against `set` over all scalars.
+fn identifier_ranges(set: fn(char) -> bool) -> Result<Vec<u8>, String> {
+    let mut spans: Vec<(u32, u32)> = Vec::new();
+    for c in scalars().filter(|&c| !c.is_ascii() && set(c)) {
+        let cp = u32::from(c);
+        match spans.last_mut() {
+            Some((_, end)) if *end + 1 == cp => *end = cp,
+            _ => spans.push((cp, cp)),
+        }
+    }
+    for c in scalars().filter(|c| !c.is_ascii()) {
+        let cp = u32::from(c);
+        let at = spans.partition_point(|&(start, _)| start <= cp);
+        let table = at.checked_sub(1).is_some_and(|last| cp <= spans[last].1);
+        if table != set(c) {
+            return Err(format!("U+{cp:04X}: identifier table disagrees"));
+        }
+    }
+    Ok(spans
+        .iter()
+        .flat_map(|&(start, end)| [u24(start), u24(end)])
+        .flatten()
+        .collect())
+}
+
+/// The `RegExp` tables, in segment order (the guest loads them as one block).
 pub(crate) fn tables() -> Result<Vec<Table>, String> {
     let folding = simple_folding()?;
     let runs = runs(&folding);
     verify(&folding, &runs)?;
-    Ok(vec![Table {
-        name: "FOLD",
-        doc: "Simple case folding runs `(start: u24, len: u8, delta: i32, stride: u8)`.",
-        bytes: encode(&runs)?,
-    }])
+    Ok(vec![
+        Table {
+            name: "FOLD",
+            doc: "Simple case folding runs `(start: u24, len: u8, delta: i32, stride: u8)`.",
+            bytes: encode(&runs)?,
+        },
+        Table {
+            name: "ID_START",
+            doc: "Non-ASCII `ID_Start` scalars, as `(start: u24, end: u24)`.",
+            bytes: identifier_ranges(unicode_id_start::is_id_start_unicode)?,
+        },
+        Table {
+            name: "ID_CONTINUE",
+            doc: "Non-ASCII `ID_Continue` scalars, as `(start: u24, end: u24)`.",
+            bytes: identifier_ranges(unicode_id_start::is_id_continue_unicode)?,
+        },
+    ])
 }

@@ -3,11 +3,14 @@
 //! one registry group ([`super::registry::Group::Regexp`]), so the shake
 //! drops the whole engine when no kept body references it.
 //!
+//! - [`validate`]: `__rx_validate`, the guest port of the compile-time
+//!   parser (`crate::regexp`): the same verdict, the same `SyntaxIssue`.
 //! - [`parse`]: the pattern string → a node buffer (design §3.3).
 //! - [`compile`]: `__rx_compile`, `__rx_flags`: the node buffer → a program
 //!   block (the §3.3 layout below).
 //! - [`vm`]: `__rx_match`, `__rx_canon`, `__rx_class_has` (design §3.4).
-//! - [`data`]: the `FOLD` passive data segment and `__rx_load_fold` (§3.8).
+//! - [`data`]: the passive data segment (`FOLD`, `ID_START`, `ID_CONTINUE`)
+//!   and `__rx_load_fold` (§3.8).
 //!
 //! Nothing here recurses on the wasm stack: the parser keeps its open
 //! groups in the node buffer, the compiler walks the nodes with an explicit
@@ -83,6 +86,7 @@ macro_rules! wasm {
 mod compile;
 mod data;
 mod parse;
+mod validate;
 mod vm;
 
 /// The `d` flag bit (design §4.3); the bits are the flag order `dgimsuvy`.
@@ -163,83 +167,12 @@ const REGEXP_STACK_INITIAL: i32 = 256;
 /// Bytes of a backtrack-stack entry `(kind << 28 | pc, pos, aux)`.
 const ENTRY_SIZE: i32 = 12;
 
-/// The longest pattern source in code units: past it `__rx_compile` throws
-/// `SyntaxError: … Regular expression too large`, so every program offset
-/// fits the 28 bits a backtrack entry gives it.
-const MAX_SOURCE_LENGTH: i32 = 1 << 22;
-
-/// The `SyntaxError` reasons of the guest parser (design §4.2, §4.4). The
-/// Rust literal parser (X1-T1) shares the wording; the guest switches to its
-/// table when it lands.
-pub(super) mod reason {
-    pub(in super::super) const UNTERMINATED_GROUP: &str = "Unterminated group";
-    pub(in super::super) const UNMATCHED_PAREN: &str = "Unmatched ')'";
-    pub(in super::super) const UNTERMINATED_CLASS: &str = "Unterminated character class";
-    pub(in super::super) const NOTHING_TO_REPEAT: &str = "Nothing to repeat";
-    pub(in super::super) const QUANTIFIER_ORDER: &str = "numbers out of order in {} quantifier";
-    pub(in super::super) const INCOMPLETE_QUANTIFIER: &str = "Incomplete quantifier";
-    pub(in super::super) const LONE_BRACKET: &str = "Lone quantifier brackets";
-    pub(in super::super) const CLASS_RANGE_ORDER: &str = "Range out of order in character class";
-    pub(in super::super) const CLASS_RANGE_ESCAPE: &str = "Invalid character class";
-    pub(in super::super) const INVALID_ESCAPE: &str = "Invalid escape";
-    pub(in super::super) const INVALID_UNICODE_ESCAPE: &str = "Invalid Unicode escape";
-    pub(in super::super) const INVALID_DECIMAL_ESCAPE: &str = "Invalid decimal escape";
-    pub(in super::super) const INVALID_NAMED_REFERENCE: &str = "Invalid named reference";
-    pub(in super::super) const INVALID_GROUP: &str = "Invalid group";
-    pub(in super::super) const ESCAPE_AT_END: &str = "\\ at end of pattern";
-    pub(in super::super) const TOO_LARGE: &str = "Regular expression too large";
-
-    /// Every reason.
-    pub(in super::super) const ALL: [&str; 16] = [
-        UNTERMINATED_GROUP,
-        UNMATCHED_PAREN,
-        UNTERMINATED_CLASS,
-        NOTHING_TO_REPEAT,
-        QUANTIFIER_ORDER,
-        INCOMPLETE_QUANTIFIER,
-        LONE_BRACKET,
-        CLASS_RANGE_ORDER,
-        CLASS_RANGE_ESCAPE,
-        INVALID_ESCAPE,
-        INVALID_UNICODE_ESCAPE,
-        INVALID_DECIMAL_ESCAPE,
-        INVALID_NAMED_REFERENCE,
-        INVALID_GROUP,
-        ESCAPE_AT_END,
-        TOO_LARGE,
-    ];
-}
-
-/// The `TypeError` messages of the constructs a later stage implements
-/// (design §4.4, §8.1): thrown at run time, never a wrong match.
-pub(super) mod later {
-    pub(in super::super) const FLAG_D: &str = "RegExp flag 'd' is not supported yet";
-    pub(in super::super) const FLAG_V: &str = "RegExp flag 'v' is not supported yet";
-    pub(in super::super) const NAMED_GROUPS: &str = "RegExp named groups are not supported yet";
-    pub(in super::super) const LOOKBEHIND: &str =
-        "RegExp lookbehind assertions are not supported yet";
-    pub(in super::super) const PROPERTY_ESCAPES: &str =
-        "RegExp Unicode property escapes are not supported yet";
-    pub(in super::super) const MODIFIERS: &str = "RegExp modifiers are not supported yet";
-    /// Non-`u` `IdentityEscape` excludes `ID_Continue`, whose data arrives
-    /// with the property tables (X4); ASCII is decided exactly.
-    pub(in super::super) const NON_ASCII_IDENTITY_ESCAPE: &str =
-        "RegExp identity escapes of non-ASCII characters are not supported yet";
-
-    /// Every message.
-    pub(in super::super) const ALL: [&str; 7] = [
-        FLAG_D,
-        FLAG_V,
-        NAMED_GROUPS,
-        LOOKBEHIND,
-        PROPERTY_ESCAPES,
-        MODIFIERS,
-        NON_ASCII_IDENTITY_ESCAPE,
-    ];
-}
-
-/// `SyntaxError: Invalid regular expression: /<source>/<flags>: <reason>`.
+/// `SyntaxError: Invalid regular expression: /<source>/<flags>: <message>`
+/// (`SyntaxIssue::render`, `crate::regexp::syntax`).
 pub(super) const SYNTAX_PREFIX: &str = "Invalid regular expression: /";
+/// `TypeError: regular expression /<source>/<flags>: <message>` for a
+/// construct of a later stage (`SyntaxIssue::render`).
+pub(super) const NOT_SUPPORTED_PREFIX: &str = "regular expression /";
 /// See [`SYNTAX_PREFIX`].
 const SLASH: &str = "/";
 /// See [`SYNTAX_PREFIX`].
@@ -259,6 +192,7 @@ const TYPE_STACK: &str = "TypeError: ";
 pub(super) fn strings() -> impl Iterator<Item = &'static str> {
     [
         SYNTAX_PREFIX,
+        NOT_SUPPORTED_PREFIX,
         SLASH,
         COLON,
         FLAGS_PREFIX,
@@ -267,12 +201,11 @@ pub(super) fn strings() -> impl Iterator<Item = &'static str> {
         TYPE_STACK,
     ]
     .into_iter()
-    .chain(reason::ALL)
-    .chain(later::ALL)
+    .chain(validate::strings())
 }
 
 /// The wasm signatures of the engine's helpers, in [`emit_helpers`] order.
-pub(super) const TYPES: [(&[ValType], &[ValType]); 6] = {
+pub(super) const TYPES: [(&[ValType], &[ValType]); 7] = {
     use ValType::I32;
     [
         (&[I32, I32], &[I32]),           // __rx_compile(src, flags) -> prog | 0
@@ -281,6 +214,7 @@ pub(super) const TYPES: [(&[ValType], &[ValType]); 6] = {
         (&[I32, I32], &[I32]),           // __rx_canon(cp, mode) -> cp
         (&[I32, I32, I32], &[I32]),      // __rx_class_has(prog, class, cp) -> bool
         (&[], &[I32]),                   // __rx_load_fold() -> base | 0
+        (&[I32, I32], &[I32]),           // __rx_validate(src, bits) -> 0 | key | 1
     ]
 };
 
@@ -323,6 +257,12 @@ impl Helpers<'_> {
     pub(super) fn rx_load_fold(self) -> u32 {
         self.rx_compile() + 5
     }
+    /// `__rx_validate(src, bits) -> 0 | key | 1`: the guest port of the
+    /// compile-time parser (`emit/regexp/validate.rs`), called by
+    /// `__rx_compile` before it builds anything.
+    fn rx_validate(self) -> u32 {
+        self.rx_compile() + 6
+    }
 }
 
 /// Every helper body, in [`TYPES`] order.
@@ -338,6 +278,7 @@ pub(super) fn emit_helpers(
         vm::emit_canon(helpers, leaves),
         vm::emit_class_has(leaves),
         data::emit_load_fold(helpers, leaves),
+        validate::emit_validate(strings, helpers, leaves),
     ]
 }
 
@@ -371,6 +312,12 @@ fn unicode_find(helpers: Helpers<'_>) -> u32 {
     helpers.group(Group::Unicode)
 }
 
+/// `__unicode_in(base, count, cp)`, the second Unicode helper
+/// (`emit/unicode.rs`).
+fn unicode_in(helpers: Helpers<'_>) -> u32 {
+    helpers.group(Group::Unicode) + 1
+}
+
 /// `__case_simple(cp, upper)`, the third Unicode helper (`emit/unicode.rs`).
 fn case_simple(helpers: Helpers<'_>) -> u32 {
     helpers.group(Group::Unicode) + 2
@@ -378,7 +325,7 @@ fn case_simple(helpers: Helpers<'_>) -> u32 {
 
 /// The passive data segments, in data-section order (indices `0..`): their
 /// bytes, or none when their loader was shaken (design §3.8).
-pub(super) fn passive_segments(fold_kept: bool) -> [&'static [u8]; 1] {
+pub(super) fn passive_segments(fold_kept: bool) -> [Vec<u8>; 1] {
     [data::fold_segment(fold_kept)]
 }
 

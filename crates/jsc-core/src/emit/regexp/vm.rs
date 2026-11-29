@@ -944,6 +944,7 @@ mod regexp_vm {
         UNDEFINED_BITS, Unwind, collect_strings, sections::build_type_and_function_sections,
     };
     use crate::ir::{IrNode, IrProgram, IrStmt, JsStr};
+    use crate::regexp::SyntaxIssue;
 
     /// What a match produced.
     #[derive(Debug, PartialEq, Eq)]
@@ -1339,49 +1340,82 @@ mod regexp_vm {
 
     #[test]
     fn interim_construct_type_error() {
-        assert_threw(&exec("(?<x>a)", "", "a", 2), "TypeError", "named groups");
-        assert_threw(&exec("(?<=a)b", "", "ab", 2), "TypeError", "lookbehind");
-        assert_threw(
-            &exec("\\p{L}", "u", "a", 2),
-            "TypeError",
-            "property escapes",
+        // `SyntaxIssue::render` byte for byte: `regular expression /…/…: …`.
+        let not_supported = |pattern: &str, flags: &str, issue: SyntaxIssue| {
+            assert_threw(
+                &exec(pattern, flags, "a", 2),
+                "TypeError",
+                &issue.render(pattern, flags),
+            );
+        };
+        not_supported("(?<x>a)", "", SyntaxIssue::UnsupportedNamedGroup);
+        not_supported("(?<=a)b", "", SyntaxIssue::UnsupportedLookbehind);
+        not_supported("\\p{L}", "u", SyntaxIssue::UnsupportedPropertyEscape);
+        not_supported("(?i:a)", "", SyntaxIssue::UnsupportedModifiers);
+        not_supported("(?<x>a)\\k<x>", "", SyntaxIssue::UnsupportedNamedGroup);
+        not_supported("a", "d", SyntaxIssue::UnsupportedHasIndices);
+        not_supported("(?<=a)", "dv", SyntaxIssue::UnsupportedHasIndices);
+        not_supported("a", "v", SyntaxIssue::UnsupportedUnicodeSets);
+        // Invalid patterns stay SyntaxErrors, whatever later-stage construct
+        // they also hold, and whatever flag.
+        let invalid = |pattern: &str, flags: &str, issue: SyntaxIssue| {
+            assert_threw(
+                &exec(pattern, flags, "a", 2),
+                "SyntaxError",
+                &issue.render(pattern, flags),
+            );
+        };
+        invalid("(", "g", SyntaxIssue::UnterminatedGroup);
+        invalid("a", "gg", SyntaxIssue::InvalidFlags);
+        invalid("\\p{L}", "", SyntaxIssue::InvalidEscape);
+        invalid("(?ii:a)", "", SyntaxIssue::ModifiersRepeatedFlag);
+        invalid("]", "", SyntaxIssue::LoneBracket);
+        invalid("a{", "", SyntaxIssue::LoneBracket);
+        invalid("a**", "", SyntaxIssue::NothingToRepeat);
+        invalid("\\2(a)", "", SyntaxIssue::DecimalEscapeOutOfRange);
+        invalid("[z-a]", "", SyntaxIssue::ClassRangeOutOfOrder);
+        invalid("[\\d-z]", "u", SyntaxIssue::ClassEscapeInRange);
+        invalid("(?<x>a)(", "", SyntaxIssue::UnterminatedGroup);
+        invalid("(?<=a)\\2", "", SyntaxIssue::DecimalEscapeOutOfRange);
+        invalid("\\k<y>(?<x>a)", "", SyntaxIssue::UndefinedGroupName);
+        invalid("(?<x>a)(?<x>b)", "", SyntaxIssue::DuplicateGroupName);
+        invalid("(", "d", SyntaxIssue::UnterminatedGroup);
+        invalid("[a&&&b]", "v", SyntaxIssue::InvalidClassSetOperation);
+        invalid("[a&&b--c]", "v", SyntaxIssue::MixedClassSetOperators);
+        invalid("[(]", "v", SyntaxIssue::InvalidClassSetCharacter);
+        invalid("[^\\q{ab}]", "v", SyntaxIssue::NegatedMayContainStrings);
+        invalid(
+            "\\p{Basic_Emoji}",
+            "u",
+            SyntaxIssue::PropertyOfStringsWithoutV,
         );
-        assert_threw(&exec("(?i:a)", "", "a", 2), "TypeError", "modifiers");
-        assert_threw(&exec("a", "d", "a", 2), "TypeError", "flag 'd'");
-        assert_threw(&exec("a", "v", "a", 2), "TypeError", "flag 'v'");
-        // Invalid patterns stay SyntaxErrors.
+        invalid("\\\u{e9}", "", SyntaxIssue::InvalidEscape);
+        // Outside `u` a class escape range end is a union of the atoms.
+        assert_eq!(exec("[\\d-z]", "", "-", 2), matched(&[0, 1]));
+        assert_eq!(exec("^[\\d-z]+$", "", "1-z", 2), matched(&[0, 3]));
+        assert_eq!(exec("[\\d-z]", "", "y", 2), Outcome::NoMatch);
+        // A non-ASCII identity escape outside `u`: valid unless `ID_Continue`.
+        assert_eq!(exec("\\\u{20ac}", "", "\u{20ac}", 2), matched(&[0, 1]));
+    }
+
+    /// The `{n,m}` order is decided on the exact decimal values; matching
+    /// uses the saturated bounds.
+    #[test]
+    fn quantifier_order_is_exact() {
         assert_threw(
-            &exec("(", "g", "a", 2),
+            &exec("a{9007199254740992,9007199254740991}", "", "a", 2),
             "SyntaxError",
-            "Invalid regular expression: /(/g: Unterminated group",
+            &SyntaxIssue::QuantifierOutOfOrder.render("a{9007199254740992,9007199254740991}", ""),
         );
+        assert_eq!(exec("a{00002,3}", "", "aaaa", 2), matched(&[0, 3]));
         assert_threw(
-            &exec("a", "gg", "a", 2),
+            &exec("a{010,9}", "", "a", 2),
             "SyntaxError",
-            "Invalid flags supplied to RegExp constructor 'gg'",
+            "numbers out of order in {} quantifier",
         );
-        assert_threw(&exec("\\p{L}", "", "a", 2), "SyntaxError", "Invalid escape");
-        assert_threw(&exec("(?ii:a)", "", "a", 2), "SyntaxError", "Invalid group");
-        assert_threw(
-            &exec("]", "", "a", 2),
-            "SyntaxError",
-            "Lone quantifier brackets",
-        );
-        assert_threw(&exec("a**", "", "a", 2), "SyntaxError", "Nothing to repeat");
-        assert_threw(
-            &exec("\\2(a)", "", "a", 2),
-            "SyntaxError",
-            "Invalid decimal escape",
-        );
-        assert_threw(
-            &exec("[z-a]", "", "a", 2),
-            "SyntaxError",
-            "Range out of order",
-        );
-        assert_threw(
-            &exec("[\\d-z]", "", "a", 2),
-            "SyntaxError",
-            "Invalid character class",
+        assert_eq!(
+            exec("a{0,99999999999999999999}", "", "aa", 2),
+            matched(&[0, 2])
         );
     }
 }

@@ -300,7 +300,7 @@ pub(super) fn emit_data_section(
     functions: &[IrFunction],
     layout: FnLayout,
     bigints: bool,
-    passive: [&[u8]; 1],
+    passive: [Vec<u8>; 1],
 ) -> DataSection {
     let mut segments: Vec<(&JsStr, i32)> = offsets.iter().collect();
     segments.sort_by_key(|(_, offset)| *offset);
@@ -308,7 +308,7 @@ pub(super) fn emit_data_section(
     // The passive RegExp segments first: `memory.init` names them by index
     // (design/regexp.md §3.8).
     for bytes in passive {
-        data.passive(bytes.iter().copied());
+        data.passive(bytes);
     }
     // The static out-of-memory line and its iovec.
     let line = abi::OOM_LINE.as_bytes();
