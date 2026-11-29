@@ -761,23 +761,46 @@ fn regexp_property_tables_only_when_needed() {
             assert!(!carries(&wasm, text), "`{src}` carries `{text}`");
         }
     }
-    for (src, expected) in [
-        (r"/\p{L}/u.test('a')", "true"),
-        (r"/\P{L}/u.test('a')", "false"),
-        ("/[a--b]/v.test('a')", "true"),
-        (r#"new RegExp("\\p{L}", "u").test("a")"#, "true"),
+    // (completion source for `same`, printing program, expected output)
+    for (src, printed, expected) in [
+        (
+            r"/\p{L}/u.test('a')",
+            r"console.log(/\p{L}/u.test('a'))",
+            "true",
+        ),
+        (
+            r"/\P{L}/u.test('a')",
+            r"console.log(/\P{L}/u.test('a'))",
+            "false",
+        ),
+        (
+            "/[a--b]/v.test('a')",
+            "console.log(/[a--b]/v.test('a'))",
+            "true",
+        ),
+        (
+            r#"new RegExp("\\p{L}", "u").test("a")"#,
+            r#"console.log(new RegExp("\\p{L}", "u").test("a"))"#,
+            "true",
+        ),
         (
             r#"const s = ["\\p{", "L}"].join(""); "a".search(new RegExp(s, "u"))"#,
+            r#"const s = ["\\p{", "L}"].join(""); console.log("a".search(new RegExp(s, "u")))"#,
             "0",
         ),
-        (r#"/a/.constructor("\\p{L}", "u").test("b")"#, "true"),
+        (
+            r#"/a/.constructor("\\p{L}", "u").test("b")"#,
+            r#"console.log(/a/.constructor("\\p{L}", "u").test("b"))"#,
+            "true",
+        ),
         (
             r#""ab".split({ __proto__: /x/, source: "\\p{L}", flags: "u" }).length"#,
+            r#"console.log("ab".split({ __proto__: /x/, source: "\\p{L}", flags: "u" }).length)"#,
             "3",
         ),
     ] {
         same(src, expected);
-        let wasm = compile_with(&format!("console.log({src})"), options(false)).expect("compiles");
+        let wasm = compile_with(printed, options(false)).expect("compiles");
         for text in TABLE_TEXTS {
             assert!(carries(&wasm, text), "`{src}` lacks `{text}`");
         }
