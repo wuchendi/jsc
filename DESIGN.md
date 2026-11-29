@@ -2236,7 +2236,10 @@ carry the in-flight exception: `$exc_pending` and `$exc_value`.
 - `finally` runs on every exit edge — normal fall-through, throw, and any
   `return`/`break`/`continue` leaving the protected region. An abrupt exit is
   recorded in `$cf_kind`/`$cf_value` before the finalizer runs and resumed after
-  it; a finalizer that itself completes abruptly overrides the pending action
+  it. The finalizer sets the pending completion (and a pending exception) aside
+  on the operand stack, the stashed value rooted, and clears the channel, since
+  every call it makes clears `$cf_kind` on its own direct return; a normal
+  completion restores both. A finalizer that itself completes abruptly overrides the pending action
   (`try { return 1 } finally { return 2 }` returns `2`). A pending exception is
   re-propagated after a normally completing `finally`.
 - **Call-stack guard.** Every user function (and generator / async state
