@@ -11,6 +11,10 @@
 //! - [`vm`]: `__rx_match`, `__rx_canon`, `__rx_class_has` (design §3.4).
 //! - [`data`]: the passive data segment (`FOLD`, `ID_START`, `ID_CONTINUE`)
 //!   and `__rx_load_fold` (§3.8).
+//! - the object helpers `__rx_alloc`, `__rx_init`, `__rx_exec`,
+//!   `__rx_exec_generic`, `__rx_literal` and `__rx_escape` (§3.2) close the
+//!   group; their bodies live with the `RegExp` builtins in
+//!   `emit/builtins/regexp.rs`.
 //!
 //! Nothing here recurses on the wasm stack: the parser keeps its open
 //! groups in the node buffer, the compiler walks the nodes with an explicit
@@ -187,8 +191,8 @@ const SYNTAX_STACK: &str = "SyntaxError: ";
 /// The `.stack` prefix of a `TypeError`.
 const TYPE_STACK: &str = "TypeError: ";
 
-/// Every static string the engine looks up. A program that keeps the engine
-/// interns them (the holder rule's gate, X1-T3).
+/// Every static string the engine looks up, interned only in a program that
+/// can create a `RegExp` (`Helpers::regexp`, design/regexp.md §3.8).
 pub(super) fn strings() -> impl Iterator<Item = &'static str> {
     [
         SYNTAX_PREFIX,

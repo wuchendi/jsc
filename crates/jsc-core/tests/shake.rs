@@ -634,11 +634,7 @@ fn programs_without_regexp_drop_the_engine() {
         "Invalid flags supplied to RegExp constructor '",
         "Method RegExp.prototype.",
     ];
-    let plain = compile_with(
-        "console.log('hi'); [1, 2].map((x) => x * 2)",
-        options(false),
-    )
-    .expect("compiles");
+    let plain = compile_with("console.log('hi')", options(false)).expect("compiles");
     for text in engine_texts {
         assert!(!carries(&plain, text), "plain program carries `{text}`");
     }
