@@ -9830,7 +9830,6 @@ built-ins/Promise/all/resolve-throws-iterator-return-is-not-callable.js
 built-ins/Promise/all/resolve-throws-iterator-return-null-or-undefined.js
 built-ins/Promise/all/same-reject-function.js
 built-ins/Promise/all/species-get-error.js
-built-ins/Promise/allKeyed/ctx-non-ctor.js
 built-ins/Promise/allSettled/call-resolve-element-after-return.js
 built-ins/Promise/allSettled/call-resolve-element-items.js
 built-ins/Promise/allSettled/call-resolve-element.js
@@ -9934,7 +9933,6 @@ built-ins/Promise/allSettled/resolves-empty-array.js
 built-ins/Promise/allSettled/resolves-to-array.js
 built-ins/Promise/allSettled/returns-promise.js
 built-ins/Promise/allSettled/species-get-error.js
-built-ins/Promise/allSettledKeyed/ctx-non-ctor.js
 built-ins/Promise/any/call-reject-element-after-return.js
 built-ins/Promise/any/call-reject-element-items.js
 built-ins/Promise/any/capability-executor-called-twice.js
@@ -10341,7 +10339,6 @@ built-ins/Promise/resolve/resolve-poisoned-then.js
 built-ins/Promise/resolve/resolve-prms-cstm-then.js
 built-ins/Promise/resolve/resolve-self.js
 built-ins/Promise/resolve/resolve-thenable.js
-built-ins/Promise/try/ctx-non-ctor.js
 built-ins/Promise/try/ctx-non-object.js
 built-ins/Promise/undefined-newtarget.js
 built-ins/Promise/withResolvers/ctx-non-ctor.js
