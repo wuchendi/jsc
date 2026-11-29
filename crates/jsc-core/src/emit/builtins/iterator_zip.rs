@@ -135,7 +135,7 @@ pub(super) const STRINGS: [&str; 24] = [
 
 /// Push element `i` (i32 local) of the internal array whose base is in i32
 /// local `arr` (never a hole: the lists are filled by `__array_push`).
-fn load_elem(function: &mut FnBuilder<'_>, arr: u32, i: u32) {
+pub(super) fn load_elem(function: &mut FnBuilder<'_>, arr: u32, i: u32) {
     wasm!(function;
         LocalGet(arr), I32Load(m32(u64::from(abi::ARRAY_ELEMS_OFFSET))),
         LocalGet(i), I32Const(3), I32Shl, I32Add,
@@ -154,12 +154,12 @@ fn clear_elem(function: &mut FnBuilder<'_>, arr: u32, i: u32) {
 }
 
 /// Push the length of the internal array whose base is in i32 local `arr`.
-fn array_len(function: &mut FnBuilder<'_>, arr: u32) {
+pub(super) fn array_len(function: &mut FnBuilder<'_>, arr: u32) {
     wasm!(function; LocalGet(arr), I32Load(m32(u64::from(abi::ARRAY_LEN_OFFSET))));
 }
 
 /// Append the jsval in i64 local `value` to the internal array in `arr`.
-fn push(function: &mut FnBuilder<'_>, arr: u32, value: u32, helpers: Helpers<'_>) {
+pub(super) fn push(function: &mut FnBuilder<'_>, arr: u32, value: u32, helpers: Helpers<'_>) {
     wasm!(function; LocalGet(arr), LocalGet(value), Call(helpers.array_push), Drop);
 }
 

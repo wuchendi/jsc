@@ -1668,6 +1668,10 @@ pub(super) enum EagerKind {
     Every,
     /// `find(predicate)`.
     Find,
+    /// `includes(searchElement[, skippedElements])`.
+    Includes,
+    /// `join(separator)`.
+    Join,
 }
 
 impl EagerKind {
@@ -1680,6 +1684,8 @@ impl EagerKind {
             Self::Some => "some",
             Self::Every => "every",
             Self::Find => "find",
+            Self::Includes => "includes",
+            Self::Join => "join",
         }
     }
 }
@@ -1697,6 +1703,10 @@ pub(super) enum HelperKind {
     Drop,
     /// `flatMap(mapper)`.
     FlatMap,
+    /// `chunks(chunkSize)`.
+    Chunks,
+    /// `windows(windowSize[, undersized])`.
+    Windows,
 }
 
 impl HelperKind {
@@ -1708,13 +1718,15 @@ impl HelperKind {
             Self::Take => "take",
             Self::Drop => "drop",
             Self::FlatMap => "flatMap",
+            Self::Chunks => "chunks",
+            Self::Windows => "windows",
         }
     }
 }
 
 impl IteratorOp {
     /// Every op, in [`Builtin::ALL`] order.
-    const ALL: [IteratorOp; 23] = [
+    const ALL: [IteratorOp; 27] = [
         Self::From,
         Self::WrapNext,
         Self::WrapReturn,
@@ -1738,6 +1750,10 @@ impl IteratorOp {
         Self::Concat,
         Self::Zip,
         Self::ZipKeyed,
+        Self::Helper(HelperKind::Chunks),
+        Self::Helper(HelperKind::Windows),
+        Self::Eager(EagerKind::Includes),
+        Self::Eager(EagerKind::Join),
     ];
 
     /// The builtin's `name`.
@@ -2852,7 +2868,7 @@ impl StringOp {
 
 impl Builtin {
     /// Every builtin, in funcref-table (and `__fn_info`) order.
-    pub(super) const ALL: [Builtin; 558] = [
+    pub(super) const ALL: [Builtin; 562] = [
         Self::FunctionPrototype,
         Self::HasOwnProperty,
         Self::ObjectToString,
@@ -3320,6 +3336,10 @@ impl Builtin {
         Self::Iterator(IteratorOp::ALL[20]),
         Self::Iterator(IteratorOp::ALL[21]),
         Self::Iterator(IteratorOp::ALL[22]),
+        Self::Iterator(IteratorOp::ALL[23]),
+        Self::Iterator(IteratorOp::ALL[24]),
+        Self::Iterator(IteratorOp::ALL[25]),
+        Self::Iterator(IteratorOp::ALL[26]),
         Self::PromiseStatic(PromiseStaticOp::Combinator(CombinatorOp::ALL[0])),
         Self::PromiseStatic(PromiseStaticOp::Combinator(CombinatorOp::ALL[1])),
         Self::PromiseStatic(PromiseStaticOp::Combinator(CombinatorOp::ALL[2])),

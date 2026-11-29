@@ -307,7 +307,7 @@ jsval, or the **construct marker** `-(n + 1)` when the callee runs under `new`
 | `5 … 4+n` | the `n` user functions |
 | then | runtime helpers in a fixed order (§6.2): `__alloc` … `__to_number` |
 | then | `__invoke1`, `__async_step`, the two `new Promise` settlers, `new_string`, `__new_array`, `__has_own` |
-| then | the builtin bodies, one per `Builtin::ALL` entry (`emit/realm.rs`, 366 entries) |
+| then | the builtin bodies, one per `Builtin::ALL` entry (`emit/realm.rs`) |
 | then | `__to_primitive`, `__to_string`, `__add`, `__compare`, `__array_join`, `__to_object`, `__json_rep`, `__json_indent`, `__json_revive`, and the rest of §6.2 up to the private-name helpers |
 | then | the renderer helpers (§6.2), then `_start` |
 | then | the Unicode helpers (`emit/unicode.rs`), the `Math` helpers (`emit/libm.rs`), the promise engine (`emit/promise_engine.rs`, §6.7), then the allocator helpers (`emit/gc.rs`, §5.6) |
@@ -392,10 +392,14 @@ every proxy program after it (`__own_prop`, `__proxy_own_keys`).
 at the phase-4 close. The data
 segments are not shaken. `CompileOptions::full_runtime` turns the shake off.
 
-**Table.** A funcref table of exactly `n + 2 + 366` entries (min = max), filled
+**Table.** A funcref table of exactly `n + 2 + Builtin::ALL.len()` entries (min = max), filled
 by one active element segment: slots `0 … n-1` are the user functions, slots
 `n` and `n + 1` the two settlers, then the builtin bodies in `Builtin::ALL`
-order. A function value's `func_idx` is a slot in this table. Every module has
+order. Each body comes from `builtins/mod.rs::emit_builtin_body`, a
+`match` over every `Builtin` variant with no wildcard arm, so a new variant
+does not compile without a route; a family dispatch that receives a variant
+routed elsewhere emits an `unreachable` trap (`misrouted`), never an empty
+(invalid) body. A function value's `func_idx` is a slot in this table. Every module has
 the table, including one without user functions.
 
 **Memory.** One linear memory, `min` = the pages below the heap start,
@@ -658,7 +662,7 @@ are not in the object family; their flags reuse `CONSTRUCTOR` (`8`) and
 |---|---|---|---|---|
 | `0` `TYPE_STRING` | string | header, `len: u32 @4` (`STR_LEN_OFFSET`, UTF-16 code units), data `@8` (`STR_DATA_OFFSET`): Latin-1 bytes, or UTF-16LE units with `TWO_BYTE` | `8 + (len << two_byte)`, rounded | `string` |
 | `1` `TYPE_ARRAY` | array handle | prefix, `len: u32 @16`, `elems: u32 @20` → `TYPE_ELEMS` (`0` while capacity is 0) | 24 | `object` |
-| `2` `TYPE_OBJECT` | object | prefix; wrapper classes add `[[PrimitiveValue]]: i64 @16` (`WRAPPER_VALUE_OFFSET`) | 16 / 24 | `object` |
+| `2` `TYPE_OBJECT` | object | prefix (header flags `1` `NOT_EXTENSIBLE`, `2` `RAW_JSON` = `abi::OBJ_FLAG_RAW_JSON`, a `JSON.rawJSON` result, §5.1); wrapper classes add `[[PrimitiveValue]]: i64 @16` (`WRAPPER_VALUE_OFFSET`) | 16 / 24 | `object` |
 | `3` `TYPE_FUNCTION` | function | prefix, `func_idx: u32 @16`, reserved `u32 @20`, `env: i64 @24` | 32 | `function` |
 | `4` `TYPE_ENV` | closure environment (internal) | header, `count: u32 @4`, `cell: i64 × count @8` | `8 + 8·count` | — |
 | `5` `TYPE_CELL` | boxed binding (internal) | header, `value: i64 @4` | 12 | — |
@@ -715,7 +719,13 @@ open) and its `next` at `40`, the next pair index `u32` at `48`; zip: the
 internal arrays of the iterators at `16` (`undefined` once finished or
 removed), of their `next` methods at `32` and of the padding values
 followed by the `zipKeyed` keys at `40`, the mode `u32` at `48`, the keyed
-flag `u32` at `52`); no host reads the payload), `9` `CLASS_BIGINT` (a BigInt
+flag `u32` at `52`); `25` a `chunks` and `26` a `windows` helper (80
+bytes, `emit/builtins/iterator_chunks.rs`; the lazy-helper layout, with
+the size (`f64`) at `48`, the `windows` undersized mode at `56` (`true` =
+`"allow-partial"`, a non-reference) and at `16` `true` while no buffer
+exists, `undefined` once suspended at the final yield after the underlying
+iterator finished, or the internal `windows` buffer array); no host reads
+the payload), `9` `CLASS_BIGINT` (a BigInt
 wrapper, created only by `ToObject`, `[[BigIntData]]` at
 `WRAPPER_VALUE_OFFSET`), `10` `CLASS_REGEXP` (a `RegExp` instance, 40
 bytes, design/regexp.md §3.7: own-table entry 0 is always `lastIndex`
@@ -1234,7 +1244,7 @@ and never nests (`$__gc_busy`).
   | `2` classes `3` / `4` / `5` / `7` / `9` wrappers | jsval `@16` |
   | `2` class `10` `RegExp` | jsvals `[[OriginalSource]] @16`, `[[OriginalFlags]] @24`, raw program block `@32` (a `TYPE_RAW` leaf: group names are units inside it); emitted only in a program that can create a `RegExp` (§6.4) |
   | `2` class `11` stacks | jsval `[[DisposeCapability]] @16` (an internal array of three-slot `TYPE_ENV` dispose records); emitted only behind the disposal gate (§7.10.5) |
-  | `2` class `8` iterators | jsval `@16`; kinds `>= 16` (the `Iterator.from` wrapper `16`, the lazy helpers `17..=21`, the RegExp String Iterator `22`, the concat and zip helpers `23`, `24`, the async-from-sync iterator `32`) also jsvals `@32`, `@40`; helpers also `@56`, `@64`, `@72` (`@24`, `@28` and a helper's `f64 @48` are not references) |
+  | `2` class `8` iterators | jsval `@16`; kinds `>= 16` (the `Iterator.from` wrapper `16`, the lazy helpers `17..=21`, the RegExp String Iterator `22`, the concat and zip helpers `23`, `24`, the chunks and windows helpers `25`, `26`, the async-from-sync iterator `32`) also jsvals `@32`, `@40`; the lazy helpers `17..=21` also `@56`, `@64`, `@72` (`@24`, `@28` and a helper's `f64 @48` are not references) |
   | `3` `TYPE_FUNCTION` | jsval `env @24` (a bound function's `[target, boundThis, ...args]` array, a settler's resolving record) |
   | `4` `TYPE_ENV` | jsval slots `@8 + 8k`, `k < count @4`: closure envs, generator frames, async-generator request records, promise reaction / job / thenable-job records, resolving-function records, `Array.fromAsync` and `disposeAsync()` state, dispose records |
   | `5` `TYPE_CELL` | jsval `@4` (unaligned) |
@@ -1822,31 +1832,38 @@ blocks (description `"Symbol.iterator"`, ..). Every intrinsic address is a
 compile-time constant and the realm costs nothing at startup; user mutation
 works like on any object.
 
-Intrinsics, in image order: `%Object.prototype%` (`proto` `null`),
-`%Function.prototype%` (itself callable, returns `undefined`), the seven error
-prototypes (`Error`, `TypeError`, `RangeError`, `ReferenceError`,
-`SyntaxError`, `EvalError`, `URIError`), the global object
-(`CLASS_GLOBAL`), `Math`, `JSON`, `console`, the constructors (`Object`,
-`Function`, `Array`, `String`, `Number`, `Boolean`, the seven error
-constructors, `Map`, `Set`, `Promise`, `Date`, `Symbol`, `Iterator`; native
-error constructors inherit from `Error`, the rest from `%Function.prototype%`),
-the prototypes of `Array`, `String`, `Number`, `Boolean`, `Map`, `Set`,
-`Promise`, `Date`, `Symbol`, `%IteratorPrototype%` (`Iterator.prototype`:
-`[@@iterator]() { return this }`, and `constructor` / `@@toStringTag`
-accessors),
-`%ArrayIteratorPrototype%`, `%StringIteratorPrototype%`,
-`%MapIteratorPrototype%`, `%SetIteratorPrototype%` (each a `next`,
-inheriting `%IteratorPrototype%`), `%AsyncIteratorPrototype%`
-(`[@@asyncIterator]() { return this }`), `%GeneratorPrototype%` (inheriting
-`%IteratorPrototype%`), `%AsyncGeneratorPrototype%` (inheriting
-`%AsyncIteratorPrototype%`), and the
-hidden `Symbol.for` registry (`proto` `null`, unreachable from the global
-object; its table maps interned keys to the registered symbols),
-`Array.prototype[@@unscopables]` (`proto` `null`),
+Intrinsics, in image order (`realm.rs::intrinsics()`): `%Object.prototype%`
+(`proto` `null`), `%Function.prototype%` (itself callable, returns
+`undefined`), the nine error prototypes (`Error`, `TypeError`, `RangeError`,
+`ReferenceError`, `SyntaxError`, `EvalError`, `URIError`, `AggregateError`,
+`SuppressedError`), the global object (`CLASS_GLOBAL`), `Math`, `JSON`,
+`console`, the non-binary constructors in `BuiltinCtor::ALL` order
+(`Object`, `Function`, `Array`, `String`, `Number`, `Boolean`, the nine
+error constructors, `Map`, `Set`, `Promise`, `Date`, `Symbol`, `Iterator`,
+`WeakMap`, `WeakSet`, `WeakRef`, `FinalizationRegistry`, `BigInt`; native
+error constructors inherit from `Error`, the rest from
+`%Function.prototype%`), the prototypes of `Array`, `String`, `Number`,
+`Boolean`, `Map`, `Set`, `Promise`, `Date`, `Symbol`, `WeakMap`, `WeakSet`,
+`WeakRef`, `FinalizationRegistry`, `%IteratorPrototype%`
+(`Iterator.prototype`: `[@@iterator]() { return this }`, and `constructor` /
+`@@toStringTag` accessors), `%ArrayIteratorPrototype%`,
+`%StringIteratorPrototype%`, `%MapIteratorPrototype%`,
+`%SetIteratorPrototype%` (each a `next`, inheriting `%IteratorPrototype%`),
+`%AsyncIteratorPrototype%` (`[@@asyncIterator]() { return this }`),
+`%AsyncFromSyncIteratorPrototype%` (hidden), `%GeneratorPrototype%`
+(inheriting `%IteratorPrototype%`), `%AsyncGeneratorPrototype%` (inheriting
+`%AsyncIteratorPrototype%`), the hidden `Symbol.for` registry (`proto`
+`null`, unreachable from the global object; its table maps interned keys to
+the registered symbols), `Array.prototype[@@unscopables]` (`proto` `null`),
 `%WrapForValidIteratorPrototype%` and `%IteratorHelperPrototype%` (each a
 `next` / `return`, inheriting `%IteratorPrototype%`; the latter's
-`@@toStringTag` is `"Iterator Helper"`), and the hidden `%OutOfMemoryError%`
-(§5.6). The binary-data intrinsics are `%ArrayBuffer%`, `%DataView%`,
+`@@toStringTag` is `"Iterator Helper"`), the hidden `%OutOfMemoryError%`
+(§5.6), `%Proxy%` and `%Reflect%` (§6.11), the binary-data constructors and
+prototypes (below), `%BigInt.prototype%` (§6.10), `%RegExp%`,
+`%RegExp.prototype%` and `%RegExpStringIteratorPrototype%` (the RegExp
+intrinsics below), and last `%DisposableStack%`,
+`%DisposableStack.prototype%`, `%AsyncDisposableStack%` and
+`%AsyncDisposableStack.prototype%` (§7.10.4). The binary-data intrinsics are `%ArrayBuffer%`, `%DataView%`,
 `%TypedArray%` (not a global, `name` `"TypedArray"`), the twelve concrete
 typed-array constructors (each with `[[Prototype]]` `%TypedArray%`) and
 their prototypes (each inheriting `%TypedArray.prototype%`), in
@@ -1871,28 +1888,56 @@ Top-level `this` is the global object.
 
 **Accessor gate.** The accessor dispatch of `__get` / `__set` (and the
 inline accessor arms) is compiled only when `Helpers::has_accessors` is
-true: `sections.rs::program_has_accessors` (the program builds an accessor,
-reads a size inline, holds a computed key, names a gated constructor, has
-an `IrNode::Str` in its name list, or meets any condition that leaves the
-module whole: `shake::dynamic_key`, `shake::runtime_key` or `holds_global`,
-under which a listed builtin is reachable by a name no body mentions, e.g.
-`s["uni" + "on"](b)` or `globalThis["Set"]`), or a proxy, `RegExp`, or BigInt
-binary-data program forces it. Without it `__get` returns an accessor pair
-as a raw value. So every builtin that performs a `Get` that can reach an
-accessor no user code builds (an intrinsic getter such as
-`%Set.prototype%`'s `size`) must list the names that keep it in
-`program_has_accessors`: the Set methods (`union` .. `isDisjointFrom`, which
-read `size` off their argument through `GetSetRecord`) are listed through
-`SetMethodOp::ALL`. The `Iterator` statics (`from`, `concat`, `zip`,
-`zipKeyed`, whose `Get`s of `@@iterator`, `next`, `value`, `mode`,
-`padding` and `zipKeyed` values can reach any getter) need no name of
-their own: they are reachable only through `%Iterator%`, and naming
-`Iterator` (global, intrinsic or string) already opens the gate. Likewise
-a stack's `get disposed` (§7.10.4) is reachable only through
-`%DisposableStack%` / `%AsyncDisposableStack%`, so naming either
-(`STACK_NAMES`, a global or a string) or `disposed` opens the gate. A `Get`
-that can reach only a user accessor needs no name, because building that
-accessor (`MakeAccessor`) opens the gate.
+true; without it `__get` returns an accessor pair as a raw value. It is
+`sections.rs::program_has_accessors`, or forced by an open proxy gate (a
+trap runs user code at any access, §6.11), an open `RegExp` gate (the
+`source` / `flags` / flag getters of `%RegExp.prototype%`) or a binary-data
+program that holds a BigInt (a BigInt element read can leave an
+out-of-memory `RangeError` pending, §6.3). `program_has_accessors` is true
+when the program:
+
+- builds an accessor (`MakeAccessor`) or reads a size inline (`SizeRead`);
+- holds a computed key (`Index`, `IndexSet`, `IndexOpSet`, `SuperGet`,
+  `SuperSet`, `MethodCallUser` with a key that is not a string or number
+  literal);
+- names `Iterator`, a binary-data constructor (`BINARY_NAMES`) or a
+  disposable-stack constructor (`STACK_NAMES`: `DisposableStack`,
+  `AsyncDisposableStack`) as an intrinsic, a `GlobalGet` / `GlobalSet` or an
+  `IrNode::Str`;
+- has an `IrNode::Str` equal to one of `caller`, `arguments`, `size`,
+  `defineProperty`, `defineProperties`, `create`, `assign`, `allKeyed`,
+  `allSettledKeyed`, `__proto__`, `__defineGetter__`, `__defineSetter__`,
+  `constructor`, `getPrototypeOf`, `setPrototypeOf`, `description`,
+  `disposed`, or a Set
+  method name (`SetMethodOp::ALL`: `union` .. `isDisjointFrom`);
+- meets any condition that leaves the module whole (`shake::dynamic_key`,
+  `shake::runtime_key`, `holds_global`), under which a listed builtin is
+  reachable by a name no body mentions (`s["uni" + "on"](b)`,
+  `globalThis["Set"]`).
+
+The rule behind the list: a builtin whose `Get` can reach an accessor no
+user code builds (an intrinsic getter) must list the names that keep it. The
+Set methods read `size` (the `%Set.prototype%` / `%Map.prototype%` getter)
+off their argument through `GetSetRecord`; `Object.assign` and the keyed
+`Promise.allKeyed` / `allSettledKeyed` `[[Get]]` the value under every
+listed own key; `caller` / `arguments` are `%Function.prototype%`'s
+`%ThrowTypeError%` accessors, `description` the `%Symbol.prototype%` getter,
+`__proto__` the `%Object.prototype%` accessor, the binary names stand for
+the `length` / `buffer` / `byteLength` / `byteOffset` getters, and the stack
+names and `disposed` for the stacks' `get disposed` (§7.10.4), reachable
+only through `%DisposableStack%` / `%AsyncDisposableStack%`. The
+`Iterator` statics (`from`, `concat`, `zip`, `zipKeyed`, whose `Get`s of
+`@@iterator`, `next`, `value`, `mode`, `padding` and `zipKeyed` values can
+reach any getter) need no name of their own: they are reachable only through
+`%Iterator%`, whose name already opens the gate; `constructor` /
+`getPrototypeOf` / `setPrototypeOf` are listed because they reach
+`%IteratorPrototype%` (and its `constructor` / `@@toStringTag` accessors)
+without naming `Iterator`. A `Get` that can reach only a
+user accessor needs no name, because building that accessor opens the gate;
+so the other phase-5c builtins (`Iterator.prototype` `includes` / `chunks` /
+`windows` / `join`, `Promise.try`, `Error.isError`, `JSON.rawJSON` /
+`isRawJSON`, the URI functions, `getOrInsert` / `getOrInsertComputed`,
+`Object.groupBy` / `Map.groupBy`) add none.
 
 **Raw JSON gate.** `__json_rep` carries its raw JSON arm (a raw JSON object
 serializes as its `rawJSON` text, read from table entry 0) only when
@@ -1978,10 +2023,7 @@ arm, and neither the engine's static strings nor the `RegExp`
 `__prop_throw` fragments (modes `52..=59`) are interned. An open gate also
 forces `has_accessors`: a `RegExp`'s `source`, `flags` and flag getters
 live on `%RegExp.prototype%`, so `__get` needs its accessor dispatch even
-when the program builds no accessor of its own. (`program_has_accessors`
-likewise lists `allKeyed` / `allSettledKeyed` next to `assign`: like
-`Object.assign` they `[[Get]]` the value under every listed own key, which
-can be an accessor the program did not build.) With it open,
+when the program builds no accessor of its own. With it open,
 runtime shaking applies the **holder rule**: an entry owned by `%RegExp%`,
 `%RegExp.prototype%` or `%RegExpStringIteratorPrototype%` (a method by its
 key, the Symbol methods, the getters, the species accessor, `prototype` /
@@ -4689,7 +4731,7 @@ extra ones ignored). Inline code is only a guarded fast path over them.
 | `RegExp` | design/regexp.md (stage X1): regular expression literals (early errors at compile time, §8; each evaluation a fresh object over its site's cached program, §6.2 `__rx_literal`) and `RegExp(pattern, flags)` / `new RegExp(..)` (`IsRegExp`: `@@match`, else a `RegExp`; a call returns a regexp pattern whose `constructor` is `%RegExp%` when `flags` is `undefined`; a `RegExp` pattern gives its `[[OriginalSource]]` and, for `undefined` flags, `[[OriginalFlags]]`, a regexp-like one its `source` / `flags`; `GetPrototypeFromConstructor(new.target)`; pattern and flag errors are `SyntaxError`s with the literal's text), `get RegExp[@@species]`, `RegExp.escape` (a non-string a `TypeError`; a leading ASCII letter or decimal digit `\xHH`, `SyntaxCharacter` and `/` backslashed, the `ControlEscape` units `\t \n \v \f \r`, the other punctuators, white space, line terminators and lone surrogates `\xHH` / `\uHHHH` in lowercase hex, everything else copied); `exec` (`RegExpBuiltinExec`: `lastIndex = ToLength(Get(R, "lastIndex"))` on every call, `0` without `g` / `y`; the scan advances one unit, one code point under `u`; `g` / `y` store the match end and reset `lastIndex` to `0` on failure with a strict `Set`; the result array has `index`, `input`, `groups`: `undefined` without named groups, else a null-prototype object with one property per distinct name in first-appearance order, the participating group's text or `undefined`; with `d` then `indices`: a `[start, end]` pair per capture, `undefined` when unset, with `groups` holding the pairs by name, or `undefined`), `test` (`RegExpExec`, honouring a user `exec`, whose result must be an object or `null`), `toString` (generic), `source` (`EscapeRegExpPattern`), the generic `flags` getter (`dgimsuvy` from the eight getters) and the flag getters (on `%RegExp.prototype%` itself `undefined`, `source` `"(?:)"`, `flags` `""`; any other non-`RegExp` a `TypeError`); the Symbol methods, generic over an object `this` (else `TypeError`) and running `RegExpExec` with every `lastIndex` / `flags` / `exec` access in spec order: `[@@match]` (`flags` from `ToString(Get(rx, "flags"))`; without `g` one `RegExpExec`; with `g` `lastIndex = 0`, then each match's `ToString(result[0])` collected, an empty one advancing `lastIndex` by `AdvanceStringIndex` — a code point when `flags` holds `u` or `v` — and `null` when nothing matched), `[@@matchAll]` (`SpeciesConstructor(R, %RegExp%)`, `Construct(C, «R, flags»)`, the `ToLength`ed `lastIndex` copied onto the matcher, a RegExp String Iterator whose `next` yields each match — once without `g` — advancing past empty matches, completes on `null` or a throw, and throws `TypeError` on a foreign receiver or while running) `[@@search]` (`lastIndex` set to `0` and restored only when not already `SameValue`; the result's `index` or `-1`), `[@@replace]` (generic `this`; `flags = ToString(Get(rx, "flags"))`; with `g` `lastIndex` is reset and every `RegExpExec` result collected, an empty match advancing `lastIndex` by `AdvanceStringIndex`; each result's `length`, `0`, `index` (clamped), captures and `groups` are read in that order; a callable gets `(matched, …captures, position, S[, groups])`, else `GetSubstitution` with `$n` / `$nn` (the two-digit form when it names a capture) and `$<name>` (`ToString(Get(ToObject(groups), name))`, literal when `groups` is `undefined`); results before the previous match's end are skipped), `[@@split]` (`C = SpeciesConstructor(rx, %RegExp%)`, `splitter = Construct(C, «rx, flags + "y"»)` — `y` only when missing; a `RegExp` pattern whose new flags keep its `d i m s u v` bits reuses its program, so the intact `%RegExp%` does not recompile —, `lim = ToUint32(limit)` after the construction, `undefined` `2^32 − 1`; the sticky splitter is retried at each position, captures spliced in, an empty string `[]` when the splitter matches it, else `[S]`). The engine (§6.2): flags `d g i m s u v y`; lookahead and lookbehind, named groups and duplicate named groups with `\k<name>`, modifiers `(?ims-ims:…)` (X3); property escapes `\p{…}` / `\P{…}` (`General_Category`, `Script`, `Script_Extensions`, the 53 binary properties, and under `v` the seven properties of strings; exact names and aliases, Unicode 17.0.0) and the `v` flag (set operations `&&` / `--`, nested classes, `\q{…}`, classes with strings matched longest first) (X4); a backtrack stack past 4 Mi entries throws `RangeError: Maximum call stack size exceeded`. Not provided: `RegExp.prototype.compile` and the legacy statics (Annex B) |
 | errors | §7.7 |
 | generators | `%GeneratorPrototype%` `next`, `return`, `throw` |
-| iterators | `%IteratorPrototype%[@@iterator]`, `%AsyncIteratorPrototype%[@@asyncIterator]` (both return `this`); `%IteratorPrototype%[@@dispose]` and `%AsyncIteratorPrototype%[@@asyncDispose]` (§7.10.4); the `next` of the Array, String, Map and Set Iterator prototypes (a receiver that is not an iterator of the family throws `TypeError: next method called on incompatible receiver`); `Iterator` (abstract: calling it, or `new` with `new.target === Iterator`, throws `TypeError`; a subclass constructs), `Iterator.prototype` (`%IteratorPrototype%`, non-writable) with `constructor` (`%Iterator%`) and `@@toStringTag` (`"Iterator"`) accessors whose setters are `SetterThatIgnoresPrototypeProperties` (a `TypeError` on a non-object or on `Iterator.prototype` itself; an own data property on any other receiver); `Iterator.from(O)` (`GetIteratorFlattenable`: strings are iterated, other primitives throw `TypeError`; an iterator inheriting `Iterator.prototype` is returned as is, any other is wrapped in a `CLASS_ITERATOR` object of kind `16` over `%WrapForValidIteratorPrototype%`, whose `next` / `return` forward to the wrapped record, `next` read once); the lazy helpers `Iterator.prototype.map` / `filter` / `take` / `drop` / `flatMap` (`this` must be an object; the argument is validated first — a non-callable callback is a `TypeError`, a `take` / `drop` limit goes through `ToNumber` and `NaN` or a negative integer is a `RangeError` — closing `this` on failure; then `next` is read once and a helper object is returned without stepping). A helper's `next` steps the underlying iterator only on demand; a throwing callback, or a `flatMap` result that is not an object (a string included) or not iterable, closes the underlying iterator; `take` closes it once the limit is reached; a `next` / `return` while the helper runs throws `TypeError`; `return()` closes the underlying iterator (and a `flatMap`'s open inner one first) and completes the helper. The eager helpers `reduce` / `toArray` / `forEach` / `some` / `every` / `find` validate `this` and the callback the same way, read `next` once and consume the iterator, passing a counter as the callback's last argument (`reduce` without an initial value starts from the first value with counter `1`, and throws `TypeError` on an empty iterator); a throwing callback closes the iterator under its throw, `some` / `every` / `find` close it on an early result, and a throw from `next` or a result's `value` propagates without closing. `Iterator.concat(...items)` (`emit/builtins/iterator_zip.rs`) checks every item first (an object whose `@@iterator`, read once, is callable, else `TypeError`) and returns a helper (kind `23`) that opens the items one at a time (`Call(method, item)`, an object, `next` read once), yields each inner value in a fresh result (a done result's `value` is not read), and whose `return()` closes the open inner iterator (nothing before the first `next`); a throw from opening or stepping completes it without closing. `Iterator.zip(iterables, options)` / `Iterator.zipKeyed(iterables, options)` require an object `iterables`, then `options` (`undefined` or an object; `mode` is `undefined` = `"shortest"`, `"longest"` or `"strict"`, else `TypeError`; `padding` is read only for `"longest"`, `undefined` or an object); `zip` opens `GetIterator(iterables)` and each value with `GetIteratorFlattenable` (strings rejected), `zipKeyed` each own key (`[[OwnPropertyKeys]]` order, symbols included) whose `[[GetOwnProperty]]` is enumerable and whose value is not `undefined`; a throw closes the iterators opened so far in reverse order (then the input iterator, when opening a value threw). `"longest"` padding is `undefined`s, the first values of the `padding` iterable (closed when not exhausted; `zip`) or `Get(padding, key)` per key (`zipKeyed`). The helper (kind `24`) steps every iterator per `next` and yields a fresh array (`zip`) or null-prototype object (`zipKeyed`); a finished iterator ends `"shortest"` (closing the others), pads under `"longest"` until all are done, and under `"strict"` is a `TypeError` unless it is the first and every later one is done too; a throw from an iterator removes it and closes the others; `return()` closes every open iterator; all closing follows `IteratorCloseAll` (reverse order, the first throw wins). A program that names `Iterator`, `constructor`, `getPrototypeOf` or `setPrototypeOf` compiles the accessor dispatch of `__get` / `__set` |
+| iterators | `%IteratorPrototype%[@@iterator]`, `%AsyncIteratorPrototype%[@@asyncIterator]` (both return `this`); `%IteratorPrototype%[@@dispose]` and `%AsyncIteratorPrototype%[@@asyncDispose]` (§7.10.4); the `next` of the Array, String, Map and Set Iterator prototypes (a receiver that is not an iterator of the family throws `TypeError: next method called on incompatible receiver`); `Iterator` (abstract: calling it, or `new` with `new.target === Iterator`, throws `TypeError`; a subclass constructs), `Iterator.prototype` (`%IteratorPrototype%`, non-writable) with `constructor` (`%Iterator%`) and `@@toStringTag` (`"Iterator"`) accessors whose setters are `SetterThatIgnoresPrototypeProperties` (a `TypeError` on a non-object or on `Iterator.prototype` itself; an own data property on any other receiver); `Iterator.from(O)` (`GetIteratorFlattenable`: strings are iterated, other primitives throw `TypeError`; an iterator inheriting `Iterator.prototype` is returned as is, any other is wrapped in a `CLASS_ITERATOR` object of kind `16` over `%WrapForValidIteratorPrototype%`, whose `next` / `return` forward to the wrapped record, `next` read once); the lazy helpers `Iterator.prototype.map` / `filter` / `take` / `drop` / `flatMap` (`this` must be an object; the argument is validated first — a non-callable callback is a `TypeError`, a `take` / `drop` limit goes through `ToNumber` and `NaN`, a negative integer or a finite one past `2^53 - 1` is a `RangeError` (`+Infinity` is unlimited) — closing `this` on failure; then `next` is read once and a helper object is returned without stepping). The chunking helpers `chunks(chunkSize)` / `windows(windowSize, undersized)` (`emit/builtins/iterator_chunks.rs`, kinds `25`, `26`) validate without coercion — a size that is not a Number, `NaN`, infinite or non-integral is a `TypeError`, one outside `[1, 2^32 - 1]` a `RangeError`, then `undersized` must be `undefined` / `"only-full"` / `"allow-partial"`, else `TypeError` — closing `this` on failure; `chunks` yields fresh arrays of `chunkSize` values and a final shorter one, `windows` a fresh array per full sliding window, and under `"allow-partial"` the values seen when the iterator ends before ever filling one; after that final yield `return()` closes nothing. A helper's `next` steps the underlying iterator only on demand; a throwing callback, or a `flatMap` result that is not an object (a string included) or not iterable, closes the underlying iterator; `take` closes it once the limit is reached; a `next` / `return` while the helper runs throws `TypeError`; `return()` closes the underlying iterator (and a `flatMap`'s open inner one first) and completes the helper. The eager helpers `reduce` / `toArray` / `forEach` / `some` / `every` / `find` validate `this` and the callback the same way, read `next` once and consume the iterator, passing a counter as the callback's last argument (`reduce` without an initial value starts from the first value with counter `1`, and throws `TypeError` on an empty iterator); a throwing callback closes the iterator under its throw, `some` / `every` / `find` close it on an early result, and a throw from `next` or a result's `value` propagates without closing. `includes(searchElement, skippedElements)` takes `skippedElements` `undefined` (`0`) or a Number without coercion (`+Infinity` skips everything; `-Infinity`, a negative integer or one past `2^53 - 1` is a `RangeError`, `NaN` or a non-integral value a `TypeError`, closing `this`), skips that many values, compares the rest with `SameValueZero` and closes the iterator on a match; `join(separator)` takes `","` for `undefined`, else `ToString(separator)` before reading `next` (a throw closes `this`), and joins `ToString` of each value, `undefined` / `null` as `""` (a throwing `ToString` closes the iterator). `Iterator.concat(...items)` (`emit/builtins/iterator_zip.rs`) checks every item first (an object whose `@@iterator`, read once, is callable, else `TypeError`) and returns a helper (kind `23`) that opens the items one at a time (`Call(method, item)`, an object, `next` read once), yields each inner value in a fresh result (a done result's `value` is not read), and whose `return()` closes the open inner iterator (nothing before the first `next`); a throw from opening or stepping completes it without closing. `Iterator.zip(iterables, options)` / `Iterator.zipKeyed(iterables, options)` require an object `iterables`, then `options` (`undefined` or an object; `mode` is `undefined` = `"shortest"`, `"longest"` or `"strict"`, else `TypeError`; `padding` is read only for `"longest"`, `undefined` or an object); `zip` opens `GetIterator(iterables)` and each value with `GetIteratorFlattenable` (strings rejected), `zipKeyed` each own key (`[[OwnPropertyKeys]]` order, symbols included) whose `[[GetOwnProperty]]` is enumerable and whose value is not `undefined`; a throw closes the iterators opened so far in reverse order (then the input iterator, when opening a value threw). `"longest"` padding is `undefined`s, the first values of the `padding` iterable (closed when not exhausted; `zip`) or `Get(padding, key)` per key (`zipKeyed`). The helper (kind `24`) steps every iterator per `next` and yields a fresh array (`zip`) or null-prototype object (`zipKeyed`); a finished iterator ends `"shortest"` (closing the others), pads under `"longest"` until all are done, and under `"strict"` is a `TypeError` unless it is the first and every later one is done too; a throw from an iterator removes it and closes the others; `return()` closes every open iterator; all closing follows `IteratorCloseAll` (reverse order, the first throw wins). A program that names `Iterator`, `constructor`, `getPrototypeOf` or `setPrototypeOf` compiles the accessor dispatch of `__get` / `__set` |
 | `DisposableStack` / `AsyncDisposableStack` | §7.10.4: the constructors (`new` only), `use` / `adopt` / `defer` / `move`, `dispose` / `disposeAsync` (also `@@dispose` / `@@asyncDispose`), `get disposed`, `@@toStringTag` |
 | `ArrayBuffer` | `new ArrayBuffer(length, options)` (`length` 1; calling it without `new` is a `TypeError`): `ToIndex(length)`, then `options.maxByteLength` (read only when `options` is an object; `undefined` means fixed) through `ToIndex`, `length > maxByteLength` is `RangeError: Invalid array buffer max length`, then `GetPrototypeFromConstructor` (subclassable through `new.target`), then the allocation (§6.2; past `2^29` `RangeError: Array buffer allocation failed`); `ArrayBuffer.isView(v)` (`true` only for a typed array or `DataView`), `get [@@species]`; prototype getters `byteLength` (`0` when detached), `maxByteLength` (`byteLength` for a fixed buffer), `resizable`, `detached`; `resize(newLength)` (resizable only: `ToIndex`, then a detached buffer is a `TypeError`, then past `maxByteLength` `RangeError: ArrayBuffer.prototype.resize: Invalid length parameter`; shrinking zeroes the dropped bytes and keeps the block, growing within the block's capacity raises the length, beyond it allocates `min(maxByteLength, max(n, 2·capacity))` bytes and copies; an allocation failure leaves the buffer unchanged with the `RangeError` pending), `slice(start, end)` (relative indices, `SpeciesConstructor(O, %ArrayBuffer%)`; the result must be a different, non-detached, large-enough `ArrayBuffer`; the source is re-checked for detachment after the constructor and the copy clamped to its current length; never detaches), `transfer(newLength)` / `transferToFixedLength(newLength)` (`ArrayBufferCopyAndDetach`: `newLength` defaults to the current length, else `ToIndex`; a detached receiver is a `TypeError`; `transfer` keeps resizability with the same maximum, `transferToFixedLength` makes a fixed buffer; the new buffer, always from `%ArrayBuffer%`, takes over the old byte block without copying when `newLength` fits its capacity, else copies; the receiver is then detached: `data = 0`, both lengths `0`, `AB_FLAG_DETACHED` — the only way a program detaches a buffer), `@@toStringTag` `"ArrayBuffer"`. A receiver that is not an `ArrayBuffer` throws `TypeError: Method ArrayBuffer.prototype.<m> called on incompatible receiver` (a getter too, and `resize` on a fixed buffer); a detached receiver of `resize` / `slice` / `transfer*` throws `TypeError: Cannot perform ArrayBuffer.prototype.<m> on a detached ArrayBuffer`. Rendered per §6.9 |
 | typed arrays | `%TypedArray%` (`length` 0; calling or constructing it is `TypeError: Abstract class TypedArray not directly constructable`) with `from(source, mapFn, thisArg)` (`this` must be a constructor; an `@@iterator` source is drained to a list first, then `TypedArrayCreateFromConstructor(this, [len])` and each mapped value `Set`; else an array-like), `of(...items)`, `get [@@species]`; the concrete constructors `Int8Array`, `Uint8Array`, `Uint8ClampedArray`, `Int16Array`, `Uint16Array`, `Int32Array`, `Uint32Array`, `Float16Array` (IEEE binary16, rounding half to even straight from the `f64`), `Float32Array`, `Float64Array`, `BigInt64Array`, `BigUint64Array` (`length` 3; own and prototype `BYTES_PER_ELEMENT`, constant; calling one without `new` is a `TypeError`; subclassable through `new.target`, `GetPrototypeFromConstructor` at the spec's point of each overload), one builtin body per kind (`Builtin::Ctor(BuiltinCtor::Typed(kind))`) covering every overload: no argument or a non-object → `ToIndex(length)` and a fresh zeroed buffer (`RangeError: Invalid typed array length` past `2^29` bytes); a typed array → a copy of its current elements (`TypeError` when out of bounds or of the other content type, checked after the allocation as the spec orders; same kind `memory.copy`, else per element); an `ArrayBuffer` → a view (`ToIndex(byteOffset)`, `RangeError: Start offset of <Name> should be a multiple of <size>`; `ToIndex(length)` unless `undefined`; then a detached buffer is a `TypeError`; then a length-tracking view over a resizable buffer with `length` `undefined`, or a fixed one with `RangeError`s `Invalid typed array length`, `Byte length of <Name> should be a multiple of <size>`, `Start offset is outside the bounds of the buffer`); any other object → its `@@iterator` drained to a list when present, else an array-like (`length`, then `Get` of each index, converted in index order after the allocation). The BigInt kinds store through `ToBigInt` (a Number is a `TypeError`), keep the low 64 bits and read `BigInt`s, and never mix with the Number kinds: the typed-array overload, `set` and `TypedArraySpeciesCreate` throw `TypeError: Cannot mix BigInt and other types, use explicit conversions`. `%TypedArray.prototype%`: getters `buffer`, `byteLength`, `byteOffset`, `length` (the numeric ones `0` when out of bounds or detached; a non-typed-array receiver is the incompatible-receiver `TypeError`), `get [@@toStringTag]` (the kind's name, `undefined` for any other value, never throwing); `keys` / `values` (also `[@@iterator]`, the same function object) / `entries` (`CLASS_ITERATOR` kinds `0`..`2` over `%ArrayIteratorPrototype%`, whose `next` reads a typed array's length from the buffer witness, throws `TypeError: Cannot perform %ArrayIteratorPrototype%.next on a detached or out-of-bounds TypedArray` when it is out of bounds, and reads elements through `__ta_get`; the `GetIterator` fast paths do not cover typed arrays); `at`, `copyWithin`, `every`, `fill`, `filter`, `find`, `findIndex`, `findLast`, `findLastIndex`, `forEach`, `includes`, `indexOf`, `join`, `lastIndexOf`, `map`, `reduce`, `reduceRight`, `reverse`, `set` (array-like and typed-array sources; a same-buffer source of another kind goes through a temporary list, the same kind through an overlap-safe `memory.copy`), `slice`, `some`, `sort` (numeric with `-0 < +0` and `NaN` last, by value for the BigInt kinds, or by comparator; the stable merge sort of `Array.prototype.sort` over a private list, written back through `__ta_set`), `subarray` (never validates: an out-of-bounds source counts as length `0`; a length-tracking source with `end` `undefined` gives a length-tracking result), `toLocaleString`, `toReversed`, `toSorted`, `with`, and `toString` (the `Array.prototype.toString` function object) — each starts with `__ta_validate` (`set` / `subarray` only check the receiver) and follows the re-validation rule (§6.2); `map` / `filter` / `slice` / `subarray` create through `TypedArraySpeciesCreate` (the result is validated, must have at least the requested length and the same content type, else `TypeError`), `toReversed` / `toSorted` / `with` the receiver's kind; the integer-indexed exotic hooks (§6.3); `Object.prototype.toString` tags them through `get [@@toStringTag]`; rendered per §6.9. Base64 / hex, in the guest over code units: `Uint8Array.fromBase64(string, options)`, `Uint8Array.fromHex(string)`, `Uint8Array.prototype.toBase64(options)`, `toHex()`, `setFromBase64(string, options)`, `setFromHex(string)` (`setFrom*` return `{ read, written }`); a non-string argument is a `TypeError`, an `alphabet` other than `"base64"` / `"base64url"` or a `lastChunkHandling` other than `"loose"` / `"strict"` / `"stop-before-partial"` a `TypeError`, malformed input a `SyntaxError` thrown after writing the bytes decoded before it, `omitPadding` is `ToBoolean`, ASCII whitespace is skipped in base64; the options are read in spec order after the receiver and string checks and before the receiver's out-of-bounds `TypeError`; the decoder runs no user code (`setFrom*` write each byte straight into the target, the statics decode twice: counting, then into a fresh `Uint8Array`). Messages: `The input must be a string`, `The options argument must be an object`, `The receiver must be a Uint8Array`, `Invalid base64 string` / `Invalid hex string` (`SyntaxError`), `Invalid string length` (`RangeError`) |
