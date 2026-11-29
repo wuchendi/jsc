@@ -4569,7 +4569,13 @@ generator method (`*m(){}`, instance or static) — compiles to two uniform-ABI
 functions: a **constructor** that allocates a `TYPE_GENERATOR` handle and its
 frame without running the body, and a **state machine** `SM(sent, gen, …)` that
 resumes at `gen.state`. Every generator local lives in a frame cell, so locals
-survive suspension. The constructor is an ordinary lifted function value (not a
+survive suspension. A binding a closure captures that is declared inside a loop
+(a C-style `for (let …)` head, a `for-of`/`for-in` head, or a `let` / `const` /
+`class` / `catch` / `using` binding in a loop body) has its frame slot
+re-pointed at a fresh cell (`IrNode::EnvStore`) on each iteration or block
+entry — after the head's initializer and again before the update for
+`for (let …)`, copying the current value — so each closure keeps its
+iteration's binding while code after a suspend still reads the slot. The constructor is an ordinary lifted function value (not a
 constructor, so `new` throws a `TypeError`): it binds the parameters when
 called — defaults, destructuring and rest, exactly like an ordinary function,
 so a binding error throws from the call before any `next()` — into cells the

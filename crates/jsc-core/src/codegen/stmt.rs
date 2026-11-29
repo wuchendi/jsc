@@ -263,10 +263,7 @@ impl LowerCtx<'_> {
             ids.push(id);
             if let Some(slot) = self.env_slot_for_local(local) {
                 if self.shared.captured.contains(&id) {
-                    out.push(IrStmt::Expr(IrNode::CellSet {
-                        cell: Box::new(IrNode::EnvLoad(slot)),
-                        value: Box::new(IrNode::Hole),
-                    }));
+                    out.push(IrStmt::Expr(self.env_binding_init(slot, IrNode::Hole)));
                 }
             } else if self.is_cell(local) {
                 out.push(IrStmt::Decl {
@@ -293,10 +290,16 @@ impl LowerCtx<'_> {
                 continue;
             }
             if let Some(&slot) = frame.env_index.get(id) {
-                let hole_store = out[start..].iter().position(|stmt| {
-                    matches!(stmt, IrStmt::Expr(IrNode::CellSet { cell, value })
-                        if matches!(**cell, IrNode::EnvLoad(s) if s == slot)
-                            && matches!(**value, IrNode::Hole))
+                let hole_store = out[start..].iter().position(|stmt| match stmt {
+                    IrStmt::Expr(IrNode::CellSet { cell, value }) => {
+                        matches!(**cell, IrNode::EnvLoad(s) if s == slot)
+                            && matches!(**value, IrNode::Hole)
+                    }
+                    IrStmt::Expr(IrNode::EnvStore { slot: s, value }) => {
+                        *s == slot
+                            && matches!(&**value, IrNode::CellNew(v) if matches!(**v, IrNode::Hole))
+                    }
+                    _ => false,
                 });
                 if let Some(i) = hole_store {
                     out.remove(start + i);
@@ -352,7 +355,18 @@ impl LowerCtx<'_> {
     /// plain local.
     fn init_predeclared(&mut self, local: u32, id: u32, value: IrNode, out: &mut Vec<IrStmt>) {
         self.frame().lexical_tdz.remove(&id);
-        if self.env_slot_for_local(local).is_none() && self.is_cell(local) {
+        let env_slot = self.env_slot_for_local(local);
+        if let Some(slot) = env_slot
+            && self.frame().lexical_early.contains(&id)
+        {
+            // A closure captured the cell while in its TDZ: store into that
+            // cell. Otherwise the hole store is dropped by `settle_lexical`
+            // and the declaration creates the binding's cell itself.
+            out.push(IrStmt::Expr(IrNode::CellSet {
+                cell: Box::new(IrNode::EnvLoad(slot)),
+                value: Box::new(value),
+            }));
+        } else if env_slot.is_none() && self.is_cell(local) {
             // Bound as a `Decl` of a scratch local so the store never becomes
             // `main`'s completion value.
             out.push(IrStmt::Decl {
@@ -556,12 +570,19 @@ impl LowerCtx<'_> {
         let inner = inner_name.then(|| self.declare(&name.to_string(), false, class.span.lo.0));
         if let Some(local) = inner
             && self.is_cell(local)
-            && self.env_slot_for_local(local).is_none()
         {
-            seq.push(IrNode::Assign {
-                local,
-                value: Box::new(IrNode::CellNew(Box::new(IrNode::Undefined))),
-            });
+            match self.env_slot_for_local(local) {
+                None => seq.push(IrNode::Assign {
+                    local,
+                    value: Box::new(IrNode::CellNew(Box::new(IrNode::Undefined))),
+                }),
+                // In a loop body of a generator frame, each evaluation's
+                // methods capture their own inner-name cell.
+                Some(slot) if self.fresh_env_cell(slot) => {
+                    seq.push(self.env_binding_init(slot, IrNode::Undefined));
+                }
+                Some(_) => {}
+            }
         }
 
         // `extends <expr>`: the parent constructor and its `prototype`.
@@ -1252,13 +1273,12 @@ impl LowerCtx<'_> {
     /// holding `init`. An ordinary binding becomes a `Decl` (boxing a captured
     /// binding into a fresh cell); a generator local (an `env_backed` frame)
     /// instead stores into its pre-existing frame cell via `CellSet`, since
-    /// the generator constructor already allocated every frame cell.
+    /// the generator constructor already allocated every frame cell — or,
+    /// for a captured binding declared in a loop body, into a fresh cell
+    /// ([`Self::env_binding_init`]).
     pub(super) fn push_binding(&mut self, local: u32, init: IrNode, out: &mut Vec<IrStmt>) {
         if let Some(slot) = self.env_slot_for_local(local) {
-            out.push(IrStmt::Expr(IrNode::CellSet {
-                cell: Box::new(IrNode::EnvLoad(slot)),
-                value: Box::new(init),
-            }));
+            out.push(IrStmt::Expr(self.env_binding_init(slot, init)));
         } else if let Some(slot) = self.module_slot_for_local(local) {
             // A module binding initializes its pre-allocated module cell. Bound as
             // a `Decl` of its (otherwise unused) local, not an expression
@@ -2067,8 +2087,10 @@ impl LowerCtx<'_> {
     /// cell holding the current value once after the init and again at the start
     /// of the `update` slot, before the update expression. Closures created in an
     /// iteration keep that iteration's cell, while the update (also run on
-    /// `continue`) advances the next iteration's copy. Uncaptured bindings are
-    /// plain locals and need no copy.
+    /// `continue`) advances the next iteration's copy. In an `env_backed`
+    /// (generator / async) frame the binding's env slot is re-pointed at the
+    /// fresh cell instead ([`Self::per_iteration_copies`]). Uncaptured bindings
+    /// are plain locals (or keep their one frame cell) and need no copy.
     fn lower_for(
         &mut self,
         for_stmt: &swc_ecma_ast::ForStmt,
@@ -2083,7 +2105,7 @@ impl LowerCtx<'_> {
                     VarDeclOrExpr::VarDecl(var_decl) => {
                         self.lower_stmt(&Stmt::Decl(Decl::Var(var_decl.clone())), out)?;
                         if var_decl.kind != VarDeclKind::Var {
-                            per_iteration = self.innermost_cell_locals();
+                            per_iteration = self.per_iteration_copies();
                         }
                     }
                     VarDeclOrExpr::Expr(expr) => {
@@ -2102,16 +2124,8 @@ impl LowerCtx<'_> {
             self.breakable_dec();
             // The update runs after the body AND on every `continue`, so it lives
             // in the loop's `update` slot rather than being appended to `body`.
-            let copy = |local: u32| {
-                IrStmt::Expr(IrNode::Assign {
-                    local,
-                    value: Box::new(IrNode::CellNew(Box::new(IrNode::CellGet(Box::new(
-                        IrNode::Local(local),
-                    ))))),
-                })
-            };
-            out.extend(per_iteration.iter().copied().map(copy));
-            let mut update: Vec<IrStmt> = per_iteration.iter().copied().map(copy).collect();
+            out.extend(per_iteration.iter().cloned());
+            let mut update = per_iteration;
             if let Some(expr) = &for_stmt.update {
                 update.push(IrStmt::Expr(self.lower_expr(expr)?));
             }

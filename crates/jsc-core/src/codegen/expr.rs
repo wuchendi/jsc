@@ -700,15 +700,24 @@ impl LowerCtx<'_> {
         self.push_scope();
         let local = self.declare(name, false, id);
         let env_slot = self.env_slot_for_local(local);
+        let fresh = env_slot.is_some_and(|slot| self.fresh_env_cell(slot));
         let value = self.lower_function_value(function, &JsStr::from(name));
         self.pop_scope();
         let value = value?;
-        // In a generator frame the cell is a pre-created frame cell.
+        // In a generator frame the cell is a pre-created frame cell, or (in a
+        // loop body) a fresh one created before the function captures it.
         if let Some(slot) = env_slot {
-            return Ok(IrNode::CellSet {
+            let set = IrNode::CellSet {
                 cell: Box::new(IrNode::EnvLoad(slot)),
                 value: Box::new(value),
-            });
+            };
+            if fresh {
+                return Ok(IrNode::Seq(vec![
+                    self.env_binding_init(slot, IrNode::Undefined),
+                    set,
+                ]));
+            }
+            return Ok(set);
         }
         Ok(IrNode::Seq(vec![
             IrNode::Assign {
