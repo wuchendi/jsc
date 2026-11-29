@@ -377,3 +377,23 @@ fn await_using_allocating_between_awaits_gc_stress() {
         "bbbbb,aaaaa\n",
     );
 }
+
+/// `__prop_throw`'s `select` chain with the disposal arms present: a
+/// disposal mode picks its own fragments, and a non-disposal keyed mode in
+/// the same program still picks its own (both arms of each `select`).
+#[test]
+fn keyed_throw_chain_picks_both_arms_with_the_gate_open() {
+    assert_output(
+        "function t(f) { try { f(); } catch (e) { console.log(e.message); } }
+         t(() => { using x = 1; });
+         t(() => { using x = {}; });
+         t(() => { using x = { [Symbol.dispose]: 0 }; });
+         t(() => { const o = Object.freeze({ p: 1 }); o.p = 2; });
+         t(() => { delete Object.freeze({ q: 1 }).q; });",
+        "Disposable resource 1 is not an object\n\
+         Object does not have a Symbol.dispose method\n\
+         Symbol.dispose is not a function\n\
+         Cannot assign to read only property 'p' of object\n\
+         Cannot delete property 'q' of object\n",
+    );
+}
