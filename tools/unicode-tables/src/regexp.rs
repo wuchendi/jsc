@@ -7,6 +7,11 @@
 //! `ID_Start` / `ID_Continue` scalars of `unicode-id-start`, the crate behind
 //! swc's identifier rules, so the guest parser's group names and identity
 //! escapes agree with the compile-time parser (`crates/jsc-core/src/regexp`).
+//!
+//! `data/` holds only the Unicode Character Database files this generator
+//! reads, verbatim, each with its version header asserted to be exactly
+//! [`UNICODE_VERSION`]. They are © Unicode, Inc., under the Unicode License
+//! v3 (SPDX `Unicode-3.0`), whose text is `data/LICENSE`.
 
 use std::collections::HashMap;
 
@@ -60,7 +65,9 @@ impl Run {
 fn simple_folding() -> Result<HashMap<u32, u32>, String> {
     let first = CASE_FOLDING.lines().next().unwrap_or_default();
     if first != format!("# CaseFolding-{UNICODE_VERSION}.txt") {
-        return Err(format!("CaseFolding.txt is not {UNICODE_VERSION}: {first}"));
+        return Err(format!(
+            "data/CaseFolding.txt must be Unicode {UNICODE_VERSION}, its header is {first:?}"
+        ));
     }
     let hex =
         |field: &str| u32::from_str_radix(field.trim(), 16).map_err(|e| format!("{field:?}: {e}"));
