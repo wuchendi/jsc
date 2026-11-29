@@ -215,6 +215,7 @@ fn module_graphs(helpers: Helpers<'_>) -> impl Iterator<Item = (u32, Vec<u32>)> 
         gc::helper_graph(helpers),
         binary::helper_graph(helpers),
         super::bigint::helper_graph(helpers),
+        super::regexp::helper_graph(helpers),
     ]
     .into_iter()
     .flatten()

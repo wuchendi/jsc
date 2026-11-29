@@ -65,11 +65,13 @@ pub(super) enum Group {
     Binary,
     /// [`Big`].
     Bigint,
+    /// The `RegExp` engine ([`regexp::TYPES`]).
+    Regexp,
 }
 
 impl Group {
     /// Every group, in function-index order.
-    const ALL: [Group; 15] = [
+    const ALL: [Group; 16] = [
         Self::Core,
         Self::Dtoa,
         Self::Tail,
@@ -85,6 +87,7 @@ impl Group {
         Self::Extra,
         Self::Binary,
         Self::Bigint,
+        Self::Regexp,
     ];
 
     /// The number of functions in the group.
@@ -105,6 +108,7 @@ impl Group {
             Self::Extra => EXTRA.len(),
             Self::Binary => binary::TYPES.len(),
             Self::Bigint => BIGINT.len(),
+            Self::Regexp => regexp::TYPES.len(),
         }
     }
 
@@ -128,6 +132,7 @@ impl Group {
             Self::Extra => of(&EXTRA),
             Self::Binary => binary::TYPES.to_vec(),
             Self::Bigint => of(&BIGINT),
+            Self::Regexp => regexp::TYPES.to_vec(),
             Self::Settlers | Self::Builtins => return None,
         })
     }
@@ -187,6 +192,7 @@ impl Group {
                 }
             }
             Self::Bigint => of(&BIGINT, cx, sink),
+            Self::Regexp => sink(regexp::emit_helpers(strings, helpers, leaves)),
         }
     }
 
