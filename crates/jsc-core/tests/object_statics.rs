@@ -507,7 +507,7 @@ fn group_by() {
         ),
         (
             r"let o = Object.groupBy([1, 2, 3], function (i) { return i % 2 === 0 ? 'even' : 'odd' }); console.log(Object.getPrototypeOf(o), o.hasOwnProperty, Object.keys(o).join(), o.odd.join(), o.even.join(), Array.isArray(o.odd))",
-            "null undefined odd,even 1,3 2\n",
+            "null undefined odd,even 1,3 2 true\n",
         ),
         (
             r"let s = {toString: function () { return 1 }}; let o = Object.groupBy([1, '1', s], function (v) { return v }); console.log(Object.keys(o).join(), o['1'].length, o['1'][2] === s)",
