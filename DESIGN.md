@@ -5212,6 +5212,7 @@ steps.
 - All remaining early errors.
 - ES modules: `import`/`export` across files, bundled at compile time into one
   module.
+- ES modules: see design/modules.md (design, pending approval).
 - `RegExp` (phase 5b, done: design/regexp.md, §6.2, §7.9); `BigInt`
   (phase 5b, done: §6.10).
 - Binary data: `ArrayBuffer`, typed arrays (incl. `Float16Array` and the
