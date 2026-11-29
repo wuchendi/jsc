@@ -555,7 +555,7 @@ const NULLISH_ERROR_STRS: [&str; 9] = [
 
 /// The `(prefix, suffix)` fragments `__prop_throw` wraps around `String(key)`
 /// for each keyed `TypeError` mode, indexed by mode.
-const PROP_KEYED_MSGS: [(i32, &str, &str); 41] = [
+const PROP_KEYED_MSGS: [(i32, &str, &str); 43] = [
     (
         PROP_THROW_READ_ONLY,
         "Cannot assign to read only property '",
@@ -733,6 +733,16 @@ const PROP_KEYED_MSGS: [(i32, &str, &str); 41] = [
         "Object does not have a ",
         " method",
     ),
+    (
+        PROP_THROW_DSTACK_RECEIVER,
+        "Method DisposableStack.prototype.",
+        " called on incompatible receiver",
+    ),
+    (
+        PROP_THROW_ADSTACK_RECEIVER,
+        "Method AsyncDisposableStack.prototype.",
+        " called on incompatible receiver",
+    ),
 ];
 /// The `.message` and `.stack` of the `RangeError` `__array_set_length` raises
 /// for a `length` write whose value is not a valid array length.
@@ -891,8 +901,8 @@ const fn is_regexp_prop_mode(mode: i32) -> bool {
 }
 /// `__prop_throw`'s `mode` argument: a `using` / `await using` resource (the
 /// `key`, the value itself) that is not an object (DESIGN.md §7.10.5).
-/// Modes `68..=75` belong to explicit resource management: `68`..`70` here,
-/// `71` / `72` the stack receivers (stage T3), `73..=75` reserved. Their
+/// Modes `68..=75` belong to explicit resource management: `68`..`72` here
+/// (`71` / `72` the stack receivers), `73..=75` reserved. Their
 /// fragments are interned and their arms emitted only behind the disposal
 /// gate ([`Helpers::disposal`]).
 const PROP_THROW_DISPOSE_NOT_OBJECT: i32 = 68;
@@ -903,6 +913,13 @@ const PROP_THROW_DISPOSE_NOT_CALLABLE: i32 = 69;
 /// `__prop_throw`'s `mode` argument: a resource without a dispose method
 /// (the `key` names the method looked up).
 const PROP_THROW_NOT_DISPOSABLE: i32 = 70;
+/// `__prop_throw`'s `mode` argument: a `%DisposableStack.prototype%` member
+/// (the `key`) called on a receiver that is not a `DisposableStack`.
+const PROP_THROW_DSTACK_RECEIVER: i32 = 71;
+/// `__prop_throw`'s `mode` argument: an `%AsyncDisposableStack.prototype%`
+/// member (the `key`) called on a receiver that is not an
+/// `AsyncDisposableStack`.
+const PROP_THROW_ADSTACK_RECEIVER: i32 = 72;
 
 /// Whether `mode` is one of the explicit-resource-management
 /// `__prop_throw` modes (`68..=75`).

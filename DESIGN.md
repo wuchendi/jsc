@@ -711,7 +711,10 @@ bytes, design/regexp.md §3.7: own-table entry 0 is always `lastIndex`
 `16` (`REGEXP_SOURCE_OFFSET`), `[[OriginalFlags]]: i64` at `24`, the raw
 program block ref `u32` at `32` (`0` = `[[RegExpMatcher]]` absent, only
 between `RegExpAlloc` and `RegExpInitialize`) and the eight flag bits `u32`
-at `36` (`d=1 g=2 i=4 m=8 s=16 u=32 v=64 y=128`)).
+at `36` (`d=1 g=2 i=4 m=8 s=16 u=32 v=64 y=128`)), `11`
+`CLASS_DISPOSABLE_STACK` (a `DisposableStack` or `AsyncDisposableStack`, 32
+bytes, §7.10.4: `[[DisposeCapability]]: i64` at `16`, the state bits `u32`
+at `24` — `1` disposed, `2` async).
 
 Notes per kind:
 
@@ -1216,9 +1219,10 @@ and never nests (`$__gc_busy`).
   | `2` `TYPE_OBJECT` classes `0` ordinary, `1` error, `2` arguments, `6` global | prefix only (an inline table is reached through `props`) |
   | `2` classes `3` / `4` / `5` / `7` / `9` wrappers | jsval `@16` |
   | `2` class `10` `RegExp` | jsvals `[[OriginalSource]] @16`, `[[OriginalFlags]] @24`, raw program block `@32` (a `TYPE_RAW` leaf: group names are units inside it); emitted only in a program that can create a `RegExp` (§6.4) |
+  | `2` class `11` stacks | jsval `[[DisposeCapability]] @16` (an internal array of three-slot `TYPE_ENV` dispose records); emitted only behind the disposal gate (§7.10.5) |
   | `2` class `8` iterators | jsval `@16`; kinds `>= 16` (the `Iterator.from` wrapper `16`, the lazy helpers `17..=21`, the RegExp String Iterator `22`, the async-from-sync iterator `32`) also jsvals `@32`, `@40`; helpers also `@56`, `@64`, `@72` (`@24`, `@28` and a helper's `f64 @48` are not references) |
   | `3` `TYPE_FUNCTION` | jsval `env @24` (a bound function's `[target, boundThis, ...args]` array, a settler's resolving record) |
-  | `4` `TYPE_ENV` | jsval slots `@8 + 8k`, `k < count @4`: closure envs, generator frames, async-generator request records, promise reaction / job / thenable-job records, resolving-function records, `Array.fromAsync` state |
+  | `4` `TYPE_ENV` | jsval slots `@8 + 8k`, `k < count @4`: closure envs, generator frames, async-generator request records, promise reaction / job / thenable-job records, resolving-function records, `Array.fromAsync` and `disposeAsync()` state, dispose records |
   | `5` `TYPE_CELL` | jsval `@4` (unaligned) |
   | `6` `TYPE_MAP`, `7` `TYPE_SET` | raw ref `index @20`, jsval `entries @24` |
   | `8` `TYPE_PROMISE` | raw `reactions @20`, jsval `value @24`, raw `rejected_next @36` |
@@ -4647,6 +4651,7 @@ extra ones ignored). Inline code is only a guarded fast path over them.
 | errors | §7.7 |
 | generators | `%GeneratorPrototype%` `next`, `return`, `throw` |
 | iterators | `%IteratorPrototype%[@@iterator]`, `%AsyncIteratorPrototype%[@@asyncIterator]` (both return `this`); `%IteratorPrototype%[@@dispose]` and `%AsyncIteratorPrototype%[@@asyncDispose]` (§7.10.4); the `next` of the Array, String, Map and Set Iterator prototypes (a receiver that is not an iterator of the family throws `TypeError: next method called on incompatible receiver`); `Iterator` (abstract: calling it, or `new` with `new.target === Iterator`, throws `TypeError`; a subclass constructs), `Iterator.prototype` (`%IteratorPrototype%`, non-writable) with `constructor` (`%Iterator%`) and `@@toStringTag` (`"Iterator"`) accessors whose setters are `SetterThatIgnoresPrototypeProperties` (a `TypeError` on a non-object or on `Iterator.prototype` itself; an own data property on any other receiver); `Iterator.from(O)` (`GetIteratorFlattenable`: strings are iterated, other primitives throw `TypeError`; an iterator inheriting `Iterator.prototype` is returned as is, any other is wrapped in a `CLASS_ITERATOR` object of kind `16` over `%WrapForValidIteratorPrototype%`, whose `next` / `return` forward to the wrapped record, `next` read once); the lazy helpers `Iterator.prototype.map` / `filter` / `take` / `drop` / `flatMap` (`this` must be an object; the argument is validated first — a non-callable callback is a `TypeError`, a `take` / `drop` limit goes through `ToNumber` and `NaN` or a negative integer is a `RangeError` — closing `this` on failure; then `next` is read once and a helper object is returned without stepping). A helper's `next` steps the underlying iterator only on demand; a throwing callback, or a `flatMap` result that is not an object (a string included) or not iterable, closes the underlying iterator; `take` closes it once the limit is reached; a `next` / `return` while the helper runs throws `TypeError`; `return()` closes the underlying iterator (and a `flatMap`'s open inner one first) and completes the helper. The eager helpers `reduce` / `toArray` / `forEach` / `some` / `every` / `find` validate `this` and the callback the same way, read `next` once and consume the iterator, passing a counter as the callback's last argument (`reduce` without an initial value starts from the first value with counter `1`, and throws `TypeError` on an empty iterator); a throwing callback closes the iterator under its throw, `some` / `every` / `find` close it on an early result, and a throw from `next` or a result's `value` propagates without closing. A program that names `Iterator`, `constructor`, `getPrototypeOf` or `setPrototypeOf` compiles the accessor dispatch of `__get` / `__set` |
+| `DisposableStack` / `AsyncDisposableStack` | §7.10.4: the constructors (`new` only), `use` / `adopt` / `defer` / `move`, `dispose` / `disposeAsync` (also `@@dispose` / `@@asyncDispose`), `get disposed`, `@@toStringTag` |
 | `ArrayBuffer` | `new ArrayBuffer(length, options)` (`length` 1; calling it without `new` is a `TypeError`): `ToIndex(length)`, then `options.maxByteLength` (read only when `options` is an object; `undefined` means fixed) through `ToIndex`, `length > maxByteLength` is `RangeError: Invalid array buffer max length`, then `GetPrototypeFromConstructor` (subclassable through `new.target`), then the allocation (§6.2; past `2^29` `RangeError: Array buffer allocation failed`); `ArrayBuffer.isView(v)` (`true` only for a typed array or `DataView`), `get [@@species]`; prototype getters `byteLength` (`0` when detached), `maxByteLength` (`byteLength` for a fixed buffer), `resizable`, `detached`; `resize(newLength)` (resizable only: `ToIndex`, then a detached buffer is a `TypeError`, then past `maxByteLength` `RangeError: ArrayBuffer.prototype.resize: Invalid length parameter`; shrinking zeroes the dropped bytes and keeps the block, growing within the block's capacity raises the length, beyond it allocates `min(maxByteLength, max(n, 2·capacity))` bytes and copies; an allocation failure leaves the buffer unchanged with the `RangeError` pending), `slice(start, end)` (relative indices, `SpeciesConstructor(O, %ArrayBuffer%)`; the result must be a different, non-detached, large-enough `ArrayBuffer`; the source is re-checked for detachment after the constructor and the copy clamped to its current length; never detaches), `transfer(newLength)` / `transferToFixedLength(newLength)` (`ArrayBufferCopyAndDetach`: `newLength` defaults to the current length, else `ToIndex`; a detached receiver is a `TypeError`; `transfer` keeps resizability with the same maximum, `transferToFixedLength` makes a fixed buffer; the new buffer, always from `%ArrayBuffer%`, takes over the old byte block without copying when `newLength` fits its capacity, else copies; the receiver is then detached: `data = 0`, both lengths `0`, `AB_FLAG_DETACHED` — the only way a program detaches a buffer), `@@toStringTag` `"ArrayBuffer"`. A receiver that is not an `ArrayBuffer` throws `TypeError: Method ArrayBuffer.prototype.<m> called on incompatible receiver` (a getter too, and `resize` on a fixed buffer); a detached receiver of `resize` / `slice` / `transfer*` throws `TypeError: Cannot perform ArrayBuffer.prototype.<m> on a detached ArrayBuffer`. Rendered per §6.9 |
 | typed arrays | `%TypedArray%` (`length` 0; calling or constructing it is `TypeError: Abstract class TypedArray not directly constructable`) with `from(source, mapFn, thisArg)` (`this` must be a constructor; an `@@iterator` source is drained to a list first, then `TypedArrayCreateFromConstructor(this, [len])` and each mapped value `Set`; else an array-like), `of(...items)`, `get [@@species]`; the concrete constructors `Int8Array`, `Uint8Array`, `Uint8ClampedArray`, `Int16Array`, `Uint16Array`, `Int32Array`, `Uint32Array`, `Float16Array` (IEEE binary16, rounding half to even straight from the `f64`), `Float32Array`, `Float64Array`, `BigInt64Array`, `BigUint64Array` (`length` 3; own and prototype `BYTES_PER_ELEMENT`, constant; calling one without `new` is a `TypeError`; subclassable through `new.target`, `GetPrototypeFromConstructor` at the spec's point of each overload), one builtin body per kind (`Builtin::Ctor(BuiltinCtor::Typed(kind))`) covering every overload: no argument or a non-object → `ToIndex(length)` and a fresh zeroed buffer (`RangeError: Invalid typed array length` past `2^29` bytes); a typed array → a copy of its current elements (`TypeError` when out of bounds or of the other content type, checked after the allocation as the spec orders; same kind `memory.copy`, else per element); an `ArrayBuffer` → a view (`ToIndex(byteOffset)`, `RangeError: Start offset of <Name> should be a multiple of <size>`; `ToIndex(length)` unless `undefined`; then a detached buffer is a `TypeError`; then a length-tracking view over a resizable buffer with `length` `undefined`, or a fixed one with `RangeError`s `Invalid typed array length`, `Byte length of <Name> should be a multiple of <size>`, `Start offset is outside the bounds of the buffer`); any other object → its `@@iterator` drained to a list when present, else an array-like (`length`, then `Get` of each index, converted in index order after the allocation). The BigInt kinds store through `ToBigInt` (a Number is a `TypeError`), keep the low 64 bits and read `BigInt`s, and never mix with the Number kinds: the typed-array overload, `set` and `TypedArraySpeciesCreate` throw `TypeError: Cannot mix BigInt and other types, use explicit conversions`. `%TypedArray.prototype%`: getters `buffer`, `byteLength`, `byteOffset`, `length` (the numeric ones `0` when out of bounds or detached; a non-typed-array receiver is the incompatible-receiver `TypeError`), `get [@@toStringTag]` (the kind's name, `undefined` for any other value, never throwing); `keys` / `values` (also `[@@iterator]`, the same function object) / `entries` (`CLASS_ITERATOR` kinds `0`..`2` over `%ArrayIteratorPrototype%`, whose `next` reads a typed array's length from the buffer witness, throws `TypeError: Cannot perform %ArrayIteratorPrototype%.next on a detached or out-of-bounds TypedArray` when it is out of bounds, and reads elements through `__ta_get`; the `GetIterator` fast paths do not cover typed arrays); `at`, `copyWithin`, `every`, `fill`, `filter`, `find`, `findIndex`, `findLast`, `findLastIndex`, `forEach`, `includes`, `indexOf`, `join`, `lastIndexOf`, `map`, `reduce`, `reduceRight`, `reverse`, `set` (array-like and typed-array sources; a same-buffer source of another kind goes through a temporary list, the same kind through an overlap-safe `memory.copy`), `slice`, `some`, `sort` (numeric with `-0 < +0` and `NaN` last, by value for the BigInt kinds, or by comparator; the stable merge sort of `Array.prototype.sort` over a private list, written back through `__ta_set`), `subarray` (never validates: an out-of-bounds source counts as length `0`; a length-tracking source with `end` `undefined` gives a length-tracking result), `toLocaleString`, `toReversed`, `toSorted`, `with`, and `toString` (the `Array.prototype.toString` function object) — each starts with `__ta_validate` (`set` / `subarray` only check the receiver) and follows the re-validation rule (§6.2); `map` / `filter` / `slice` / `subarray` create through `TypedArraySpeciesCreate` (the result is validated, must have at least the requested length and the same content type, else `TypeError`), `toReversed` / `toSorted` / `with` the receiver's kind; the integer-indexed exotic hooks (§6.3); `Object.prototype.toString` tags them through `get [@@toStringTag]`; rendered per §6.9. Base64 / hex, in the guest over code units: `Uint8Array.fromBase64(string, options)`, `Uint8Array.fromHex(string)`, `Uint8Array.prototype.toBase64(options)`, `toHex()`, `setFromBase64(string, options)`, `setFromHex(string)` (`setFrom*` return `{ read, written }`); a non-string argument is a `TypeError`, an `alphabet` other than `"base64"` / `"base64url"` or a `lastChunkHandling` other than `"loose"` / `"strict"` / `"stop-before-partial"` a `TypeError`, malformed input a `SyntaxError` thrown after writing the bytes decoded before it, `omitPadding` is `ToBoolean`, ASCII whitespace is skipped in base64; the options are read in spec order after the receiver and string checks and before the receiver's out-of-bounds `TypeError`; the decoder runs no user code (`setFrom*` write each byte straight into the target, the statics decode twice: counting, then into a fresh `Uint8Array`). Messages: `The input must be a string`, `The options argument must be an object`, `The receiver must be a Uint8Array`, `Invalid base64 string` / `Invalid hex string` (`SyntaxError`), `Invalid string length` (`RangeError`) |
 | `DataView` | `new DataView(buffer, byteOffset, byteLength)` (`length` 1; calling it without `new` is a `TypeError`): a non-`ArrayBuffer` is `TypeError: First argument to DataView constructor must be an ArrayBuffer`, `ToIndex(byteOffset)`, a detached buffer is a `TypeError`, an offset past the buffer `RangeError: Start offset is outside the bounds of the buffer`, an `undefined` `byteLength` takes the rest of the buffer (a length-tracking view when it is resizable), else `ToIndex(byteLength)` and `RangeError: Invalid DataView length` past the buffer's end; then `GetPrototypeFromConstructor` (subclassable through `new.target`), then the buffer is re-checked (detached: `TypeError`; shrunk below the view: `RangeError`); getters `buffer`, `byteLength`, `byteOffset` (the last two throw `TypeError` on an out-of-bounds or detached view); `get` / `set` of `Int8`, `Uint8`, `Int16`, `Uint16`, `Int32`, `Uint32`, `Float16`, `Float32`, `Float64`, `BigInt64`, `BigUint64` (getters `length` 1, setters 2; one builtin body per `(kind, get|set)`): `ToIndex(byteOffset)`, the setter's `ToNumber(value)` (`ToBigInt(value)` for the BigInt pairs), `ToBoolean(littleEndian)`, then `TypeError: Cannot perform DataView.prototype.<m> on a detached or out-of-bounds DataView`, then `RangeError: Offset is outside the bounds of the DataView` when `index + size` exceeds the view, then `__raw_load` / `__raw_store` (§6.2) with `swap = !littleEndian` (big-endian unless `littleEndian` is truthy; a NaN reads as the canonical NaN); `@@toStringTag` `"DataView"`; rendered per §6.9 |
@@ -4655,12 +4660,10 @@ No input produces an invalid wasm module.
 
 ### 7.10 Explicit resource management (phase 5c)
 
-**Status: stage T2 implemented; stage T3 (`DisposableStack` /
-`AsyncDisposableStack`, §7.10.4) is a design pending its L1-allocated CLASS
-byte.** `using` / `await using`, `SuppressedError`, `Symbol.dispose` /
-`Symbol.asyncDispose` and the two iterator dispose methods work as below;
-`explicit-resource-management` stays in
-`tests/test262/unsupported-features.txt` until T3. Scope: `using` and
+**Status: implemented (stages T2 and T3).** `using` / `await using`,
+`SuppressedError`, `Symbol.dispose` / `Symbol.asyncDispose`, the two
+iterator dispose methods, `DisposableStack` and `AsyncDisposableStack` work
+as below; test262 runs the `explicit-resource-management` feature. Scope: `using` and
 `await using` (ES2026 proposal text, as test262 pins it), `SuppressedError`,
 `Symbol.dispose` / `Symbol.asyncDispose`, `%IteratorPrototype%[@@dispose]`,
 `%AsyncIteratorPrototype%[@@asyncDispose]`, `DisposableStack` and
@@ -4820,7 +4823,7 @@ options argument). `%SuppressedError.prototype%` (`[[Prototype]]`
 the kind is the prototype, so `instanceof Error`, `Error.prototype.toString`
 and the renderer's `Name: message` apply unchanged.
 
-`RECORD` (and, in T3, the stacks' disposal) build the error with
+`RECORD` and the stacks' disposal build the error with
 `IrNode::suppressed_error(error, suppressed)` (`ir.rs`, beside
 `error_object`): an `IrNode::Object` of class `CLASS_ERROR` whose `proto`
 is `IrNode::ErrorProto(ErrorKind::SuppressedError)` (the intrinsic, never a
@@ -4848,33 +4851,39 @@ is `IrNode::ErrorProto(ErrorKind::SuppressedError)` (the intrinsic, never a
   pass-through rejection carries a rejected result. A throw anywhere on the
   way returns `__promise_reject(e)`. (`%IteratorPrototype%[@@dispose]`
   likewise throws the `ToObject` `TypeError` for a nullish `this`.)
-- **Representation.** **NEEDS L1 ALLOCATION: CLASS byte for
-  `DisposableStack` / `AsyncDisposableStack`** (`CLASS_DISPOSABLE_STACK =
-  <L1>`, one byte for both). A stack is a 32-byte `TYPE_OBJECT` block:
-  prefix, `[[DisposeCapability]]: i64 @16` (`undefined` while empty, else an
-  internal dense `TYPE_ARRAY`, `proto` `null`, never handed to user code, of
-  flattened `(value, method, mode)` triples appended by `__array_push`),
-  `state: u32 @24` (bit `1` disposed, bit `2` async: an
-  `AsyncDisposableStack`), reserved `u32 @28`. The brand check is
-  `TYPE_OBJECT`, this class and the `state & 2` of the method's family (a
-  proxy is `TYPE_PROXY`, so it fails, as `RequireInternalSlot` does). An
-  ordinary object is not enough: the slots must be unforgeable,
-  unreachable by reflection and writable after `Object.freeze`, which
-  rules out own data entries; the hidden-slot `CLASS_ITERATOR` kinds carry
-  iterator tracing and rendering, and private-name entries (§7.6) would need
-  realm-owned private symbols and a private lookup per call (the fallback
-  if L1 declines, Q1). Modes: `0` call `method` with `this = value` (`use`;
-  `defer`, whose value is `undefined`); `1` call `method(value)` with
-  `this` `undefined` (`adopt`, the spec's closure); `2` (async only) the
-  `@@dispose` fallback of `use`, called like `0` with the result discarded
-  and an `await undefined` before a throw is recorded; `method` `undefined`
-  (async `use(null)` / `use(undefined)`) is the needs-await marker.
+- **Representation.** `CLASS_DISPOSABLE_STACK = 11` (`abi.rs`, one byte for
+  both families). A stack is a 32-byte `TYPE_OBJECT` block: prefix,
+  `[[DisposeCapability]]: i64 @16` (`DSTACK_CAP_OFFSET`; `undefined` while
+  empty, else an internal array, never handed to user code, of dispose
+  records appended by `__array_push`), `state: u32 @24` (bit `1` disposed,
+  bit `2` async: an `AsyncDisposableStack`), reserved `u32 @28`. A record is
+  a three-slot `TYPE_ENV` block `(value, method, mode)`, so adding a
+  resource is one allocation and one push and running out of memory adds
+  nothing. The brand check is `TYPE_OBJECT`, this class and the `state & 2`
+  of the method's family (a proxy is `TYPE_PROXY`, so it fails, as
+  `RequireInternalSlot` does). An ordinary object is not enough: the slots
+  must be unforgeable, unreachable by reflection and writable after
+  `Object.freeze`, which rules out own data entries. Modes (number jsvals):
+  `0` call `method` with `this = value` (`use`; `defer`, whose value is
+  `undefined`); `1` call `method(value)` with `this` `undefined` (`adopt`,
+  the spec's closure); `2` (async only) the `@@dispose` fallback of `use`,
+  called like `0` with the result discarded and one await before a throw is
+  recorded (the await is of a promise rejected with it); `method`
+  `undefined` (async `use(null)` / `use(undefined)`) is the needs-await
+  marker. The intrinsics `%DisposableStack%`, its prototype,
+  `%AsyncDisposableStack%` and its prototype close the realm image
+  (`realm.rs` `DSTACK_INTRINSICS`); their bodies are
+  `Builtin::Disposal(DisposalOp::Stack { is_async, op })` (`StackOp`) in
+  `emit/builtins/disposal.rs`.
 - **Constructors.** `DisposableStack()` / `AsyncDisposableStack()`
   (`length` 0, `CONSTRUCTOR | SELF_ALLOC`; called without `new`:
   `TypeError: Constructor DisposableStack requires 'new'`, as the binary
   constructors): `GetPrototypeFromConstructor(new.target)` (an abrupt
   `prototype` getter propagates; a non-object falls back to the realm's
-  prototype), then a fresh pending block. Instances are extensible.
+  prototype), then a fresh pending block. Instances are extensible. Each
+  prototype's own properties follow the spec's section order (`adopt`,
+  `constructor`, `defer`, `dispose` / `disposeAsync`, `disposed`, `move`,
+  `use`, the dispose symbol, `@@toStringTag`).
 - **`%DisposableStack.prototype%`**: `get disposed` (bit `1`); `use(value)`
   (`length` 1: receiver check, then a disposed stack throws
   `ReferenceError: DisposableStack already disposed`, then nullish adds
@@ -4889,7 +4898,7 @@ is `IrNode::ErrorProto(ErrorKind::SuppressedError)` (the intrinsic, never a
   capability, the receiver gets `undefined` and the disposed bit); `dispose()`
   (`length` 0, also the value of `@@dispose`, the same function object:
   receiver; a disposed stack returns `undefined`; else sets the bit,
-  detaches the capability into a local, walks the triples from the top
+  detaches the capability into a local, walks the records from the top
   calling each by its mode with `RECORD` of §7.10.2, then throws `err` or
   returns `undefined`); `constructor`; `@@toStringTag` `"DisposableStack"`
   (configurable only). A bad receiver throws mode `71` keyed by the member
@@ -4906,16 +4915,20 @@ is `IrNode::ErrorProto(ErrorKind::SuppressedError)` (the intrinsic, never a
   `%Promise%` `P`; a disposed stack fulfills it with `undefined`; else it
   sets the bit, detaches the capability and runs a builtin promise-reaction
   state machine like `Array.fromAsync` (§7.8) over a `TYPE_ENV` state block
-  (`P`, the triples, the index, `err`, and `has_err` / `needs` / `awaited`
-  / phase packed in one slot): from the top, a marker sets `needs`; a call
-  that throws synchronously (modes `0` / `1`) records and moves on;
-  otherwise it awaits `PromiseResolve(%Promise%, result)` (mode `2`:
-  `undefined`) through internal `Resume` / `Reject` reactions, sets
-  `awaited` and records a rejection; after the last triple
-  `needs && !awaited` awaits `undefined` once; then `P` rejects with `err`
-  or fulfills with `undefined`. The reactions read the settled value from
-  slot 0, so a program that can reach them has `K` ≥ 1
-  (`codegen/mod.rs`, beside `has_for_await`).
+  (`P`, the record array, `err`, and one slot packing the count of records
+  left with the `has_err` / `needs` / `awaited` flags), the internal
+  `DisposalOp::AsyncStep` builtins `Run`, `Resume` and `Reject`: `Run`
+  walks from where it stopped; a marker sets `needs`; a call that throws
+  synchronously (modes `0` / `1`) records and moves on; otherwise it saves
+  the state and awaits `PromiseResolve(%Promise%, result)` (mode `2`:
+  `undefined`, or a promise rejected with the fallback's throw) with
+  `Resume` / `Reject` as the reactions (env the state block), setting
+  `awaited`; `Resume` runs on, `Reject` records the reason first; after the
+  last record `needs && !awaited` awaits `undefined` once; then `P` rejects
+  with `err` or fulfills with `undefined`. `Reject` reads the reason from
+  slot 0, so a program that names `AsyncDisposableStack`, `disposeAsync` or
+  `asyncDispose` has `K` ≥ 1 (`codegen/mod.rs` `names_async_disposal`,
+  beside `has_for_await`); with `K` = 0 its body is `unreachable`.
 - **Rendering** (§6.9): no new arm; a stack renders through the ordinary
   object path as `DisposableStack {}` / `AsyncDisposableStack {}`.
 
@@ -4932,13 +4945,14 @@ module whole (`shake.rs::dynamic_key` / `runtime_key`), as the RegExp gate
 does (§6.4). With it closed:
 
 - every `Builtin::is_disposal` builtin (`%SuppressedError%`, the
-  `__dispose_method` bodies, the iterator dispose methods; in T3 the
-  stacks') is an `unreachable` stub that records no shake uses
-  (`builtins::gated_off`), and no `Entry::is_disposal` realm entry (owned
-  by `%SuppressedError%` or its prototype, valued by one of those builtins
-  or by `%SuppressedError%`; in T3 the stacks') is a shaking root;
-- (T3) the collector's `CLASS_DISPOSABLE_STACK` arm (jsval `@16`, joining
-  the wrapper arm of §5.7) is not emitted;
+  `__dispose_method` bodies, the iterator dispose methods, the stack
+  members and the `disposeAsync()` steps) is an `unreachable` stub that
+  records no shake uses (`builtins::gated_off`), and no `Entry::is_disposal`
+  realm entry (owned by `%SuppressedError%`, a stack constructor or their
+  prototypes, valued by one of those builtins or constructors) is a shaking
+  root;
+- the collector's `CLASS_DISPOSABLE_STACK` arm (jsval `@16`) is not
+  emitted;
 - the mode `68..=75` fragments and the disposal bodies' strings
   (`builtins::disposal_strings`) are not interned, and their entries are
   left out of `__prop_throw`'s `select` chain (unlike `52..=59`, which stay
@@ -4948,7 +4962,8 @@ does (§6.4). With it closed:
 Every `tests/opcount` row is unchanged. The realm image still grows (two
 symbols, six intrinsics with their tables, the method blocks), as data
 segments are not shaken, and later intrinsic addresses shift, as with every
-image change.
+image change (T3 appends four intrinsics, two globals and their method
+blocks).
 
 | mode | name | message (`key` = `String(key)`) | stage |
 |---|---|---|---|
@@ -4961,7 +4976,7 @@ image change.
 
 `is_disposal_prop_mode(mode)` (`68..=75`) filters them as
 `is_regexp_prop_mode` does. Mode `68`'s `key` is the resource itself. The
-two `already disposed` errors (T3) are `ReferenceError`s, so they are static
+two `already disposed` errors are `ReferenceError`s, so they are static
 `error_object` texts, not modes.
 
 #### 7.10.6 GC
@@ -4974,11 +4989,11 @@ two `already disposed` errors (T3) are `ReferenceError`s, so they are static
   `RECORD` allocates the `SuppressedError` while both operands are locals.
 - `__dispose_method` keeps the resource in a rooted builtin jsval temp; the
   getter call is its safepoint.
-- A stack's triples are reachable from the stack (`@16`). `dispose()` and
-  `disposeAsync()` move the array into a rooted local or the state block
-  before the first disposer runs (a disposer may drop the last reference to
-  the stack); the state block is reachable from the pending reaction
-  records across turns.
+- A stack's records are reachable from the stack (`@16`, the collector's
+  `CLASS_DISPOSABLE_STACK` arm). `dispose()` and `disposeAsync()` move the
+  array into a rooted local or the state block before the first disposer
+  runs (a disposer may drop the last reference to the stack); the state
+  block is reachable from the pending reaction records across turns.
 - `gc_stress` (`assert_same_under_gc_stress`): a scope with many resources
   and a 3-deep `SuppressedError` chain; `for (using ..)` allocating per
   iteration; a generator suspended inside a scope, then `return()` with
@@ -4988,46 +5003,44 @@ two `already disposed` errors (T3) are `ReferenceError`s, so they are static
 
 #### 7.10.7 Stages and tests
 
-test262: 408 rows are skipped by the feature (`language/statements/using`
-74, `await-using` 90, `for-of` 6, `for-await-of` 2, `SuppressedError` 22,
+test262: 408 rows carry the feature (`language/statements/using` 74,
+`await-using` 90, `for-of` 6, `for-await-of` 2, `SuppressedError` 22,
 `Symbol/dispose` + `asyncDispose` 2, the two iterator dispose methods 15,
 `DisposableStack` 93, `AsyncDisposableStack` 104); 3 also need
-`cross-realm` and stay skipped.
+`cross-realm` and stay skipped. Both stages are done.
 
 | stage | scope | files | tests (written failing-first, not run locally; CI runs them) |
 |---|---|---|---|
 | **T2** language | §7.10.1 early errors; §7.10.2 lowering (`IrNode::DisposeMethod`, `IrNode::suppressed_error`, `__dispose_method`); `WellKnown::Dispose` / `AsyncDispose` and the `Symbol` statics; `SuppressedError` (§7.10.3); the two iterator dispose methods; `Helpers::disposal`, `Builtin::is_disposal` / `Entry::is_disposal`; modes `68..=70`; §7.9 symbol count 13 → 15 | `ir.rs`, `codegen/{early,stmt,scope,arity,generator}.rs`, `emit/{mod,sections,shake,realm,object}.rs`, new `emit/builtins/disposal.rs`, `emit/builtins/{mod,ctor,iterator,async_iter}.rs`, `DESIGN.md` | new `tests/resource_management.rs` (reverse order; `null` / `undefined`; each `TypeError` mode; getter read once; `this` of the call; break / continue / return / labelled exits; throw in body plus 1 and 2 throwing disposers → `SuppressedError` nesting; a later initializer throwing; `for (using ..)` per-iteration disposal before `IteratorClose`; `for (;;)` head; static block; generators: `return()` / `throw()` while suspended inside a scope, `yield` in body; async: `await using` tick counts — no await when unevaluated, one for `null`, the sync fallback, a rejected `@@asyncDispose`, `needs` / `awaited` with mixed declarators; async generator `return()`); `tests/early_errors.rs` (every §7.10.1 rule, the `for (using of ..)` forms parse); `tests/errors.rs` (`SuppressedError` ctor, key order, prototype); `tests/well_known.rs` (15 symbols); `tests/iterator_protocol.rs` / `tests/async_iteration.rs` (the dispose methods); `tests/shake.rs` / `tests/gate_soundness.rs` (`Symbol.dispose` found by a computed key with the shaken and full runtime); `gc_stress` per §7.10.6 |
-| **T3** stacks | `DisposableStack` / `AsyncDisposableStack` (§7.10.4) on the L1-allocated `CLASS_DISPOSABLE_STACK`; the `disposeAsync` state machine; modes `71` / `72`; the collector arm; `K` ≥ 1; `explicit-resource-management` out of `unsupported-features.txt`; §7.9 rows, §14 | `abi.rs`, `emit/builtins/disposal.rs`, `emit/{realm,gc,mod}.rs`, `codegen/mod.rs`, `tests/test262/unsupported-features.txt`, `DESIGN.md` | new `tests/disposable_stack.rs` (each method's checks in spec order, `ReferenceError` on a disposed stack, receiver `TypeError`s incl. a proxy and the other family, `move` from a subclass, `@@dispose` / `@@asyncDispose` identity, `@@toStringTag`, reverse order and `SuppressedError` from `dispose` / `disposeAsync`, `disposeAsync` tick counts and rejected promises, `Object.freeze` then `use`); `gc_stress` per §7.10.6 |
+| **T3** stacks | `DisposableStack` / `AsyncDisposableStack` (§7.10.4) on `CLASS_DISPOSABLE_STACK = 11`; the `disposeAsync` state machine; modes `71` / `72`; the collector arm; `K` ≥ 1; `explicit-resource-management` out of `unsupported-features.txt`; §7.9 rows, §14 | `abi.rs`, `emit/builtins/disposal.rs`, `emit/{realm,gc,mod}.rs`, `codegen/mod.rs`, `tests/test262/unsupported-features.txt`, `DESIGN.md` | new `tests/disposable_stack.rs` (each method's checks in spec order, `ReferenceError` on a disposed stack, receiver `TypeError`s incl. a proxy and the other family, `move` from a subclass, `@@dispose` / `@@asyncDispose` identity, `@@toStringTag`, reverse order and `SuppressedError` from `dispose` / `disposeAsync`, `disposeAsync` tick counts and rejected promises, `Object.freeze` then `use`); `gc_stress` per §7.10.6; the `realm.rs` unit test `disposable_stack_intrinsics_close_the_image` |
 
-T2 tests (written failing-first, not run locally): `tests/resource_management.rs`
+Tests (written failing-first, not run locally): T2 `tests/resource_management.rs`
 (the families above, `gc_stress` per §7.10.6), additions to
 `tests/early_errors.rs`, `tests/errors.rs`, `tests/well_known.rs`,
 `tests/iterator_protocol.rs`, `tests/async_iteration.rs`, `tests/shake.rs`
-and `tests/gate_soundness.rs`.
+and `tests/gate_soundness.rs`; T3 `tests/disposable_stack.rs`.
 
-Expected test262 delta: T2 `0` in CI (the feature still skips its rows),
-with about 200 of its 210 eligible rows passing once counted; T3 about
-`+390` (those plus about 190 of the 195 stack rows), and about 405 rows join
-the eligible total. Known failures: `cptn-value.js` and the two
-`*-not-allowed-at-top-level-of-eval.js` tests (`eval`), the two
-`*-invalid-assignment-next-expression-for.js` tests (a write to a `using`
-binding is a compile error, Q3), and every test with a `for (using ..; ;)`
-or `for (await using ..; ;)` head (swc 46 does not parse it, §13: about 8
-rows, e.g. `using-for-statement.js`,
-`initializer-disposed-at-end-of-forstatement.js`).
+Expected test262 delta of removing the feature flag (T3): about `+390`
+passing, with about 405 rows joining the eligible total. Known failures:
+`cptn-value.js` and the two `*-not-allowed-at-top-level-of-eval.js` tests
+(`eval`), the two `*-invalid-assignment-next-expression-for.js` tests (a
+write to a `using` binding is a compile error, Q3, §13), every test with a
+`for (using ..; ;)` or `for (await using ..; ;)` head (swc 46 does not parse
+it, §13: about 8 rows, e.g. `using-for-statement.js`,
+`initializer-disposed-at-end-of-forstatement.js`), and the 3
+`cross-realm` rows (still skipped).
 
 #### 7.10.8 Open questions
 
-- **Q1** — the stack representation needs an L1-allocated `TYPE_OBJECT`
-  CLASS byte (§7.10.4). Default: one `CLASS_DISPOSABLE_STACK` for both
-  families, the async bit in `state`. If declined: ordinary objects with two
-  realm-owned private-symbol entries (brand + capability).
+- **Q1** — resolved: `CLASS_DISPOSABLE_STACK = 11` for both families, the
+  async bit in `state` (§7.10.4).
 - **Q2** — `await using` in a nested block of `main` (jsc's top-level
   `await` extension; a script forbids it). Default: allowed wherever `main`
   allows `await`; the outermost list still rejects both forms.
 - **Q3** — a write to a `using` binding is a compile error, as for `const`
-  (the spec throws `TypeError` at run time). Default: keep; changing it
-  belongs to a separate `const`-wide change.
+  (the spec throws `TypeError` at run time). Kept: changing it belongs to
+  the `const`-wide run-time `TypeError` change planned for phase 5d (a known
+  2-test gap, §13).
 - **Q4** — the gate opens on any `dispose` / `asyncDispose` /
   `disposeAsync` name, including unrelated user methods. Default: keep (sound
   and cheap; those programs only get the disposal bodies).
@@ -5380,10 +5393,11 @@ Each item below is current behaviour of this tree.
 - An assignment to an unresolvable name evaluates its right-hand side before
   the `HasProperty` check throws the `ReferenceError`.
 - `using` / `await using` (§7.10): a `for (;;)` head declaration
-  (`for (using x = e; ;)`) is a parse error, since swc 46 has no such head;
-  a write to a `using` binding is a compile error (like `const`) rather than
-  a run-time `TypeError`; `DisposableStack` / `AsyncDisposableStack` do not
-  exist yet (stage T3).
+  (`for (using x = e; ;)`) is a parse error, since swc 46 has no such head.
+- A write to a `using` binding is a compile error (like `const`) rather than
+  a run-time `TypeError` (§7.10.8 Q3; the two test262
+  `*-invalid-assignment-next-expression-for.js` tests), until the
+  `const`-wide run-time `TypeError` change planned for phase 5d.
 - `-p` completion values come from expression statements and `try`
   statements; `switch` and loops contribute none.
 - Runtime shaking (§4.2) gives up on any member access whose key is a
@@ -5653,9 +5667,8 @@ steps.
   (phase 5b, done: §5.2, §6.2, §6.3, §7.9).
 - `Proxy` and `Reflect` (phase 5b, done; §6.11, stages P2a-P4).
 - Explicit resource management: `using` / `await using`, `SuppressedError`,
-  `Symbol.dispose` / `Symbol.asyncDispose`, the iterator dispose methods
-  (phase 5c, stage T2 done: §7.10); `DisposableStack` /
-  `AsyncDisposableStack` (stage T3, pending its CLASS byte).
+  `Symbol.dispose` / `Symbol.asyncDispose`, the iterator dispose methods,
+  `DisposableStack` / `AsyncDisposableStack` (phase 5c, done: §7.10).
 
 ### Phase 6 — Performance
 
