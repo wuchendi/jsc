@@ -92,10 +92,13 @@ fn full_runtime_modules_validate() {
 }
 
 /// Programs that keep the `Set.prototype` set methods: a dynamic key (the
-/// whole module), each method by name, and the methods reached through a
+/// whole module), alone and with each method called by name, each method by name, and the methods reached through a
 /// computed key.
-const SET_METHOD_PROGRAMS: [&str; 3] = [
+const SET_METHOD_PROGRAMS: [&str; 4] = [
     "let o = {}; let k = \"a\" + \"b\"; o[k] = 1; console.log(o.ab)",
+    "let o = {}; let k = \"a\" + \"b\"; o[k] = 1; const a = new Set([1, -0]), b = new Set([0, 2]); \
+     console.log(o.ab, a.union(b), a.intersection(b), a.difference(b), a.symmetricDifference(b), \
+       a.isSubsetOf(b), a.isSupersetOf(b), a.isDisjointFrom(b))",
     "const a = new Set([1, 2, 3]), b = new Set([2, 3, 4]); \
      const like = { size: 1, has(v) { return v === 2; }, keys() { return [2].values(); } }; \
      console.log(a.union(b), a.intersection(b), a.difference(b), a.symmetricDifference(b), \
@@ -108,6 +111,30 @@ const SET_METHOD_PROGRAMS: [&str; 3] = [
 #[test]
 fn set_method_modules_validate() {
     for src in SET_METHOD_PROGRAMS {
+        validate(src, false, 0);
+        validate(src, true, 0);
+        validate(src, true, 1);
+    }
+}
+
+/// Programs that keep `Promise.try`, `Promise.allKeyed`,
+/// `Promise.allSettledKeyed` and `Error.isError`: a dynamic key (the whole
+/// module) with each called by name, and each called by name alone.
+const PROMISE_KEYED_PROGRAMS: [&str; 2] = [
+    "let o = {}; let k = \"a\" + \"b\"; o[k] = 1; \
+     Promise.try((a, b) => a + b, 1, 2).then((v) => console.log(v)); \
+     Promise.try(() => { throw 1; }).catch((e) => console.log(e)); \
+     Promise.allKeyed({ x: 1, y: Promise.resolve(2) }).then((r) => console.log(r.x + r.y)); \
+     Promise.allSettledKeyed({ x: Promise.reject(3) }).then((r) => console.log(r.x.status)); \
+     Promise.allKeyed(1).catch((e) => console.log(e instanceof TypeError)); \
+     console.log(o.ab, Error.isError(new TypeError()), Error.isError({}))",
+    "Promise.try(() => 1); Promise.allKeyed({ a: 1 }); Promise.allSettledKeyed({ a: 1 }); \
+     console.log(Error.isError(new Error()))",
+];
+
+#[test]
+fn promise_keyed_try_is_error_modules_validate() {
+    for src in PROMISE_KEYED_PROGRAMS {
         validate(src, false, 0);
         validate(src, true, 0);
         validate(src, true, 1);
