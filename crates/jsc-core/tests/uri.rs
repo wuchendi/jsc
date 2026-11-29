@@ -243,3 +243,102 @@ fn uri_allocation_paths_survive_gc_stress() {
         "6200 6231 6262 6293 6324 6355 6386 6417\n",
     );
 }
+
+/// `uriAlpha`, `DecimalDigit` and `uriMark` (ES2025 §19.2.6), spelled out
+/// here independently of the implementation.
+const SPEC_UNESCAPED: &str =
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.!~*'()";
+
+/// `uriReserved` and `#`.
+const SPEC_RESERVED_HASH: &str = ";/?:@&=+$,#";
+
+/// The concatenated encoding of every ASCII unit when `keep` stays
+/// unescaped.
+fn expected_encoding(keep: &[&str]) -> String {
+    (0u8..128)
+        .map(|c| {
+            if keep.iter().any(|set| set.as_bytes().contains(&c)) {
+                char::from(c).to_string()
+            } else {
+                format!("%{c:02X}")
+            }
+        })
+        .collect()
+}
+
+/// The code units (lowercase hex, comma-joined) of the concatenated decoding
+/// of `%XX` for every ASCII unit, with `upper`-case hex digits, when the
+/// escapes of `preserve` stay as written.
+fn expected_decoding(preserve: &str, upper: bool) -> String {
+    let mut units = Vec::new();
+    for c in 0u8..128 {
+        if preserve.as_bytes().contains(&c) {
+            let escape = if upper {
+                format!("%{c:02X}")
+            } else {
+                format!("%{c:02x}")
+            };
+            units.extend(escape.bytes().map(|b| format!("{b:x}")));
+        } else {
+            units.push(format!("{c:x}"));
+        }
+    }
+    units.join(",")
+}
+
+/// `f(String.fromCharCode(c))` concatenated over every ASCII unit.
+fn ascii_encode_src(f: &str) -> String {
+    format!("let s = ''; for (let c = 0; c < 128; c++) s += {f}(String.fromCharCode(c)); s")
+}
+
+/// The code units of `f` over the concatenated `%XX` escapes of every
+/// ASCII unit (hex case `upper`).
+fn ascii_decode_src(f: &str, upper: bool) -> String {
+    let case = if upper { ".toUpperCase()" } else { "" };
+    format!(
+        "let e = ''; for (let c = 0; c < 128; c++) e += '%' + c.toString(16).padStart(2, '0'){case};
+         const r = {f}(e);
+         [...Array(r.length).keys()].map((i) => r.charCodeAt(i).toString(16)).join(',')"
+    )
+}
+
+/// Every ASCII unit through both encoders, against the spec sets.
+#[test]
+fn encode_every_ascii_unit() {
+    assert_string(
+        &ascii_encode_src("encodeURIComponent"),
+        &expected_encoding(&[SPEC_UNESCAPED]),
+    );
+    assert_string(
+        &ascii_encode_src("encodeURI"),
+        &expected_encoding(&[SPEC_UNESCAPED, SPEC_RESERVED_HASH]),
+    );
+}
+
+/// The escape of every ASCII unit (either hex case) through both decoders,
+/// against the spec sets.
+#[test]
+fn decode_every_ascii_escape() {
+    for upper in [true, false] {
+        assert_string(
+            &ascii_decode_src("decodeURIComponent", upper),
+            &expected_decoding("", upper),
+        );
+        assert_string(
+            &ascii_decode_src("decodeURI", upper),
+            &expected_decoding(SPEC_RESERVED_HASH, upper),
+        );
+    }
+}
+
+/// Mixed strings across the low and high mask words.
+#[test]
+fn mixed_reserved_and_unescaped() {
+    assert_string(
+        "const e = String.fromCharCode(0xE9), smile = String.fromCodePoint(0x1F600);
+         [encodeURIComponent('a b&c/' + e + smile),
+          encodeURI('http://x/a b?q=' + e + '#h'),
+          decodeURI('%3B%20')].join('|')",
+        "a%20b%26c%2F%C3%A9%F0%9F%98%80|http://x/a%20b?q=%C3%A9#h|%3B ",
+    );
+}
