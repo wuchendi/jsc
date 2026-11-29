@@ -27,7 +27,11 @@
 //!   of an optional chain), and a bare `#x` anywhere but left of `in`;
 //! - a private name whose first character is not an `IdentifierStart` (swc
 //!   checks a leading `\u` escape only as an `IdentifierPart`, so `#\u200Dx`
-//!   with a ZWJ / ZWNJ gets through).
+//!   with a ZWJ / ZWNJ gets through);
+//! - a regular expression literal whose pattern or flags break the grammar
+//!   of `crate::regexp` (a spanned `Invalid regular expression: /…/…: reason`),
+//!   and one using a construct of a later `RegExp` stage (a spanned "… not
+//!   supported yet").
 
 use std::collections::HashMap;
 
@@ -36,8 +40,9 @@ use swc_ecma_ast::{
     ArrowExpr, ArrowFunctionBody, AwaitExpr, BinExpr, BinaryOp, BlockStmt, BreakStmt, CallExpr,
     Callee, CatchClause, Class, ClassMember, Constructor, ContinueStmt, Decl, Expr, FnExpr,
     ForHead, Function, FunctionBody, Ident, Key, MemberProp, MethodKind, ObjectLit, ObjectPatProp,
-    OptChainBase, ParamOrTsParamProp, Pat, PrivateName, Program, Prop, PropOrSpread, ReturnStmt,
-    StaticBlock, Stmt, SwitchStmt, UnaryExpr, UnaryOp, VarDeclKind, VarDeclOrExpr, YieldExpr,
+    OptChainBase, ParamOrTsParamProp, Pat, PrivateName, Program, Prop, PropOrSpread, Regex,
+    ReturnStmt, StaticBlock, Stmt, SwitchStmt, UnaryExpr, UnaryOp, VarDeclKind, VarDeclOrExpr,
+    YieldExpr,
 };
 use swc_ecma_visit::{Visit, VisitWith};
 
@@ -517,6 +522,13 @@ impl Visit for Checker {
             }
         }
         o.visit_children_with(self);
+    }
+
+    fn visit_regex(&mut self, r: &Regex) {
+        let pattern: Vec<u32> = r.exp.chars().map(u32::from).collect();
+        if let Err(issue) = crate::regexp::parse(&pattern, &r.flags) {
+            self.fail(r.span, issue.render(&r.exp, &r.flags));
+        }
     }
 
     fn visit_ident(&mut self, ident: &Ident) {
