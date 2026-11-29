@@ -233,3 +233,23 @@ fn console_log_spread_allocating_gc_stress() {
         "{ z: 0 } { i: 0, s: [ 0, k0 ] } { i: 1, s: [ 1, k1 ] } { i: 2, s: [ 2, k2 ] } [ 9 ]\n",
     );
 }
+
+/// A `RegExp` prints as `/source/flags` (the source escaped like the
+/// `source` getter: `/` and line terminators; `(?:)` when empty), then its
+/// own enumerable properties; a match result prints as an array with its
+/// `index`, `input` and `groups` (design/regexp.md §6.6).
+#[test]
+fn regexp_renders_source_and_flags() {
+    assert_output(
+        r#"console.log(/a\/b/g, new RegExp("x/y", "im"), [/c/], new RegExp(""), new RegExp("\n"))"#,
+        "/a\\/b/g /x\\/y/im [ /c/ ] /(?:)/ /\\n/\n",
+    );
+    assert_output(
+        "const r = /a+/y; r.x = 1; console.log(r)",
+        "/a+/y { x: 1 }\n",
+    );
+    assert_output(
+        r#"console.log(/l+/.exec("hello"))"#,
+        "[ ll, index: 2, input: hello, groups: undefined ]\n",
+    );
+}

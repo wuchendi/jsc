@@ -44,6 +44,7 @@ mod object_static;
 mod promise;
 mod proxy;
 mod reflect;
+mod regexp;
 mod string;
 mod symbol;
 mod typed_array;
@@ -65,6 +66,10 @@ pub(super) use namespace::fragment;
 use number::NumberFormat;
 pub(super) use object_static::emit_with_array_length;
 pub(super) use promise::emit_promise_self_error;
+pub(super) use regexp::{
+    emit_rx_alloc, emit_rx_escape, emit_rx_exec, emit_rx_exec_generic, emit_rx_init,
+    emit_rx_literal, strings as regexp_strings,
+};
 pub(super) use string::{MAX_STRING_LENGTH, emit_is_whitespace, inline_str_cmp};
 
 /// Argument `i` (an i32 local) into i64 `out`: element `i` of the spread
@@ -404,6 +409,7 @@ fn gated_off(builtin: Builtin, helpers: Helpers<'_>) -> bool {
         Builtin::Proxy(_) => !helpers.proxies(),
         Builtin::Reflect(_) => !helpers.reflect(),
         _ if builtin.is_bigint() => !helpers.bigints(),
+        _ if builtin.is_regexp() => !helpers.regexp(),
         _ => builtin.is_binary() && !helpers.has_binary(),
     }
 }
@@ -542,6 +548,7 @@ fn emit_handle_family(
         Builtin::Proxy(op) => proxy::emit(op, f, frame, strings, helpers),
         Builtin::Reflect(op) => reflect::emit(op, f, frame, strings, helpers),
         Builtin::Base64(op) => base64::emit(op, f, frame, strings, helpers),
+        Builtin::RegExp(op) => regexp::emit(op, f, frame, strings, helpers),
         _ => weak::emit(builtin, f, frame, strings, helpers),
     }
 }

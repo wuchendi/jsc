@@ -622,3 +622,56 @@ fn global_object_by_run_time_key_opens_the_gates() {
         same(src, expected);
     }
 }
+
+/// Programs that cannot create a `RegExp` carry none of the engine: no
+/// `RegExp` builtin body, no engine helper, no regexp data and none of the
+/// engine's strings (design/regexp.md §3.8). A literal, the `RegExp` global
+/// or the global object brings it in, and those programs run.
+#[test]
+fn programs_without_regexp_drop_the_engine() {
+    let engine_texts = [
+        "Invalid regular expression: /",
+        "Invalid flags supplied to RegExp constructor '",
+        "Method RegExp.prototype.",
+    ];
+    let plain = compile_with("console.log('hi')", options(false)).expect("compiles");
+    for text in engine_texts {
+        assert!(!carries(&plain, text), "plain program carries `{text}`");
+    }
+    for src in [
+        "console.log(/a/.test('a'))",
+        "console.log(new RegExp('a').test('a'))",
+        "console.log(typeof globalThis.RegExp)",
+    ] {
+        let wasm = compile_with(src, options(false)).expect("compiles");
+        assert!(
+            carries(&wasm, engine_texts[0]),
+            "`{src}` lacks the engine strings"
+        );
+        assert!(
+            plain.len() + 20_000 < wasm.len(),
+            "`{src}`: {} vs {}",
+            plain.len(),
+            wasm.len()
+        );
+    }
+    same("/a(b)?/.exec('xab')[1]", "b");
+    same("new RegExp('a', 'g').flags", "g");
+    same("String(globalThis.RegExp('x+', 'y'))", "/x+/y");
+    // Naming a `test` / `exec` method elsewhere keeps no `RegExp` body: the
+    // holder rule keys them on `%RegExp.prototype%` being held.
+    let methods = "const o = { test() { return 1 }, exec() { return 2 } }; \
+                   console.log(o.test() + o.exec(), globalThis.x)";
+    let (held, named) = (
+        size(methods, false),
+        size(&format!("{methods}; console.log(typeof RegExp)"), false),
+    );
+    assert!(
+        held + 20_000 < named,
+        "the holder rule keeps the engine out: {held} vs {named}"
+    );
+    same(
+        "const o = { test() { return 1 }, exec() { return 2 } }; o.test() + o.exec()",
+        "3",
+    );
+}

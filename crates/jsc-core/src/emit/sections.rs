@@ -9,6 +9,17 @@ use registry::{Core, Group, Sig, Tail};
 /// all `i64`), so a single `call_indirect` type serves them all; user function
 /// `i` (0-based) is wasm function `i + 1`. The runtime helpers follow, declared
 /// by [`registry::declare`].
+/// The WASI import signatures, in import order.
+const IMPORT_SIGS: [Sig; IMPORT_FUNC_COUNT as usize] = {
+    use ValType::{I32, I64};
+    [
+        (&[I32, I32, I32, I32], &[I32]), // fd_write(fd, iovs, iovs_len, nwritten)
+        (&[I32, I64, I32], &[I32]),      // clock_time_get(id, precision, time)
+        (&[I32, I32], &[I32]),           // random_get(buf, buf_len)
+        (&[I32], &[]),                   // proc_exit(rval)
+    ]
+};
+
 pub(super) fn build_type_and_function_sections<'a>(
     program: &'a IrProgram,
     unwind: &'a RefCell<Unwind>,
@@ -19,7 +30,6 @@ pub(super) fn build_type_and_function_sections<'a>(
     Helpers<'a>,
     [u32; IMPORT_FUNC_COUNT as usize],
 ) {
-    use ValType::{I32, I64};
     let mut types = TypeSection::new();
     let mut functions = FunctionSection::new();
     types.ty().function([], [ValType::I64]); // type 0: main
@@ -121,16 +131,11 @@ pub(super) fn build_type_and_function_sections<'a>(
         proxy_gate: proxy_gate(program),
         reflect_gate: reflect_gate(program),
         bigint_gate: bigint_gate(program),
+        regexp_gate: regexp_gate(program),
         unicode: layout.unicode,
         fn_info: layout.info,
     };
-    let signatures: [Sig; IMPORT_FUNC_COUNT as usize] = [
-        (&[I32, I32, I32, I32], &[I32]), // fd_write(fd, iovs, iovs_len, nwritten)
-        (&[I32, I64, I32], &[I32]),      // clock_time_get(id, precision, time)
-        (&[I32, I32], &[I32]),           // random_get(buf, buf_len)
-        (&[I32], &[]),                   // proc_exit(rval)
-    ];
-    let import_types = registry::declare(&mut types, &mut functions, fn_type, &signatures);
+    let import_types = registry::declare(&mut types, &mut functions, fn_type, &IMPORT_SIGS);
     let import_types = std::array::from_fn(|i| import_types.get(i).copied().unwrap_or(0));
 
     (types, functions, helpers, import_types)
@@ -516,7 +521,7 @@ pub(super) fn collect_strings(program: &IrProgram) -> (StrOffsets, i32) {
         ))
         .chain(
             program_has_regexp(program)
-                .then(regexp::strings)
+                .then(|| regexp::strings().chain(builtins::regexp_strings()))
                 .into_iter()
                 .flatten(),
         );
@@ -1325,6 +1330,10 @@ pub(super) fn collect_node<'a>(node: &'a IrNode, strs: &mut Strs<'a>) {
             seed_prop_strs(strs);
             collect_node(value, strs);
         }
+        IrNode::RegExp { source, flags, .. } => {
+            strs.add_units(source);
+            strs.add_units(flags);
+        }
         IrNode::ErrorProto(_)
         | IrNode::Intrinsic(_)
         | IrNode::IteratorSymbol
@@ -1389,8 +1398,12 @@ fn seed_callee_error<'a>(text: CalleeErrorText<'a>, strs: &mut Strs<'a>) {
 /// Seed the member-store guard's [`PROP_ERROR_STRS`] so `__prop_throw` finds
 /// their `[len][utf8]` blobs in the data segment; see [`collect_node`].
 fn seed_prop_strs(strs: &mut Strs<'_>) {
+    // The RegExp modes' fragments are interned behind the RegExp gate
+    // (`builtins::regexp_strings`); `__prop_throw` never selects them in a
+    // program that cannot create a `RegExp`.
     let keyed = PROP_KEYED_MSGS
         .iter()
+        .filter(|&&(mode, _, _)| !is_regexp_prop_mode(mode))
         .flat_map(|&(_, prefix, suffix)| [prefix, suffix]);
     for s in PROP_ERROR_STRS.into_iter().chain(keyed) {
         strs.add(s);
@@ -1464,11 +1477,15 @@ fn program_has_proxies(program: &IrProgram) -> bool {
     })
 }
 
-/// Whether the program can create a `RegExp`, so the engine's static strings
-/// are interned (design/regexp.md §3.8): it names `RegExp` as a global or a
-/// string literal, or it [`holds_global`].
+/// Whether the program can create a `RegExp` (design/regexp.md §3.8): it has
+/// a regular expression literal, names `RegExp` as a global, a member or
+/// property key or a string literal, or it [`holds_global`] (which can find
+/// `RegExp` by a run-time key). When not, the `RegExp` builtins are stubs,
+/// the collector and renderer carry no `CLASS_REGEXP` arm and none of the
+/// engine's static strings is interned.
 fn program_has_regexp(program: &IrProgram) -> bool {
     program_any(program, |n| match n {
+        IrNode::RegExp { .. } => true,
         IrNode::Str(s) => s == "RegExp",
         IrNode::GlobalGet { global, .. } | IrNode::GlobalSet { global, .. }
             if global.name == "RegExp" =>
@@ -1477,6 +1494,15 @@ fn program_has_regexp(program: &IrProgram) -> bool {
         }
         n => holds_global(n),
     })
+}
+
+/// The [`RegExpGate`] of `program` ([`program_has_regexp`]).
+fn regexp_gate(program: &IrProgram) -> RegExpGate {
+    if program_has_regexp(program) {
+        RegExpGate::Open
+    } else {
+        RegExpGate::Closed
+    }
 }
 
 /// The [`ProxyGate`] of `program` ([`program_has_proxies`]).

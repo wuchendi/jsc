@@ -1297,6 +1297,19 @@ pub enum IrNode {
     /// method — reaches it without a closure env. `main`'s prologue allocates each
     /// cell holding the TDZ hole (see [`IrNode::IsHole`]) before any user code.
     ModuleCell(u32),
+    /// A regular expression literal (design/regexp.md §3.5): each evaluation
+    /// is a fresh `RegExp` object over the program cached in module cell
+    /// `site` (the TDZ hole until the first evaluation compiles it). `source`
+    /// and `flags` are the literal's body and flags, interned as static
+    /// strings; `codegen/early.rs` has already validated them.
+    RegExp {
+        /// The module cell caching the compiled program.
+        site: u32,
+        /// The pattern text (`[[OriginalSource]]`).
+        source: JsStr,
+        /// The flags text (`[[OriginalFlags]]`).
+        flags: JsStr,
+    },
     /// Whether the sub-expression's value is the TDZ hole a module cell holds until
     /// its binding's declaration runs, as a boolean jsval. Guards accesses to a
     /// module binding from a function body, which may run before the declaration.
@@ -2821,6 +2834,7 @@ impl IrNode {
             | IrNode::Local(_)
             | IrNode::EnvLoad(_)
             | IrNode::ModuleCell(_)
+            | IrNode::RegExp { .. }
             | IrNode::SentValue
             | IrNode::ExcValue
             | IrNode::ThisGlobal
@@ -3066,6 +3080,7 @@ impl IrNode {
             | IrNode::Local(_)
             | IrNode::EnvLoad(_)
             | IrNode::ModuleCell(_)
+            | IrNode::RegExp { .. }
             | IrNode::SentValue
             | IrNode::ExcValue
             | IrNode::ThisGlobal

@@ -1099,6 +1099,32 @@ fn emit_render_object(strings: &StrOffsets, helpers: Helpers<'_>, leaves: &LeafS
     );
     render_wrapper(&mut f, strings, helpers, (p, depth, class, first, prim));
     wasm!(f; Return, End);
+    // A `RegExp` (design/regexp.md §6.6): `/source/flags` (the source
+    // escaped as the `source` getter does), then own enumerable properties.
+    if helpers.regexp() {
+        wasm!(f; LocalGet(class), I32Const(i32::from(abi::CLASS_REGEXP)), I32Eq, If(BlockType::Empty));
+        lit(&mut f, strings, helpers, "/");
+        wasm!(f;
+            LocalGet(p), I64Load(m64(abi::REGEXP_SOURCE_OFFSET)), I32WrapI64,
+            Call(helpers.rx_escape()), Call(helpers.out_str()),
+        );
+        lit(&mut f, strings, helpers, "/");
+        wasm!(f;
+            LocalGet(p), I64Load(m64(abi::REGEXP_FLAGS_OFFSET)), I32WrapI64,
+            Call(helpers.out_str()),
+        );
+        props_call(
+            &mut f,
+            strings,
+            helpers,
+            (p, depth, first),
+            0,
+            OPEN_TRAILING,
+        );
+        wasm!(f; LocalGet(first), I32Eqz, If(BlockType::Empty));
+        lit(&mut f, strings, helpers, CLOSE_OBJECT);
+        wasm!(f; End, Return, End);
+    }
     // The prototype's `constructor`, named other than `Object`.
     wasm!(f;
         LocalGet(p), I64Load(m64(abi::OBJ_PROTO_OFFSET)), Call(helpers.heap_object()), LocalTee(e),

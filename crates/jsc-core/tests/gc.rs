@@ -546,3 +546,29 @@ fn arguments_past_the_slots_under_gc_stress() {
         "2020-02-02T03:04:05.006Z bc r123\n",
     );
 }
+
+/// A `RegExp`'s program block (a raw ref traced through `CLASS_REGEXP`), its
+/// source and flags strings and a literal site's cached program survive
+/// collection at every allocation; match results allocated between matches
+/// stay intact (design/regexp.md §3.7).
+#[test]
+fn regexp_program_survives_collection() {
+    same_under_stress(
+        r#"const res = [new RegExp("(\\d+)-(\\w+)", "g"), /x(y)?z/i];
+           const out = [];
+           for (let i = 0; i < 20; i++) {
+             const m = res[0].exec("a" + i + "-k" + i + " " + (i + 1) + "-q");
+             const n = res[1].exec("..XZ" + i);
+             out.push(m[1] + m[2] + res[0].lastIndex + (n[1] === undefined) + n.index);
+             res[0].lastIndex = 0;
+           }
+           console.log(out.join(","), res[0].source, res[1].flags, String(res[0]));"#,
+        &format!(
+            "{} (\\d+)-(\\w+) i /(\\d+)-(\\w+)/g\n",
+            (0..20)
+                .map(|i| format!("{i}k{i}{}true2", 2 * i.to_string().len() + 3))
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+    );
+}

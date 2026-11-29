@@ -1,0 +1,366 @@
+//! Integration tests: the `RegExp` object layer and the engine behind it
+//! (design/regexp.md §3, §5, §6; stage X1): `RegExpBuiltinExec` and
+//! `lastIndex`, backtracking, captures, backreferences, lookahead,
+//! `Canonicalize` in both modes, flags `g i m s u y`, the backtrack-stack
+//! limit, literal sites, the constructor and the prototype getters.
+#![allow(clippy::expect_used)]
+
+mod common;
+use common::{assert_bool, assert_number, assert_same_under_gc_stress, assert_string};
+
+/// `exec`'s result: an array of the match and the captures (`undefined` when
+/// unset) with `index`, `input` and `groups` in that creation order; `null`
+/// without a match; `lastIndex` is an own writable, non-enumerable,
+/// non-configurable data property (§5.2, §3.7).
+#[test]
+fn exec_result_shape() {
+    assert_string(
+        r#"const m = /b(c)?(d)?/.exec("abcx");
+           JSON.stringify([m.length, m[0], m[1], m[2] === undefined, m.index, m.input,
+             m.groups === undefined, Array.isArray(m), Object.keys(m).join(",")])"#,
+        r#"[3,"bc","c",true,1,"abcx",true,true,"0,1,2,index,input,groups"]"#,
+    );
+    assert_bool(r#"/z/.exec("abc") === null"#, true);
+    assert_string(
+        r#"JSON.stringify(Object.getOwnPropertyDescriptor(/a/, "lastIndex"))"#,
+        r#"{"value":0,"writable":true,"enumerable":false,"configurable":false}"#,
+    );
+    assert_string(
+        r"JSON.stringify(Object.getOwnPropertyNames(/a/g))",
+        r#"["lastIndex"]"#,
+    );
+}
+
+/// `g` scans from `lastIndex` and stores the match end; a failure resets it
+/// to `0`. `y` matches only at `lastIndex`. Without either, `lastIndex` is
+/// ignored and left alone (§5.2).
+#[test]
+fn last_index_global_sticky() {
+    assert_string(
+        r#"const g = /a/g; const s = "baaa"; const r = [];
+           r.push(g.exec(s).index, g.lastIndex);
+           r.push(g.exec(s).index, g.lastIndex);
+           r.push(g.exec(s).index, g.lastIndex);
+           r.push(g.exec(s), g.lastIndex);
+           const y = /a/y;
+           r.push(y.exec(s), y.lastIndex);
+           y.lastIndex = 1;
+           r.push(y.exec(s)[0], y.lastIndex);
+           const p = /a/; p.lastIndex = 3;
+           r.push(p.exec(s).index, p.lastIndex);
+           g.lastIndex = 10;
+           r.push(g.test(s), g.lastIndex);
+           JSON.stringify(r)"#,
+        r#"[1,2,2,3,3,4,null,0,null,0,"a",2,1,3,false,0]"#,
+    );
+    // The reset of a failed `g` match is a strict `Set`: a non-writable
+    // `lastIndex` throws.
+    assert_bool(
+        r#"const f = /a/g;
+           Object.defineProperty(f, "lastIndex", { writable: false, value: 0 });
+           try { f.exec("b"); false } catch (e) { e instanceof TypeError }"#,
+        true,
+    );
+}
+
+/// `lastIndex` is read with `ToLength(Get(R, "lastIndex"))` on every exec,
+/// with or without `g` / `y` (its `valueOf` runs); negatives clamp to `0`,
+/// fractions truncate.
+#[test]
+fn last_index_tolength_observable() {
+    assert_string(
+        r#"const log = [];
+           const re = /a/g;
+           re.lastIndex = { valueOf() { log.push("valueOf"); return 2; } };
+           const m = re.exec("aaaa");
+           log.push(m.index, re.lastIndex);
+           const n = /a/;
+           n.lastIndex = { valueOf() { log.push("nonglobal"); return 5; } };
+           log.push(n.exec("ba").index);
+           const neg = /a/g; neg.lastIndex = -5;
+           log.push(neg.exec("a").index, neg.lastIndex);
+           const frac = /a/g; frac.lastIndex = 1.9;
+           log.push(frac.exec("aa").index);
+           JSON.stringify(log)"#,
+        r#"["valueOf",2,3,"nonglobal",1,0,1,1]"#,
+    );
+    // A throwing `valueOf` propagates out of `exec`.
+    assert_string(
+        r#"const re = /a/g; re.lastIndex = { valueOf() { throw new Error("li"); } };
+           try { re.exec("a"); "none" } catch (e) { e.message }"#,
+        "li",
+    );
+}
+
+/// Alternatives are tried left to right and quantifiers backtrack, greedy
+/// and lazy (the §22.2.2 examples).
+#[test]
+fn alternation_and_quantifier_backtracking() {
+    assert_string(
+        r#"JSON.stringify([
+             /a|ab/.exec("abc")[0],
+             /(a|ab)(c|bcd)(d*)/.exec("abcd"),
+             /a[a-z]{2,4}/.exec("abcdefghi")[0],
+             /a[a-z]{2,4}?/.exec("abcdefghi")[0],
+             /(aa|aabaac|ba|b|c)*/.exec("aabaac"),
+             /^(a+)+b/.test("aaab"),
+             /x*y+$/.exec("xxyyy")[0],
+           ])"#,
+        r#"["a",["abcd","a","bcd",""],"abcde","abc",["aaba","ba"],true,"xxyyy"]"#,
+    );
+}
+
+/// An iteration of a `min = 0` loop that consumes nothing ends the loop
+/// (`RepeatMatcher` step 2.b): no infinite loop, the spec's captures.
+#[test]
+fn empty_check_terminates() {
+    assert_string(
+        r#"JSON.stringify([
+             /(a*)*/.exec("b"),
+             /(a*)+/.exec("b"),
+             /(?:a?)*?b/.exec("aab")[0],
+             /(a|)*b/.exec("aab")[0],
+             /(?:)*/.exec("x")[0],
+           ])"#,
+        r#"[["",null],["",""],"aab","aab",""]"#,
+    );
+}
+
+/// Each quantifier iteration clears the captures inside it (`RepeatMatcher`
+/// step 4).
+#[test]
+fn captures_reset_per_iteration() {
+    assert_string(
+        r#"JSON.stringify([
+             /(z)((a+)?(b+)?(c))*/.exec("zaacbbbcac"),
+             /(?:(a)|b)*/.exec("ab"),
+           ])"#,
+        r#"[["zaacbbbcac","z","ac","a",null,"c"],["ab",null]]"#,
+    );
+}
+
+/// A backreference to a group that has not participated (a forward
+/// reference too) matches empty; under `i` the text compares canonicalized.
+#[test]
+fn backreference_forward_and_case_insensitive() {
+    assert_string(
+        r#"JSON.stringify([
+             /(a)\1/.exec("aa")[0],
+             /\1(a)/.exec("aa")[0],
+             /(a)|\1b/.exec("b")[0],
+             /(A)\1/i.exec("aA")[0],
+             /(?:(a)|b)\1c/.exec("bc")[0],
+             /(a)\1/i.test("aB"),
+           ])"#,
+        r#"["aa","a","b","aA","bc",false]"#,
+    );
+}
+
+/// Lookaheads are atomic: a positive one keeps its captures but is not
+/// re-entered on backtracking; a negative one leaves its captures unset
+/// (the §22.2.2.4 examples).
+#[test]
+fn lookahead_atomic() {
+    assert_string(
+        r#"JSON.stringify([
+             /(?=(a+))/.exec("baaabac"),
+             /(?=(a+))a*b\1/.exec("baaabac"),
+             /(.*?)a(?!(a+)b\2c)\2(.*)/.exec("baaabaac"),
+             /a(?!b)/.exec("abac").index,
+             /(?=(a+))/.exec("baaabac").index,
+           ])"#,
+        r#"[["","aaa"],["aba","a"],["baaabaac","ba",null,"abaac"],2,1]"#,
+    );
+}
+
+/// Without `u`, `Canonicalize` is `toUppercase` but keeps a character that
+/// would map from non-ASCII to ASCII (or to more than one unit): `ſ` and
+/// the Kelvin sign match neither `s` / `S` nor `k` / `K` (§5.6).
+#[test]
+fn canonicalize_non_unicode_keeps_non_ascii() {
+    assert_string(
+        r#"JSON.stringify([
+             /\u017f/i.test("s"), /\u017f/i.test("S"),
+             /\u212a/i.test("k"), /\u212a/i.test("K"),
+             /\u00e5/i.test("\u00c5"),
+             /\u03c3/i.test("\u03a3"), /\u03c2/i.test("\u03a3"),
+             /\u00df/i.test("SS"),
+           ])"#,
+        "[false,false,false,false,true,true,true,false]",
+    );
+}
+
+/// With `u` a surrogate pair is one character for `.`, escapes and the
+/// scan, which advances by code point (`AdvanceStringIndex`); without `u`
+/// every unit is a character.
+#[test]
+fn unicode_mode_surrogate_pairs() {
+    assert_string(
+        r#"const s = "\ud83d\ude00x";
+           JSON.stringify([
+             /^.$/u.test("\ud83d\ude00"),
+             /^.$/.test("\ud83d\ude00"),
+             /^..$/.test("\ud83d\ude00"),
+             /\ude00/.test("\ud83d\ude00"),
+             /\ude00/u.test("\ud83d\ude00"),
+             /\u{1F600}/u.exec(s).index,
+             /x/gu.exec(s).index,
+             /\ud83d/u.test("\ud83d\ude00"),
+             /\ude00/gu.exec("\ud83d\ude00"),
+           ])"#,
+        "[true,false,true,true,false,0,2,false,null]",
+    );
+}
+
+/// With `u` and `i`, `Canonicalize` is simple case folding: `ſ` folds to
+/// `s`, the Kelvin sign to `k`, astral pairs fold, and `\w` / `\b` include
+/// U+017F and U+212A (§5.6, §5.7).
+#[test]
+fn simple_case_folding_unicode() {
+    assert_string(
+        r#"JSON.stringify([
+             /\u017f/iu.test("s"), /\u017f/iu.test("S"),
+             /\u212a/iu.test("k"),
+             /[a-z]/iu.test("\u212a"),
+             /\w/iu.test("\u017f"), /\w/i.test("\u017f"),
+             /\b/iu.test("\u017f"), /\b/i.test("\u017f"),
+             /\u{10400}/iu.test("\u{10428}"),
+             /\u00df/iu.test("\u1e9e"),
+           ])"#,
+        "[true,true,true,true,true,false,true,false,true,true]",
+    );
+}
+
+/// `s` lets `.` match line terminators; `m` lets `^` / `$` match at them
+/// (LF, CR, U+2028, U+2029); the getters report both flags.
+#[test]
+fn dotall_and_multiline() {
+    assert_string(
+        r#"JSON.stringify([
+             /^.$/.test("\n"), /^.$/s.test("\n"),
+             /^.$/.test("\u2028"), /^.$/s.test("\r"),
+             /a.c/s.flags, /a.c/s.dotAll, /a/.dotAll,
+             /^b/m.test("a\nb"), /^b/.test("a\nb"),
+             /a$/m.test("a\nb"), /a$/.test("a\nb"),
+             /^b$/m.exec("a\u2028b\u2029c").index,
+             /a/m.multiline, /a/.multiline,
+           ])"#,
+        r#"[false,true,false,true,"s",true,false,true,false,true,false,2,true,false]"#,
+    );
+}
+
+/// Quantifier bounds up to `2^53 - 1` parse and saturate: a huge maximum is
+/// unbounded, a huge minimum never matches (§3.3).
+#[test]
+fn quantifier_bound_saturates() {
+    assert_string(
+        r#"JSON.stringify([
+             /a{0,9007199254740991}/.exec("aaa")[0],
+             /a{9007199254740991}/.test("a"),
+             /a{2,}/.exec("aaaa")[0],
+             /a{4294967296}/.test("aaa"),
+             /a{1,4294967296}?/.exec("aaa")[0],
+           ])"#,
+        r#"["aaa",false,"aaaa",false,"a"]"#,
+    );
+}
+
+/// Past 4 Mi backtrack entries a match throws a catchable `RangeError:
+/// Maximum call stack size exceeded`, `lastIndex` untouched, and the program
+/// goes on matching (§3.4, Q3).
+#[test]
+fn backtrack_stack_overflow_is_range_error() {
+    assert_string(
+        r#"const g = /(?:a|b)*c/g;
+           g.lastIndex = 0;
+           let r;
+           try { g.exec("a".repeat(6000000)); r = "no error"; }
+           catch (e) { r = (e instanceof RangeError) + " " + e.message; }
+           r + " " + g.lastIndex + " " + /a/.test("a")"#,
+        "true Maximum call stack size exceeded 0 true",
+    );
+}
+
+/// Each evaluation of a literal is a fresh object over its site's cached
+/// program (§3.5): distinct identities and `lastIndex`, the shared source,
+/// `%RegExp.prototype%`; the cached program survives collection.
+#[test]
+fn literal_site_compiles_once() {
+    assert_string(
+        r"const f = () => /a/g;
+           const a = f(), b = f();
+           a.lastIndex = 3;
+           JSON.stringify([a === b, b.lastIndex, a.source === b.source,
+             Object.getPrototypeOf(a) === RegExp.prototype, a instanceof RegExp])",
+        "[false,0,true,true,true]",
+    );
+    assert_same_under_gc_stress(
+        r#"let n = 0;
+           for (let i = 0; i < 200; i++) {
+             const m = /b(c)/.exec("abc" + i);
+             if (m[1] === "c" && m.input === "abc" + i) n++;
+           }
+           console.log(n)"#,
+        "200\n",
+    );
+}
+
+/// `RegExp(re)` returns `re` when its `constructor` is `%RegExp%`; `new
+/// RegExp(re)` copies `[[OriginalSource]]` (and the flags unless given); a
+/// regexp-like object (`@@match`) gives its `source` / `flags`; a subclass
+/// gets its own prototype; pattern and flag errors are `SyntaxError`s (§6.2).
+#[test]
+fn constructor_from_regexp_and_regexp_like() {
+    assert_string(
+        r#"const re = /ab/gi;
+           const out = [];
+           out.push(RegExp(re) === re, new RegExp(re) === re);
+           out.push(new RegExp(re).flags, new RegExp(re, "m").flags, new RegExp(re).source);
+           out.push(RegExp(re, "y") === re);
+           const like = { source: "x+", flags: "g", [Symbol.match]: true, constructor: RegExp };
+           out.push(RegExp(like) === like);
+           const made = new RegExp(like);
+           out.push(made.source, made.flags, made.test("axx"));
+           out.push(new RegExp("a", undefined).flags, new RegExp(undefined).source);
+           out.push(new RegExp("/").source === "\\/");
+           class Sub extends RegExp {}
+           const s = new Sub("b");
+           out.push(s instanceof Sub, s instanceof RegExp, s.test("abc"));
+           out.push(Object.getPrototypeOf(RegExp("c")) === RegExp.prototype);
+           try { new RegExp("("); } catch (e) { out.push(e.name); }
+           try { new RegExp("a", "gg"); } catch (e) { out.push(e.message); }
+           JSON.stringify(out)"#,
+        r#"[true,false,"gi","m","ab",false,true,"x+","g",true,"","(?:)",true,true,true,true,true,"SyntaxError","Invalid flags supplied to RegExp constructor 'gg'"]"#,
+    );
+    assert_number("RegExp.length", 2.0);
+    assert_bool(
+        r#"RegExp.name === "RegExp" && RegExp[Symbol.species] === RegExp"#,
+        true,
+    );
+}
+
+/// On `%RegExp.prototype%` itself `source` is `"(?:)"`, `flags` is `""` and
+/// every flag getter is `undefined`; any other non-`RegExp` throws a
+/// `TypeError` (the generic `flags` reads any object); there is no
+/// `compile` (§6.4, Q4).
+#[test]
+fn prototype_getters_on_prototype_object() {
+    assert_string(
+        r#"const P = RegExp.prototype;
+           const out = [P.source, P.flags, P.global, P.ignoreCase, P.multiline, P.dotAll,
+             P.unicode, P.sticky, P.hasIndices, P.unicodeSets, P.toString(),
+             typeof P.exec, typeof P.compile];
+           const desc = (k) => Object.getOwnPropertyDescriptor(P, k).get;
+           for (const k of ["global", "source", "sticky"]) {
+             try { desc(k).call({}); out.push("no"); } catch (e) { out.push(e instanceof TypeError); }
+           }
+           out.push(desc("flags").call({}));
+           out.push(desc("flags").call({ global: 1, sticky: "y", hasIndices: 0 }));
+           try { desc("flags").call(1); out.push("no"); } catch (e) { out.push(e instanceof TypeError); }
+           try { P.exec.call(P, ""); out.push("no"); } catch (e) { out.push(e instanceof TypeError); }
+           try { P.test.call(1, ""); out.push("no"); } catch (e) { out.push(e instanceof TypeError); }
+           out.push(/a/gimsuy.flags, String(/a\/b/g), P.toString.call({ source: "x", flags: "y" }));
+           JSON.stringify(out)"#,
+        r#"["(?:)","",null,null,null,null,null,null,null,null,"/(?:)/","function","undefined",true,true,true,"","gy",true,true,true,"gimsuy","/a\\/b/g","/x/y"]"#,
+    );
+}

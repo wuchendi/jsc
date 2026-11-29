@@ -31,6 +31,7 @@ impl LowerCtx<'_> {
             Expr::Lit(Lit::Num(n)) => Ok(IrNode::Num(n.value)),
             Expr::Lit(Lit::Str(s)) => Ok(IrNode::Str(lit_str(s))),
             Expr::Lit(Lit::BigInt(b)) => Ok(bigint_literal(&b.value)),
+            Expr::Lit(Lit::Regex(r)) => Ok(self.regexp_literal(r)),
             Expr::Lit(Lit::Bool(b)) => Ok(IrNode::Bool(b.value)),
             Expr::Lit(Lit::Null(_)) => Ok(IrNode::Null),
             // A declared local shadows a function of the same name and the
@@ -1080,6 +1081,27 @@ impl LowerCtx<'_> {
         self.lower_call_with(tag, args)
     }
 
+    /// A fresh module cell for one caching site (a tagged template or a
+    /// regular expression literal), after the module bindings' cells.
+    fn site_cell(&self) -> u32 {
+        let site = self.shared.site_cells.get();
+        self.shared.site_cells.set(site + 1);
+        u32::try_from(self.shared.module_slots.len())
+            .unwrap_or(u32::MAX)
+            .saturating_add(site)
+    }
+
+    /// A regular expression literal (design/regexp.md §3.5): a fresh
+    /// `RegExp` per evaluation over the program its site cell caches.
+    /// `codegen/early.rs` has already rejected an invalid pattern or flags.
+    fn regexp_literal(&self, regex: &swc_ecma_ast::Regex) -> IrNode {
+        IrNode::RegExp {
+            site: self.site_cell(),
+            source: JsStr::from(regex.exp.as_ref()),
+            flags: JsStr::from(regex.flags.as_ref()),
+        }
+    }
+
     /// The template object of a tagged template site (`GetTemplateObject`):
     /// a frozen array of the cooked strings (`undefined` for an invalid
     /// escape) whose non-writable, non-enumerable, non-configurable `raw` is
@@ -1087,11 +1109,7 @@ impl LowerCtx<'_> {
     /// evaluation into the site's own module cell, which holds the TDZ hole
     /// until then, so every later evaluation yields the same object.
     fn template_object(&mut self, tpl: &swc_ecma_ast::Tpl) -> IrNode {
-        let site = self.shared.template_cells.get();
-        self.shared.template_cells.set(site + 1);
-        let slot = u32::try_from(self.shared.module_slots.len())
-            .unwrap_or(u32::MAX)
-            .saturating_add(site);
+        let slot = self.site_cell();
         let cooked = tpl
             .quasis
             .iter()
@@ -3215,7 +3233,6 @@ fn simple_target(target: &SimpleAssignTarget, span: Span) -> anyhow::Result<Targ
 fn unsupported_expr_msg(expr: &Expr) -> &'static str {
     match expr {
         Expr::This(_) => "`this` is not supported",
-        Expr::Lit(Lit::Regex(_)) => "regular expression literals are not supported",
         _ => "this expression is not supported",
     }
 }

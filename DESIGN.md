@@ -144,7 +144,9 @@ jsc/
 │   │   │   │   ├── sections.rs        # type / function sections, globals, data segment
 │   │   │   │   ├── props.rs           # property tables, interning, __get/__set/...
 │   │   │   │   ├── realm.rs           # realm image: intrinsics registry, Builtin roster
-│   │   │   │   ├── builtins/          # builtin bodies by family (array, string, json, ...)
+│   │   │   │   ├── builtins/          # builtin bodies by family (array, string, json, regexp, ...)
+│   │   │   │   ├── regexp/            # guest RegExp engine: validate, parse, compile, vm, data (FOLD)
+│   │   │   │   ├── regexp_data.rs     # generated regexp Unicode tables (passive segment)
 │   │   │   │   ├── convert.rs         # ToPrimitive, ToString, `+`, relational, join
 │   │   │   │   ├── expr.rs  stmt.rs   # node / statement emission
 │   │   │   │   ├── libm.rs            # Math transcendentals (musl/msun port)
@@ -306,7 +308,7 @@ jsval, or the **construct marker** `-(n + 1)` when the callee runs under `new`
 | then | the renderer helpers (§6.2), then `_start` |
 | then | the Unicode helpers (`emit/unicode.rs`), the `Math` helpers (`emit/libm.rs`), the promise engine (`emit/promise_engine.rs`, §6.7), then the allocator helpers (`emit/gc.rs`, §5.6) |
 | then | `__stack_overflow` (§6.6), `__map_hash`, `__map_reindex` (§5.2), the rest of the extra helpers, the binary-data helpers, the `BigInt` kernels |
-| last | the RegExp engine (`emit/regexp/`, §6.2): `__rx_compile`, `__rx_flags`, `__rx_match`, `__rx_canon`, `__rx_class_has`, `__rx_load_fold` |
+| last | the RegExp engine (`emit/regexp/`, §6.2): `__rx_compile`, `__rx_flags`, `__rx_match`, `__rx_canon`, `__rx_class_has`, `__rx_load_fold`, `__rx_validate`, then the object helpers (`emit/builtins/regexp.rs`): `__rx_alloc`, `__rx_init`, `__rx_exec`, `__rx_exec_generic`, `__rx_literal`, `__rx_escape` |
 
 The helper roster is `emit/registry.rs`: groups in this order, each helper one
 `(member, signature, body)` row or a family module's `TYPES` and
@@ -676,7 +678,13 @@ running, `3` completed; the underlying iterator at `32`, its `next` at
 a `flatMap`'s inner iterator at `64` (`undefined` while none is open) and
 its `next` at `72`); no host reads the payload), `9` `CLASS_BIGINT` (a BigInt
 wrapper, created only by `ToObject`, `[[BigIntData]]` at
-`WRAPPER_VALUE_OFFSET`).
+`WRAPPER_VALUE_OFFSET`), `10` `CLASS_REGEXP` (a `RegExp` instance, 40
+bytes, design/regexp.md §3.7: own-table entry 0 is always `lastIndex`
+(writable, non-enumerable, non-configurable); `[[OriginalSource]]: i64` at
+`16` (`REGEXP_SOURCE_OFFSET`), `[[OriginalFlags]]: i64` at `24`, the raw
+program block ref `u32` at `32` (`0` = `[[RegExpMatcher]]` absent, only
+between `RegExpAlloc` and `RegExpInitialize`) and the eight flag bits `u32`
+at `36` (`d=1 g=2 i=4 m=8 s=16 u=32 v=64 y=128`)).
 
 Notes per kind:
 
@@ -1154,8 +1162,8 @@ and never nests (`$__gc_busy`).
   | root | treatment |
   |---|---|
   | shadow stack `[$__sp + 8, SS_SIZE)` | jsvals |
-  | `$exc_value`, `$cf_value` (loop-target codes are numbers), `$__this`, `$__new_target`, `$__spread_args`, the module cells (tagged-template sites included) | jsvals |
-  | `$__job_head`, `$__job_tail`, `$__rejected_head`, `$__kept_objects` (§6.7); `$__out_buf`, `$__path_buf`, `$__refs_buf` (§6.9) | raw refs |
+  | `$exc_value`, `$cf_value` (loop-target codes are numbers), `$__this`, `$__new_target`, `$__spread_args`, the module cells (tagged-template sites included, and the regular expression literal sites, each caching its compiled program block boxed as a heap jsval) | jsvals |
+  | `$__job_head`, `$__job_tail`, `$__rejected_head`, `$__kept_objects` (§6.7); `$__out_buf`, `$__path_buf`, `$__refs_buf` (§6.9); `$__rx_fold` (the `FOLD` table block `__rx_load_fold` copies from its passive segment) and `$__rx_stack` (the regexp backtrack stack, kept after a match only at its first size; design/regexp.md §3.4, §3.8) | raw refs |
   | every registry on `$__fin_jobs` (linked through `job_next`) | raw refs: a queued cleanup job keeps its registry, its `cleanup` and its held values alive |
   | the intern table | weak; only its own `TYPE_RAW` block (at `$__intern_base - 8`, once grown onto the heap) is marked |
   | the static root list (§4.2) | each block's fields are traced every pass; the block itself is never marked. Static strings, symbols and accessors are immutable and not listed. The `Symbol.for` registry is an intrinsic, so registered symbols stay alive, as the spec requires |
@@ -1180,6 +1188,7 @@ and never nests (`$__gc_busy`).
   | `1` `TYPE_ARRAY` | raw `elems @20` |
   | `2` `TYPE_OBJECT` classes `0` ordinary, `1` error, `2` arguments, `6` global | prefix only (an inline table is reached through `props`) |
   | `2` classes `3` / `4` / `5` / `7` / `9` wrappers | jsval `@16` |
+  | `2` class `10` `RegExp` | jsvals `[[OriginalSource]] @16`, `[[OriginalFlags]] @24`, raw program block `@32` (a `TYPE_RAW` leaf: group names are units inside it); emitted only in a program that can create a `RegExp` (§6.4) |
   | `2` class `8` iterators | jsval `@16`; kinds `>= 16` (the `Iterator.from` wrapper `16`, the lazy helpers `17..=21`, the async-from-sync iterator `32`) also jsvals `@32`, `@40`; helpers also `@56`, `@64`, `@72` (`@24`, `@28` and a helper's `f64 @48` are not references) |
   | `3` `TYPE_FUNCTION` | jsval `env @24` (a bound function's `[target, boundThis, ...args]` array, a settler's resolving record) |
   | `4` `TYPE_ENV` | jsval slots `@8 + 8k`, `k < count @4`: closure envs, generator frames, async-generator request records, promise reaction / job / thenable-job records, resolving-function records, `Array.fromAsync` state |
@@ -1294,7 +1303,7 @@ function-index order:
 | promise engine (§6.7), after the Unicode and libm helpers | `__promise_new(proto)`, `__promise_enqueue(rec)`, `__promise_react(p, on_f, on_r, result, kind)`, `__promise_settle(p, state, v)`, `__promise_then(p, on_f, on_r)`, `__promise_resolve(v)`, `__promise_reject(v)`, `__promise_finally(p, on_finally)`, `__run_job(rec)`, `__drain()`, `__first_unhandled()`, `__promise_await(v)`, `__promise_resolving(p)`, `__async_spawn(gen)`, `__async_drive(gen, result, sent)` |
 | allocator and collector (§5.6, §5.7), after the promise engine | `__alloc_small(class)`, `__gc_take_pages(k)`, `__gc_release_pages(base, k)`, `__gc_sweep()`, `__gc_collect()`, `__gc_visit(ref)`, `__gc_trace(block)`, `__gc_drain()`, `__alloc_fixed(size)` |
 | binary data (`emit/binary.rs`, `Group::Binary`, below), after the extra helpers | `__ab_alloc(size)`, `__render_binary(p, depth)` (§6.9), `__dv_length(view)`, `__ta_length(o)`, `__ta_oob(o)`, `__ta_validate(o, name)`, `__ta_canonical(key)` (§6.3), `__ta_get(o, i)`, `__ta_set(o, i, n)`, `__ta_set_value(o, i, v)`, `__ta_index_get(o, k)`, `__ta_index_set(o, k, v)` (§6.3), `__raw_load(addr, kind, swap)`, `__raw_store(addr, kind, n, swap)`, `__f16_encode(x)`, `__f16_decode(h)` |
-| RegExp engine (`emit/regexp/`, `Group::Regexp`, design/regexp.md §3), the last group | `__rx_compile(src, flags)` — validate and compile a pattern string under a flags string into a program block (`0` with the `SyntaxError`, a later-stage construct's `TypeError`, or out of memory pending); `__rx_flags(flags)` — the flag bits (`d g i m s u v y` = `1 … 128`), `-1` when invalid; `__rx_match(prog, s, at, caps)` — run a program on a string from unit index `at`, `1` with the capture slots in `caps` (a `TYPE_RAW` block of `2 · ncap + nregs` i32 slots: the captures' `(start, end)`, `-1` unset, then the loop registers), `0` on failure or with the backtrack-stack `RangeError` / out of memory pending; `__rx_canon(cp, mode)` — `Canonicalize` (`mode` `1`: simple case folding over `FOLD`, `0`: the non-unicode `toUppercase` rule), a leaf; `__rx_class_has(prog, class, cp)` — binary search of a class's ranges, a leaf; `__rx_load_fold()` — the block of segment `0` (§4.2); `__rx_validate(src, bits)` — the guest port of the compile-time parser: `0`, a `SyntaxIssue` message key, the key with bit 31 for a later-stage construct, or `1` when out of memory |
+| RegExp engine (`emit/regexp/`, `Group::Regexp`, design/regexp.md §3), the last group | `__rx_compile(src, flags)` — validate and compile a pattern string under a flags string into a program block (`0` with the `SyntaxError`, a later-stage construct's `TypeError`, or out of memory pending); `__rx_flags(flags)` — the flag bits (`d g i m s u v y` = `1 … 128`), `-1` when invalid; `__rx_match(prog, s, at, caps)` — run a program on a string from unit index `at`, `1` with the capture slots in `caps` (a `TYPE_RAW` block of `2 · ncap + nregs` i32 slots: the captures' `(start, end)`, `-1` unset, then the loop registers), `0` on failure or with the backtrack-stack `RangeError` / out of memory pending; `__rx_canon(cp, mode)` — `Canonicalize` (`mode` `1`: simple case folding over `FOLD`, `0`: the non-unicode `toUppercase` rule), a leaf; `__rx_class_has(prog, class, cp)` — binary search of a class's ranges, a leaf; `__rx_load_fold()` — the block of segment `0` (§4.2); `__rx_validate(src, bits)` — the guest port of the compile-time parser: `0`, a `SyntaxIssue` message key, the key with bit 31 for a later-stage construct, or `1` when out of memory; then the object helpers of `emit/builtins/regexp.rs` (design/regexp.md §3.2): `__rx_alloc(proto)` — `RegExpAlloc`, a `CLASS_REGEXP` object (§5.2) whose own `lastIndex` is already `0` (the `Set` of `RegExpInitialize` on a fresh object is unobservable), program `0`; `__rx_init(r, pattern, flags)` — `RegExpInitialize`: `ToString` of both (`undefined` is `""`), `__rx_compile`, the slots; `__rx_exec(r, s)` — `RegExpBuiltinExec` (§7.9 `RegExp` row): the array of captures with `index`, `input`, `groups` or `null`; `__rx_exec_generic(r, s)` — `RegExpExec`: `Get(R, "exec")` always, the intact `%RegExp.prototype.exec%` on a `RegExp` runs `__rx_exec` directly, another callable is called and must return an object or `null`; `__rx_literal(cell, src, flags)` — a literal's evaluation: the program its module cell caches (compiled on first use), a fresh `RegExp` over `%RegExp.prototype%`; `__rx_escape(src)` — `EscapeRegExpPattern` (`/` outside a class and line terminators escaped, the empty pattern `(?:)`), shared by `source` and the renderer |
 
 The string helpers work on code units at either width: `__concat` makes a
 two-byte result iff either operand is two-byte (widening the one-byte side)
@@ -1800,6 +1809,29 @@ realm image's binary intrinsic blocks, with their key and method-name
 strings, remain, as the data segments are not shaken. With the gate open
 shaking is unchanged.
 
+**RegExp intrinsics and gate** (design/regexp.md §3.8, §6.1). `%RegExp%`
+(a `CONSTRUCTOR | SELF_ALLOC` `TYPE_FUNCTION`, `length` 2, a non-writable
+`prototype`, `get [@@species]`; the global `RegExp`) and
+`%RegExp.prototype%` (an ordinary object, not a `RegExp`: `constructor`,
+`exec`, `test`, `toString` and the `dotAll` / `flags` / `global` /
+`hasIndices` / `ignoreCase` / `multiline` / `source` / `sticky` / `unicode`
+/ `unicodeSets` getters, in that order) follow `%BigInt.prototype%` at the
+end of the image; neither has a dirty bit, and there is no `compile` and no
+legacy static. The gate `sections.rs::program_has_regexp` (`Helpers::regexp`)
+is open iff the IR has a regular expression literal (`IrNode::RegExp`),
+names `RegExp` (a `GlobalGet` / `GlobalSet` or an `IrNode::Str`), or holds
+the global object. With it closed the `RegExp` builtin bodies are stubs
+(`Builtin::is_regexp`), the collector and renderer carry no `CLASS_REGEXP`
+arm, and neither the engine's static strings nor the `RegExp`
+`__prop_throw` fragments (modes `52..=59`) are interned. With it open,
+runtime shaking applies the **holder rule**: an entry owned by `%RegExp%`
+or `%RegExp.prototype%` (a method by its key, the getters, the species
+accessor, `prototype` / `constructor`) counts only once its holder is held
+— the global `RegExp` is looked up, a kept body names the holder (a
+literal's `__rx_literal`, the constructor's `RegExpAlloc`), or the program
+is left whole — so a `test` / `exec` key looked up on a program's own
+objects keeps no engine. No other builtin follows the rule.
+
 **Global declarations.** Top-level `var`s and function declarations are
 global-object properties. A program that never observes the global object —
 no `globalThis` in any form and no top-level `this` — cannot tell, so they
@@ -2181,6 +2213,13 @@ call site's check (§5.6). The rules:
 - wrappers as `[Number: 1]` / `[String: 'ab']` / `[Boolean: true]` /
   `[Symbol: Symbol(a)]` / `[BigInt: 1n]`, from their `[[PrimitiveValue]]` (a String wrapper's
   virtual indices are not listed);
+- a `RegExp` (`CLASS_REGEXP`, emitted only in a program that can create
+  one, §6.4) as `/source/flags`: `[[OriginalSource]]` escaped as the
+  `source` getter does (`__rx_escape`: `/` outside a class and line
+  terminators escaped, `(?:)` when empty) and `[[OriginalFlags]]`, then its
+  own enumerable properties (`/a/g { x: 1 }`; `lastIndex` is not
+  enumerable); a match result is an ordinary array with its `index`,
+  `input` and `groups` (`[ ll, index: 2, input: hello, groups: undefined ]`);
 - `Map(N)` / `Set(N)`, `Promise { 42 }` / `Promise { <pending> }` /
   `Promise { <rejected> r }`, dates as ISO 8601 UTC (`Invalid Date` for a
   `NaN` time value);
@@ -4425,6 +4464,7 @@ extra ones ignored). Inline code is only a guarded fast path over them.
 | `Date` | `new Date()`, `new Date(value)` (a Date's time value, else `ToPrimitive(value)`: a string is parsed as by `Date.parse`, anything else `ToNumber`), `new Date(year, month[, date, hours, minutes, seconds, ms])` (UTC fields: `MakeDay` / `MakeTime`, `TimeClip`), `Date()` (current time as a string), `Date.now()`, `Date.UTC(year[, month, ..])`, `Date.parse(string)` (`ToString`, then a guest-side parser of exactly the Date Time String Format — `YYYY[-MM[-DD]]` or `±YYYYYY` (not `-000000`), optional `THH:mm[:ss[.sss]]` and `Z` / `±HH:mm`, range-checked fields, `24:00` only as `24:00:00.000`; date-only forms are UTC, a date-time without offset is local time = UTC — and the `toString` (`Www Mmm DD YYYY HH:mm:ss GMT±hhmm[ (..)]`) / `toUTCString` outputs; anything else is `NaN`, the result `TimeClip`ped); `getTime`, `valueOf`, `getFullYear`, `getMonth`, `getDate`, `getDay`, `getHours`, `getMinutes`, `getSeconds`, `getMilliseconds`, the `getUTC*` twins, `getTimezoneOffset` (`0`), Annex B `getYear`; `setMilliseconds`, `setSeconds`, `setMinutes`, `setHours`, `setDate`, `setMonth`, `setFullYear`, the `setUTC*` twins (same body, distinct functions), `setTime`, Annex B `setYear` (`thisTimeValue` first, then `ToNumber` of every argument in order, then a `NaN` time value returns `NaN` unstored — `setFullYear` / `setYear` start from `+0` — else `TimeClip` is stored and returned); `toISOString` (`RangeError` on an invalid date; expanded `±YYYYYY` years), `toJSON`, `toString` (`Thu Jan 01 1970 00:00:00 GMT+0000 (Coordinated Universal Time)`), `toDateString` (`Thu Jan 01 1970`), `toTimeString` (`00:00:00 GMT+0000 (Coordinated Universal Time)`), `toUTCString` (`Thu, 01 Jan 1970 00:00:00 GMT`; Annex B `toGMTString` is the same function object), `toLocaleString` / `toLocaleDateString` / `toLocaleTimeString` (the `toString` / `toDateString` / `toTimeString` texts) — the string forms sign a negative year and pad it to four digits (`-0001`) and render an invalid date as `Invalid Date` —, `[@@toPrimitive]` (configurable only) — local time is UTC (`LocalTZA = 0`), computed in wasm |
 | `Symbol` | `Symbol(desc)` (a fresh symbol; `new Symbol()` throws `TypeError`, though `Symbol` is a constructor for `IsConstructor`), `Symbol.for` / `Symbol.keyFor` (the hidden registry; `keyFor` of a non-symbol throws), the 13 well-known symbols (non-writable, non-enumerable, non-configurable); `Symbol.prototype.toString` (`Symbol(desc)`), `valueOf`, the `description` getter (a program that names `description` compiles the accessor dispatch of `__get`), `[@@toPrimitive]`, `[@@toStringTag]` `"Symbol"` (both configurable only), each over `thisSymbolValue` (a symbol or a `CLASS_SYMBOL` wrapper) |
 | `BigInt` | §6.10: `BigInt(v)` (a number must be integral, else `RangeError`; strings in every `StringIntegerLiteral` radix, else `SyntaxError`; `new BigInt()` throws `TypeError`, though `BigInt` is a constructor for `IsConstructor`), `BigInt.asIntN` / `asUintN`; `BigInt.prototype.toString(radix)`, `toLocaleString` (`toString()`, no locale data), `valueOf`, `@@toStringTag`; `Number(1n)`; every arithmetic, bitwise, shift, relational, equality and update operator on BigInts (§7.2) |
+| `RegExp` | design/regexp.md (stage X1): regular expression literals (early errors at compile time, §8; each evaluation a fresh object over its site's cached program, §6.2 `__rx_literal`) and `RegExp(pattern, flags)` / `new RegExp(..)` (`IsRegExp`: `@@match`, else a `RegExp`; a call returns a regexp pattern whose `constructor` is `%RegExp%` when `flags` is `undefined`; a `RegExp` pattern gives its `[[OriginalSource]]` and, for `undefined` flags, `[[OriginalFlags]]`, a regexp-like one its `source` / `flags`; `GetPrototypeFromConstructor(new.target)`; pattern and flag errors are `SyntaxError`s with the literal's text, a later-stage construct a `TypeError`), `get RegExp[@@species]`; `exec` (`RegExpBuiltinExec`: `lastIndex = ToLength(Get(R, "lastIndex"))` on every call, `0` without `g` / `y`; the scan advances one unit, one code point under `u`; `g` / `y` store the match end and reset `lastIndex` to `0` on failure with a strict `Set`; the result array has `index`, `input`, `groups` (`undefined`)), `test` (`RegExpExec`, honouring a user `exec`, whose result must be an object or `null`), `toString` (generic), `source` (`EscapeRegExpPattern`), the generic `flags` getter (`dgimsuvy` from the eight getters) and the flag getters (on `%RegExp.prototype%` itself `undefined`, `source` `"(?:)"`, `flags` `""`; any other non-`RegExp` a `TypeError`). The engine (§6.2): flags `g i m s u y`; the `d` and `v` flags, named groups, lookbehind, property escapes and modifiers are later stages (a compile error in a literal, a `TypeError` at run time); a backtrack stack past 4 Mi entries throws `RangeError: Maximum call stack size exceeded`. Not provided: the `@@match` / `@@matchAll` / `@@replace` / `@@search` / `@@split` methods (X2), `RegExp.prototype.compile` and the legacy statics (Annex B) |
 | errors | §7.7 |
 | generators | `%GeneratorPrototype%` `next`, `return`, `throw` |
 | iterators | `%IteratorPrototype%[@@iterator]`, `%AsyncIteratorPrototype%[@@asyncIterator]` (both return `this`); the `next` of the Array, String, Map and Set Iterator prototypes (a receiver that is not an iterator of the family throws `TypeError: next method called on incompatible receiver`); `Iterator` (abstract: calling it, or `new` with `new.target === Iterator`, throws `TypeError`; a subclass constructs), `Iterator.prototype` (`%IteratorPrototype%`, non-writable) with `constructor` (`%Iterator%`) and `@@toStringTag` (`"Iterator"`) accessors whose setters are `SetterThatIgnoresPrototypeProperties` (a `TypeError` on a non-object or on `Iterator.prototype` itself; an own data property on any other receiver); `Iterator.from(O)` (`GetIteratorFlattenable`: strings are iterated, other primitives throw `TypeError`; an iterator inheriting `Iterator.prototype` is returned as is, any other is wrapped in a `CLASS_ITERATOR` object of kind `16` over `%WrapForValidIteratorPrototype%`, whose `next` / `return` forward to the wrapped record, `next` read once); the lazy helpers `Iterator.prototype.map` / `filter` / `take` / `drop` / `flatMap` (`this` must be an object; the argument is validated first — a non-callable callback is a `TypeError`, a `take` / `drop` limit goes through `ToNumber` and `NaN` or a negative integer is a `RangeError` — closing `this` on failure; then `next` is read once and a helper object is returned without stepping). A helper's `next` steps the underlying iterator only on demand; a throwing callback, or a `flatMap` result that is not an object (a string included) or not iterable, closes the underlying iterator; `take` closes it once the limit is reached; a `next` / `return` while the helper runs throws `TypeError`; `return()` closes the underlying iterator (and a `flatMap`'s open inner one first) and completes the helper. The eager helpers `reduce` / `toArray` / `forEach` / `some` / `every` / `find` validate `this` and the callback the same way, read `next` once and consume the iterator, passing a counter as the callback's last argument (`reduce` without an initial value starts from the first value with counter `1`, and throws `TypeError` on an empty iterator); a throwing callback closes the iterator under its throw, `some` / `every` / `find` close it on an early result, and a throw from `next` or a result's `value` propagates without closing. A program that names `Iterator`, `constructor`, `getPrototypeOf` or `setPrototypeOf` compiles the accessor dispatch of `__get` / `__set` |
@@ -4542,7 +4582,13 @@ Errors are printed to stderr.
   `flag:async`: a raw source leaves no place to prepend `$DONE`.
   `WeakMap`, `WeakSet`, `WeakRef`, `FinalizationRegistry` and
   `symbols-as-weakmap-keys` are not listed (phase 4), nor is `BigInt`
-  (phase 5b, §6.10); `host-gc-required`
+  (phase 5b, §6.10); of the RegExp features (design/regexp.md §8.1) only
+  `regexp-dotall` is eligible since stage X1, while
+  `regexp-duplicate-named-groups`, `regexp-legacy-features`,
+  `regexp-lookbehind`, `regexp-match-indices`, `regexp-modifiers`,
+  `regexp-named-groups`, `regexp-unicode-property-escapes`,
+  `regexp-v-flag`, `RegExp.escape` and `legacy-regexp` stay listed;
+  `host-gc-required`
   stays, because a test cannot force a collection without a host hook
   (`$262.gc`), which jsc does not provide.
 - **Assembly** (`assemble.rs`). `raw` tests run byte-for-byte; all others are
@@ -4792,8 +4838,7 @@ Each item below is current behaviour of this tree.
 - `Symbol.iterator` and the other `Symbol.*` statics are not folded at
   compile time: a sealed `Symbol` compiles to the intrinsic's address, and the
   member is an ordinary `__get` on it.
-- Not available: `RegExp` (literals and constructor),
-  `Intl`, `eval`.
+- Not available: `Intl`, `eval`.
   The `Function` constructor throws `TypeError`.
 - A BigInt holds at most `2^24` bits (`RangeError: Maximum BigInt size
   exceeded`, §6.10.1; V8 allows `2^30`), and `BigInt.prototype.toLocaleString` ignores its locales
