@@ -4,7 +4,9 @@
 //! `%IteratorPrototype%` (`Iterator.prototype`), and the lazy helpers
 //! `map` / `filter` / `take` / `drop` / `flatMap` with their
 //! `%IteratorHelperPrototype%` objects, and the eager helpers `reduce` /
-//! `toArray` / `forEach` / `some` / `every` / `find`.
+//! `toArray` / `forEach` / `some` / `every` / `find`; the chunking helpers
+//! `chunks` / `windows` and the eager `includes` / `join` are in
+//! [`super::iterator_chunks`].
 //!
 //! A wrapper is a `CLASS_ITERATOR` object of kind [`WRAP_KIND`] whose
 //! 32-byte head is the one of the builtin iterators (DESIGN.md §5.2), followed by the
@@ -17,9 +19,14 @@
 //! the underlying record (iterator, `next`), the counter (`map` / `filter` /
 //! `flatMap`) or remaining limit (`take` / `drop`), the callback, and for
 //! `flatMap` the inner record (iterator `undefined` while none is open).
+//! A `chunks` / `windows` helper (kinds [`CHUNKS_KIND`], [`WINDOWS_KIND`])
+//! keeps its size in the counter slot, its state at `@16` and the
+//! `windows` undersized flag in the callback slot
+//! ([`super::iterator_chunks`]).
 
 use super::array::{CallArg, call_spilling};
 use super::iter::guarded;
+use super::iterator_chunks;
 use super::iterator_zip;
 #[allow(clippy::wildcard_imports)]
 use super::*;
@@ -32,7 +39,7 @@ const WRAP_KIND: i32 = 16;
 /// Offset of the head's `[[IteratedObject]]` (unused by a wrapper).
 pub(super) const WRAP_ITERATED_OFFSET: u64 = abi::OBJ_PREFIX_SIZE as u64;
 /// Offset of the head's `[[NextIndex]]` (unused by a wrapper).
-const WRAP_INDEX_OFFSET: u64 = WRAP_ITERATED_OFFSET + 8;
+pub(super) const WRAP_INDEX_OFFSET: u64 = WRAP_ITERATED_OFFSET + 8;
 /// Offset of the head's `kind` byte (and its three pad bytes).
 pub(super) const WRAP_KIND_OFFSET: u64 = WRAP_ITERATED_OFFSET + 12;
 /// Offset of the wrapped record's `[[Iterator]]`.
@@ -49,9 +56,9 @@ const HELPER_ITERATOR_OFFSET: u64 = 32;
 /// Offset of a helper's underlying `[[NextMethod]]`.
 const HELPER_NEXT_OFFSET: u64 = 40;
 /// Offset of a helper's counter or remaining limit (`f64`).
-const HELPER_COUNTER_OFFSET: u64 = 48;
+pub(super) const HELPER_COUNTER_OFFSET: u64 = 48;
 /// Offset of a helper's mapper / predicate.
-const HELPER_CALLBACK_OFFSET: u64 = 56;
+pub(super) const HELPER_CALLBACK_OFFSET: u64 = 56;
 /// Offset of a `flatMap` helper's inner `[[Iterator]]` (`undefined` while
 /// none is open).
 const HELPER_INNER_OFFSET: u64 = 64;
@@ -67,6 +74,12 @@ pub(super) const CONCAT_KIND: i32 = 23;
 /// The `kind` byte of an `Iterator.zip` / `zipKeyed` helper object
 /// ([`super::iterator_zip`]).
 pub(super) const ZIP_KIND: i32 = 24;
+/// The `kind` byte of a `chunks` helper object
+/// ([`super::iterator_chunks`]).
+pub(super) const CHUNKS_KIND: i32 = 25;
+/// The `kind` byte of a `windows` helper object
+/// ([`super::iterator_chunks`]).
+pub(super) const WINDOWS_KIND: i32 = 26;
 
 /// Generator state: not started (`return()` closes without resuming).
 pub(super) const SUSPENDED_START: i32 = 0;
@@ -79,14 +92,15 @@ pub(super) const COMPLETED: i32 = 3;
 
 /// The `kind` byte of a `kind` helper object.
 fn helper_kind_byte(kind: HelperKind) -> i32 {
-    WRAP_KIND
-        + match kind {
-            HelperKind::Map => 1,
-            HelperKind::Filter => 2,
-            HelperKind::Take => 3,
-            HelperKind::Drop => 4,
-            HelperKind::FlatMap => 5,
-        }
+    match kind {
+        HelperKind::Map => WRAP_KIND + 1,
+        HelperKind::Filter => WRAP_KIND + 2,
+        HelperKind::Take => WRAP_KIND + 3,
+        HelperKind::Drop => WRAP_KIND + 4,
+        HelperKind::FlatMap => WRAP_KIND + 5,
+        HelperKind::Chunks => CHUNKS_KIND,
+        HelperKind::Windows => WINDOWS_KIND,
+    }
 }
 
 /// An `i32` access at `offset`.
@@ -157,7 +171,7 @@ const SETTER_HOME: CalleeErrorText<'static> = [
 ];
 
 /// A lazy helper called on a non-object, by [`HelperKind`] order.
-const HELPER_NOT_OBJECT: [CalleeErrorText<'static>; 5] = [
+const HELPER_NOT_OBJECT: [CalleeErrorText<'static>; 7] = [
     [
         "Iterator.prototype.map called on non-object",
         "TypeError: Iterator.prototype.map called on non-object",
@@ -178,6 +192,14 @@ const HELPER_NOT_OBJECT: [CalleeErrorText<'static>; 5] = [
         "Iterator.prototype.flatMap called on non-object",
         "TypeError: Iterator.prototype.flatMap called on non-object",
     ],
+    [
+        "Iterator.prototype.chunks called on non-object",
+        "TypeError: Iterator.prototype.chunks called on non-object",
+    ],
+    [
+        "Iterator.prototype.windows called on non-object",
+        "TypeError: Iterator.prototype.windows called on non-object",
+    ],
 ];
 
 /// A `map` / `filter` / `flatMap` callback that is not callable.
@@ -186,10 +208,11 @@ const CALLBACK_NOT_CALLABLE: CalleeErrorText<'static> = [
     "TypeError: Iterator helper callback is not a function",
 ];
 
-/// A `take` / `drop` limit that is `NaN` or negative.
+/// A `take` / `drop` limit that is `NaN`, negative or a finite integer past
+/// `2^53 - 1`.
 const LIMIT_RANGE: CalleeErrorText<'static> = [
-    "Iterator helper limit must be a non-negative number",
-    "RangeError: Iterator helper limit must be a non-negative number",
+    "Iterator helper limit must be Infinity or an integer in [0, 2^53 - 1]",
+    "RangeError: Iterator helper limit must be Infinity or an integer in [0, 2^53 - 1]",
 ];
 
 /// A helper's `next` / `return` while it runs.
@@ -205,7 +228,7 @@ const FLAT_NOT_OBJECT: CalleeErrorText<'static> = [
 ];
 
 /// An eager helper called on a non-object, by [`EagerKind`] order.
-const EAGER_NOT_OBJECT: [CalleeErrorText<'static>; 6] = [
+pub(super) const EAGER_NOT_OBJECT: [CalleeErrorText<'static>; 8] = [
     [
         "Iterator.prototype.reduce called on non-object",
         "TypeError: Iterator.prototype.reduce called on non-object",
@@ -230,6 +253,14 @@ const EAGER_NOT_OBJECT: [CalleeErrorText<'static>; 6] = [
         "Iterator.prototype.find called on non-object",
         "TypeError: Iterator.prototype.find called on non-object",
     ],
+    [
+        "Iterator.prototype.includes called on non-object",
+        "TypeError: Iterator.prototype.includes called on non-object",
+    ],
+    [
+        "Iterator.prototype.join called on non-object",
+        "TypeError: Iterator.prototype.join called on non-object",
+    ],
 ];
 
 /// `reduce` without an initial value on an empty iterator.
@@ -239,7 +270,7 @@ const REDUCE_EMPTY: CalleeErrorText<'static> = [
 ];
 
 /// Every static string the bodies reference.
-pub(super) const STRINGS: [&str; 52] = [
+pub(super) const STRINGS: [&str; 60] = [
     FROM_PRIMITIVE[0],
     FROM_PRIMITIVE[1],
     FROM_NOT_CALLABLE[0],
@@ -270,6 +301,10 @@ pub(super) const STRINGS: [&str; 52] = [
     HELPER_NOT_OBJECT[3][1],
     HELPER_NOT_OBJECT[4][0],
     HELPER_NOT_OBJECT[4][1],
+    HELPER_NOT_OBJECT[5][0],
+    HELPER_NOT_OBJECT[5][1],
+    HELPER_NOT_OBJECT[6][0],
+    HELPER_NOT_OBJECT[6][1],
     CALLBACK_NOT_CALLABLE[0],
     CALLBACK_NOT_CALLABLE[1],
     LIMIT_RANGE[0],
@@ -290,6 +325,10 @@ pub(super) const STRINGS: [&str; 52] = [
     EAGER_NOT_OBJECT[4][1],
     EAGER_NOT_OBJECT[5][0],
     EAGER_NOT_OBJECT[5][1],
+    EAGER_NOT_OBJECT[6][0],
+    EAGER_NOT_OBJECT[6][1],
+    EAGER_NOT_OBJECT[7][0],
+    EAGER_NOT_OBJECT[7][1],
     REDUCE_EMPTY[0],
     REDUCE_EMPTY[1],
 ];
@@ -354,6 +393,12 @@ pub(super) fn emit(
         IteratorOp::Helper(kind) => emit_helper(kind, function, frame, strings, helpers),
         IteratorOp::HelperNext => emit_helper_next(function, frame, strings, helpers),
         IteratorOp::HelperReturn => emit_helper_return(function, frame, strings, helpers),
+        IteratorOp::Eager(EagerKind::Includes) => {
+            iterator_chunks::emit_includes(function, frame, strings, helpers);
+        }
+        IteratorOp::Eager(EagerKind::Join) => {
+            iterator_chunks::emit_join(function, frame, strings, helpers);
+        }
         IteratorOp::Eager(kind) => emit_eager(kind, function, frame, strings, helpers),
         IteratorOp::Concat => iterator_zip::emit_concat(function, frame, strings, helpers),
         IteratorOp::Zip => iterator_zip::emit_zip(false, function, frame, strings, helpers),
@@ -419,7 +464,12 @@ pub(super) fn call_protocol(
 /// with an exception pending, then return: the pending exception is set
 /// aside (in i64 `saved`) around `GetMethod(it, "return")` and its call
 /// and rethrown, whatever they do.
-fn close_pending(function: &mut FnBuilder<'_>, it: u32, saved: u32, helpers: Helpers<'_>) {
+pub(super) fn close_pending(
+    function: &mut FnBuilder<'_>,
+    it: u32,
+    saved: u32,
+    helpers: Helpers<'_>,
+) {
     wasm!(function;
         GlobalGet(EXC_VALUE_GLOBAL), LocalSet(saved),
         I32Const(0), GlobalSet(EXC_PENDING_GLOBAL),
@@ -595,11 +645,13 @@ fn emit_from(
 /// A lazy helper `Iterator.prototype.<kind>(arg)`: `this` must be an
 /// object; the argument is validated before anything else is read
 /// (`map` / `filter` / `flatMap`: callable; `take` / `drop`:
-/// `ToNumber`, then `NaN` or a negative integer is a `RangeError`), a
-/// failure closing `this` (`IteratorClose` of `{ this, undefined }` under
-/// the throw); then `GetIteratorDirect(this)` and a fresh helper object
-/// over `%IteratorHelperPrototype%` in state suspended-start (nothing is
-/// stepped before its first `next`).
+/// `ToNumber`, then `NaN`, a negative integer or a finite one past
+/// `2^53 - 1` is a `RangeError`; `chunks` / `windows`: see
+/// [`iterator_chunks::validate`]), a failure closing `this`
+/// (`IteratorClose` of `{ this, undefined }` under the throw); then
+/// `GetIteratorDirect(this)` and a fresh helper object over
+/// `%IteratorHelperPrototype%` in state suspended-start (nothing is stepped
+/// before its first `next`).
 fn emit_helper(
     kind: HelperKind,
     function: &mut FnBuilder<'_>,
@@ -607,6 +659,7 @@ fn emit_helper(
     strings: &StrOffsets,
     helpers: Helpers<'_>,
 ) {
+    let chunking = matches!(kind, HelperKind::Chunks | HelperKind::Windows);
     let (o, arg, next, saved) = (frame.i64(0), frame.i64(1), frame.i64(2), frame.i64(3));
     let (obj, limit) = (frame.base(0), frame.f64(0));
     let index = match kind {
@@ -615,6 +668,8 @@ fn emit_helper(
         HelperKind::Take => 2,
         HelperKind::Drop => 3,
         HelperKind::FlatMap => 4,
+        HelperKind::Chunks => 5,
+        HelperKind::Windows => 6,
     };
     wasm!(function; GlobalGet(THIS_GLOBAL), LocalSet(o));
     emit_is_object(function, o);
@@ -623,39 +678,60 @@ fn emit_helper(
     wasm!(function; End);
     frame.arg(function, 0);
     wasm!(function; LocalSet(arg));
-    if matches!(kind, HelperKind::Take | HelperKind::Drop) {
-        wasm!(function;
-            LocalGet(arg), Call(helpers.to_number), LocalSet(next),
-            GlobalGet(EXC_PENDING_GLOBAL), If(BlockType::Empty),
-        );
-        close_pending(function, o, saved, helpers);
-        wasm!(function;
-            End,
-            LocalGet(next), F64ReinterpretI64, F64Trunc, LocalTee(limit),
-            LocalGet(limit), F64Ne,
-            LocalGet(limit), F64Const(Ieee64::from(0.0)), F64Lt, I32Or,
-            If(BlockType::Empty),
-        );
-        guarded(function, helpers, |function| {
-            emit_throw_error(&limit_error(), function, frame.scratch(), strings, helpers);
-        });
-        close_pending(function, o, saved, helpers);
-        // `+ 0` turns a truncated `-0` into `+0`.
-        wasm!(function;
-            End,
-            LocalGet(limit), F64Const(Ieee64::from(0.0)), F64Add, LocalSet(limit),
-        );
-    } else {
-        emit_is_function(function, arg, helpers);
-        wasm!(function; I32Eqz, If(BlockType::Empty));
-        raise_type(function, frame, CALLBACK_NOT_CALLABLE, strings, helpers);
-        close_pending(function, o, saved, helpers);
-        wasm!(function; End, F64Const(Ieee64::from(0.0)), LocalSet(limit));
+    match kind {
+        HelperKind::Take | HelperKind::Drop => {
+            wasm!(function;
+                LocalGet(arg), Call(helpers.to_number), LocalSet(next),
+                GlobalGet(EXC_PENDING_GLOBAL), If(BlockType::Empty),
+            );
+            close_pending(function, o, saved, helpers);
+            // `NaN`, negative, or finite past `2^53 - 1` (after truncation).
+            wasm!(function;
+                End,
+                LocalGet(next), F64ReinterpretI64, F64Trunc, LocalTee(limit),
+                LocalGet(limit), F64Ne,
+                LocalGet(limit), F64Const(Ieee64::from(0.0)), F64Lt, I32Or,
+                LocalGet(limit), F64Const(Ieee64::from(MAX_SAFE_INTEGER)), F64Gt,
+                LocalGet(limit), F64Const(Ieee64::from(f64::INFINITY)), F64Ne, I32And,
+                I32Or,
+                If(BlockType::Empty),
+            );
+            guarded(function, helpers, |function| {
+                emit_throw_error(&limit_error(), function, frame.scratch(), strings, helpers);
+            });
+            close_pending(function, o, saved, helpers);
+            // `+ 0` turns a truncated `-0` into `+0`.
+            wasm!(function;
+                End,
+                LocalGet(limit), F64Const(Ieee64::from(0.0)), F64Add, LocalSet(limit),
+            );
+        }
+        HelperKind::Chunks | HelperKind::Windows => {
+            let v = iterator_chunks::Validate {
+                o,
+                arg,
+                saved,
+                tmp: next,
+                size: limit,
+                windows: kind == HelperKind::Windows,
+            };
+            iterator_chunks::validate(function, frame, &v, strings, helpers);
+        }
+        HelperKind::Map | HelperKind::Filter | HelperKind::FlatMap => {
+            emit_is_function(function, arg, helpers);
+            wasm!(function; I32Eqz, If(BlockType::Empty));
+            raise_type(function, frame, CALLBACK_NOT_CALLABLE, strings, helpers);
+            close_pending(function, o, saved, helpers);
+            wasm!(function; End, F64Const(Ieee64::from(0.0)), LocalSet(limit));
+        }
     }
     wasm!(function;
         LocalGet(o), I32Const(static_key(strings, "next")), Call(helpers.get), LocalSet(next),
     );
     return_if_pending(function);
+    // A chunking helper starts with `@16` = `true` (no buffer yet, not
+    // exhausted; `iterator_chunks`).
+    let first = if chunking { TRUE_BITS } else { UNDEFINED_BITS };
     let header = TYPE_OBJECT | (i32::from(abi::CLASS_ITERATOR) << 24);
     let proto = intrinsic_bits(Intrinsic::IteratorHelperPrototype, helpers);
     emit_alloc_const(function, helpers, HELPER_BLOCK_SIZE);
@@ -664,7 +740,7 @@ fn emit_helper(
         I32Const(header), I32Store(m32(0)),
         LocalGet(obj), I32Const(0), I32Store(m32(u64::from(abi::OBJ_PROPS_OFFSET))),
         LocalGet(obj), I64Const(proto), I64Store(m64(u64::from(abi::OBJ_PROTO_OFFSET))),
-        LocalGet(obj), I64Const(UNDEFINED_BITS), I64Store(m64(WRAP_ITERATED_OFFSET)),
+        LocalGet(obj), I64Const(first), I64Store(m64(WRAP_ITERATED_OFFSET)),
         LocalGet(obj), I32Const(SUSPENDED_START), I32Store(m32(HELPER_STATE_OFFSET)),
         LocalGet(obj), I32Const(helper_kind_byte(kind)), I32Store(m32(WRAP_KIND_OFFSET)),
         LocalGet(obj), LocalGet(o), I64Store(m64(HELPER_ITERATOR_OFFSET)),
@@ -676,6 +752,9 @@ fn emit_helper(
         LocalGet(obj), I64ExtendI32U, I64Const(HEAP_BITS), I64Or,
     );
 }
+
+/// `2^53 - 1`.
+pub(super) const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 
 /// The locals of a helper's `next` / `return` body.
 #[derive(Clone, Copy)]
@@ -778,7 +857,7 @@ pub(super) fn finish(
 
 /// `IteratorStep` of the record i64 `it` / `next` into `n.r`, pushing i32
 /// `1` once done; a throw leaves under `abrupt`.
-fn step(
+pub(super) fn step(
     function: &mut FnBuilder<'_>,
     n: Helper,
     (it, next): (u32, u32),
@@ -793,7 +872,7 @@ fn step(
 
 /// `IteratorValue` of the step result `n.r` into `n.v`; a throw leaves
 /// under `abrupt`.
-fn step_value(
+pub(super) fn step_value(
     function: &mut FnBuilder<'_>,
     n: Helper,
     abrupt: Abrupt,
@@ -860,8 +939,8 @@ fn call_callback(function: &mut FnBuilder<'_>, n: Helper, frame: Frame, helpers:
 }
 
 /// Read `this` into `n.this` / `n.h`, throwing unless it is a helper object
-/// (`GeneratorValidate`'s brand check: a lazy helper, a concat or a zip
-/// helper), then its state into i32 `state`:
+/// (`GeneratorValidate`'s brand check: a lazy helper, a concat, zip,
+/// chunks or windows helper), then its state into i32 `state`:
 /// running throws, completed returns `{ value: undefined, done: true }`.
 fn helper_receiver(
     function: &mut FnBuilder<'_>,
@@ -878,7 +957,8 @@ fn helper_receiver(
         LocalGet(n.this), I32WrapI64,
         I32Load8U(MemArg { offset: WRAP_KIND_OFFSET, align: 0, memory_index: 0 }),
         LocalTee(state), I32Const(WRAP_KIND + 1), I32Sub, I32Const(HELPER_KINDS), I32LtU,
-        LocalGet(state), I32Const(CONCAT_KIND), I32Sub, I32Const(2), I32LtU, I32Or,
+        LocalGet(state), I32Const(CONCAT_KIND), I32Sub,
+        I32Const(WINDOWS_KIND - CONCAT_KIND + 1), I32LtU, I32Or,
         Else, I32Const(0), End,
         I32Eqz, If(BlockType::Empty),
     );
@@ -931,6 +1011,7 @@ fn emit_helper_next(
             HelperKind::Take => next_take(function, n, frame, strings, helpers),
             HelperKind::Drop => next_drop(function, n, frame, strings, helpers),
             HelperKind::FlatMap => next_flat_map(function, n, frame, strings, helpers),
+            HelperKind::Chunks | HelperKind::Windows => misrouted(function),
         }
         wasm!(function; End);
     }
@@ -938,6 +1019,12 @@ fn emit_helper_next(
     iterator_zip::next_concat(function, n, frame, strings, helpers);
     wasm!(function; End, LocalGet(kind), I32Const(ZIP_KIND), I32Eq, If(BlockType::Empty));
     iterator_zip::next_zip(function, n, frame, strings, helpers);
+    // The chunking kinds come last: the arms above always return, so the
+    // helpers before them execute exactly as without these.
+    wasm!(function; End, LocalGet(kind), I32Const(CHUNKS_KIND), I32Eq, If(BlockType::Empty));
+    iterator_chunks::next_chunks(function, n, frame, strings, helpers);
+    wasm!(function; End, LocalGet(kind), I32Const(WINDOWS_KIND), I32Eq, If(BlockType::Empty));
+    iterator_chunks::next_windows(function, n, frame, strings, helpers);
     wasm!(function; End, I64Const(UNDEFINED_BITS));
 }
 
@@ -1090,7 +1177,9 @@ fn next_flat_map(
 /// [`iterator_zip::return_concat`] / [`iterator_zip::return_zip`]): before
 /// the first `next`, the
 /// helper completes and its underlying iterator is closed; after a yield,
-/// the return completion resumes the closure: a `flatMap`'s open inner
+/// the return completion resumes the closure (a `chunks` / `windows`
+/// helper suspended at its final yield returns without closing, see
+/// [`iterator_chunks::return_exhausted`]): a `flatMap`'s open inner
 /// iterator is closed first (a throw from that closes the underlying one
 /// under it), then the underlying iterator, and the helper completes.
 /// `{ value: undefined, done: true }` either way.
@@ -1120,6 +1209,7 @@ fn emit_helper_return(
     return_if_pending(function);
     emit_node(&done_result(), function, frame.scratch(), strings, helpers);
     wasm!(function; Return, End);
+    iterator_chunks::return_exhausted(function, n, kind, frame, strings, helpers);
     set_state(function, n, RUNNING);
     wasm!(function;
         LocalGet(n.h), I64Load(m64(HELPER_INNER_OFFSET)), LocalTee(n.m),
@@ -1286,6 +1376,10 @@ fn emit_eager(
         EagerKind::Some => 3,
         EagerKind::Every => 4,
         EagerKind::Find => 5,
+        EagerKind::Includes | EagerKind::Join => {
+            misrouted(function);
+            return;
+        }
     };
     wasm!(function; GlobalGet(THIS_GLOBAL), LocalSet(e.o));
     emit_is_object(function, e.o);
@@ -1348,7 +1442,7 @@ fn emit_eager(
             helpers,
         ),
         EagerKind::Find => eager_early(function, e, (true, true, 0), frame, strings, helpers),
-        EagerKind::ToArray | EagerKind::ForEach => {}
+        EagerKind::ToArray | EagerKind::ForEach | EagerKind::Includes | EagerKind::Join => {}
     }
     wasm!(function;
         LocalGet(e.counter), F64Const(Ieee64::from(1.0)), F64Add, LocalSet(e.counter),
@@ -1360,7 +1454,9 @@ fn emit_eager(
         EagerKind::ToArray => {
             wasm!(function; LocalGet(e.list), I64ExtendI32U, I64Const(HEAP_BITS), I64Or);
         }
-        EagerKind::ForEach | EagerKind::Find => wasm!(function; I64Const(UNDEFINED_BITS)),
+        EagerKind::ForEach | EagerKind::Find | EagerKind::Includes | EagerKind::Join => {
+            wasm!(function; I64Const(UNDEFINED_BITS));
+        }
         EagerKind::Some => wasm!(function; I64Const(FALSE_BITS)),
         EagerKind::Every => wasm!(function; I64Const(TRUE_BITS)),
     }
