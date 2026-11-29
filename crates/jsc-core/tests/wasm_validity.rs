@@ -164,3 +164,31 @@ fn iterator_zip_modules_validate() {
         validate(src, true, 1);
     }
 }
+
+/// Programs that keep `Iterator.prototype.chunks` / `windows` / `includes`
+/// / `join` (and the `take` / `drop` limit checks): a dynamic key (the
+/// whole module), direct calls covering every path including `return()`,
+/// and the methods reached through a computed key.
+const ITERATOR_CHUNKING_PROGRAMS: [&str; 3] = [
+    "let o = {}; let k = \"a\" + \"b\"; o[k] = 1; console.log(o.ab)",
+    "console.log([...[1, 2, 3].values().chunks(2)], [...[1, 2, 3].values().windows(2)]); \
+     console.log([...[1].values().windows(3, 'allow-partial')], [1, 2].values().chunks(1).return().done); \
+     const c = [1, 2, 3].values().chunks(2); c.next(); c.next(); console.log(c.return().done); \
+     try { [].values().windows(1, 'bad') } catch (e) { console.log(e instanceof TypeError) } \
+     try { [].values().chunks(0) } catch (e) { console.log(e instanceof RangeError) } \
+     try { [].values().take(2 ** 53) } catch (e) { console.log(e instanceof RangeError) } \
+     console.log([1, NaN].values().includes(NaN, 1), [1].values().join('-'), [null, 2].values().join()); \
+     try { [].values().includes(0, 0.5) } catch (e) { console.log(e instanceof TypeError) }",
+    "for (const m of ['chunks', 'windows', 'includes', 'join']) { \
+       const it = [1, 2].values(); const r = it[m](1); \
+       console.log(m, typeof r === 'object' ? JSON.stringify(r.next()) : r) }",
+];
+
+#[test]
+fn iterator_chunking_modules_validate() {
+    for src in ITERATOR_CHUNKING_PROGRAMS {
+        validate(src, false, 0);
+        validate(src, true, 0);
+        validate(src, true, 1);
+    }
+}

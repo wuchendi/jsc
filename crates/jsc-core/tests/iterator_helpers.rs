@@ -2,11 +2,14 @@
 //! §7.9): the abstract constructor, `Iterator.prototype` (=
 //! `%IteratorPrototype%`) with its `constructor` / `@@toStringTag`
 //! accessors, `Iterator.from` with its `%WrapForValidIteratorPrototype%`
-//! wrappers, the lazy helpers over `%IteratorHelperPrototype%`, and the
-//! eager helpers.
+//! wrappers, the lazy helpers over `%IteratorHelperPrototype%` (the
+//! chunking `chunks` / `windows` included), and the eager helpers
+//! (`includes` / `join` included).
 
 mod common;
-use common::{assert_bool, assert_number, assert_string, assert_uncaught};
+use common::{
+    assert_bool, assert_number, assert_same_under_gc_stress, assert_string, assert_uncaught,
+};
 
 // --- the abstract constructor ----------------------------------------------------
 
@@ -626,6 +629,423 @@ fn reduce_of_an_empty_iterator_without_initial_value_throws() {
     );
     assert_bool(
         "[].values().reduce((a, x) => a + x, undefined) === undefined",
+        true,
+    );
+}
+
+// --- take / drop limits -----------------------------------------------------------
+
+#[test]
+fn limits_past_max_safe_integer_are_range_errors_closing_the_source() {
+    // A finite limit past `2^53 - 1` is a RangeError; `+Infinity` is not.
+    for helper in ["take", "drop"] {
+        assert_string(
+            &format!(
+                "{LOGGED}
+                 let e;
+                 try {{ src(1).{helper}(Number.MAX_SAFE_INTEGER + 1); }} catch (x) {{ e = x; }}
+                 (e instanceof RangeError) + ':' + log.join(',')"
+            ),
+            "true:return",
+        );
+        assert_string(
+            &format!(
+                "JSON.stringify([...[1, 2].values().{helper}(Number.MAX_SAFE_INTEGER)]) + \
+                 JSON.stringify([...[1, 2].values().{helper}(Infinity)])"
+            ),
+            if helper == "take" {
+                "[1,2][1,2]"
+            } else {
+                "[][]"
+            },
+        );
+        // `undefined` (no argument) is `NaN`: a RangeError.
+        assert_bool(
+            &format!(
+                "try {{ [].values().{helper}(); false }} catch (e) {{ e instanceof RangeError }}"
+            ),
+            true,
+        );
+    }
+    // `ToNumber(limit)` first, then the RangeError, `next` never read.
+    assert_string(
+        "const effects = [];
+         let e;
+         try {
+           Iterator.prototype.take.call(
+             { get next() { effects.push('get next'); return () => ({ done: true }); } },
+             { valueOf() { effects.push('ToNumber'); return Number.MAX_SAFE_INTEGER + 1; } });
+         } catch (x) { e = x; }
+         (e instanceof RangeError) + ':' + effects.join(',')",
+        "true:ToNumber",
+    );
+}
+
+// --- chunks / windows -----------------------------------------------------------------
+
+#[test]
+fn chunks_yields_fresh_arrays_and_a_final_partial_one() {
+    // No user accessor anywhere in these programs (the accessor gate stays
+    // closed).
+    assert_string(
+        "JSON.stringify([...[0, 1, 2, 3, 4].values().chunks(2)])",
+        "[[0,1],[2,3],[4]]",
+    );
+    assert_string(
+        "JSON.stringify([...[0, 1, 2, 3].values().chunks(2)])",
+        "[[0,1],[2,3]]",
+    );
+    assert_string("JSON.stringify([...[0, 1].values().chunks(5)])", "[[0,1]]");
+    assert_string("JSON.stringify([...[].values().chunks(1)])", "[]");
+    assert_bool(
+        "const c = [...[0, 1, 2, 3].values().chunks(1)];
+         c.length === 4 && c[0] !== c[1] && Array.isArray(c[3]) && c[3][0] === 3",
+        true,
+    );
+}
+
+#[test]
+fn windows_slides_and_honours_undersized() {
+    assert_string(
+        "JSON.stringify([...[0, 1, 2, 3, 4].values().windows(2)])",
+        "[[0,1],[1,2],[2,3],[3,4]]",
+    );
+    assert_string(
+        "JSON.stringify([...[0, 1, 2, 3, 4].values().windows(3)])",
+        "[[0,1,2],[1,2,3],[2,3,4]]",
+    );
+    assert_string(
+        "JSON.stringify([...[0, 1].values().windows(1)])",
+        "[[0],[1]]",
+    );
+    // Too few values: nothing under "only-full" (the default), the values
+    // seen under "allow-partial"; an empty iterator yields nothing either way.
+    assert_string(
+        "JSON.stringify([...[0, 1, 2].values().windows(5)]) + \
+         JSON.stringify([...[0, 1, 2].values().windows(5, undefined)]) + \
+         JSON.stringify([...[0, 1, 2].values().windows(5, 'only-full')]) + \
+         JSON.stringify([...[0, 1, 2].values().windows(5, 'allow-partial')]) + \
+         JSON.stringify([...[].values().windows(2, 'allow-partial')])",
+        "[][][][[0,1,2]][]",
+    );
+    // A full window was yielded: "allow-partial" adds no partial one.
+    assert_string(
+        "JSON.stringify([...[0, 1, 2].values().windows(2, 'allow-partial')])",
+        "[[0,1],[1,2]]",
+    );
+    // The yielded arrays are fresh: mutating one does not shift the next.
+    assert_string(
+        "const w = [0, 1, 2, 3].values().windows(2);
+         const a = w.next().value; a.length = 0; a.push(9);
+         JSON.stringify([w.next().value, w.next().value, w.next().done])",
+        "[[1,2],[2,3],true]",
+    );
+}
+
+#[test]
+fn chunking_shape() {
+    assert_bool(
+        "const p = Iterator.prototype;
+         const d = Object.getOwnPropertyDescriptor(p, 'chunks');
+         const e = Object.getOwnPropertyDescriptor(p, 'windows');
+         d.writable && !d.enumerable && d.configurable && e.writable && !e.enumerable
+           && p.chunks.length === 1 && p.chunks.name === 'chunks'
+           && p.windows.length === 1 && p.windows.name === 'windows'
+           && Object.getPrototypeOf([].values().chunks(1)) === Object.getPrototypeOf([].values().map(x => x))",
+        true,
+    );
+    assert_bool(
+        "try { new Iterator.prototype.chunks(1); false } catch (e) { e instanceof TypeError }",
+        true,
+    );
+}
+
+#[test]
+fn chunking_validation_closes_the_source_before_next_is_read() {
+    for (helper, arg, error) in [
+        ("chunks", "", "TypeError"),
+        ("chunks", "NaN", "TypeError"),
+        ("chunks", "'1'", "TypeError"),
+        ("chunks", "1.5", "TypeError"),
+        ("chunks", "Infinity", "TypeError"),
+        ("chunks", "-Infinity", "TypeError"),
+        (
+            "chunks",
+            "{ valueOf() { log.push('valueOf'); return 1; } }",
+            "TypeError",
+        ),
+        ("chunks", "0", "RangeError"),
+        ("chunks", "-0", "RangeError"),
+        ("chunks", "-1", "RangeError"),
+        ("chunks", "2 ** 32", "RangeError"),
+        ("windows", "", "TypeError"),
+        ("windows", "0.5", "TypeError"),
+        ("windows", "0", "RangeError"),
+        ("windows", "2 ** 53", "RangeError"),
+        ("windows", "0, 'bad'", "RangeError"),
+        ("windows", "1, 'bad'", "TypeError"),
+        ("windows", "1, null", "TypeError"),
+        ("windows", "1, ''", "TypeError"),
+        ("windows", "1, true", "TypeError"),
+    ] {
+        assert_string(
+            &format!(
+                "{LOGGED}
+                 let e;
+                 try {{ src(2).{helper}({arg}); }} catch (x) {{ e = x; }}
+                 (e instanceof {error}) + ':' + log.join(',')"
+            ),
+            "true:return",
+        );
+    }
+    // The boundaries are accepted; `next` is read once, nothing stepped.
+    assert_number(
+        &format!(
+            "{LOGGED}
+             src(1).chunks(1); src(1).chunks(2 ** 32 - 1); src(1).windows(2 ** 32 - 1, 'allow-partial');
+             log.length"
+        ),
+        0.0,
+    );
+    // `this` is checked before the argument.
+    assert_bool(
+        "try { Iterator.prototype.windows.call(null, 0, 'bad'); false } catch (e) { e instanceof TypeError }",
+        true,
+    );
+    // A throwing `return` getter is masked by the validation error.
+    assert_string(
+        "let gets = 0, e;
+         const it = Object.setPrototypeOf({ get return() { gets++; throw 1; } }, Iterator.prototype);
+         try { it.chunks(0); } catch (x) { e = x; }
+         (e instanceof RangeError) + ':' + gets",
+        "true:1",
+    );
+}
+
+#[test]
+fn chunking_return_closes_unless_the_source_finished() {
+    // Before the first `next` and after a full chunk / window: closes.
+    for helper in ["chunks(2)", "windows(2)"] {
+        assert_string(
+            &format!(
+                "{LOGGED}
+                 const a = src(5).{helper}; a.return();
+                 const b = src(5).{helper}; b.next(); b.return();
+                 log.join(',') + ':' + b.next().done"
+            ),
+            "return,next,next,return:true",
+        );
+    }
+    // Suspended at the final, partial yield (the source finished): nothing
+    // is closed.
+    assert_string(
+        &format!(
+            "{LOGGED}
+             const c = src(3).chunks(2); c.next();
+             const last = c.next();
+             c.return();
+             JSON.stringify(last.value) + ':' + log.join(',')"
+        ),
+        "[2]:next,next,next,next",
+    );
+    assert_string(
+        &format!(
+            "{LOGGED}
+             const w = src(1).windows(3, 'allow-partial');
+             const last = w.next();
+             w.return();
+             JSON.stringify(last.value) + ':' + log.join(',') + ':' + w.next().done"
+        ),
+        "[0]:next,next:true",
+    );
+    // Exhaustion never calls `return`; a closed source ends the helper.
+    assert_string(
+        "function* g() { yield 0; yield 1; yield 2; yield 3; }
+         const it = g(); const c = it.chunks(2);
+         const first = c.next().value; it.next();
+         JSON.stringify([first, c.next().value, c.next().done])",
+        "[[0,1],[3],true]",
+    );
+    assert_bool(
+        "function* g() { yield 0; yield 1; }
+         const it = g(); const c = it.windows(1); it.return();
+         c.next().done",
+        true,
+    );
+}
+
+#[test]
+fn chunking_propagates_source_throws_without_closing() {
+    assert_string(
+        "let closed = false, e;
+         const it = Object.setPrototypeOf({
+           next() { throw 7; }, return() { closed = true; return {}; },
+         }, Iterator.prototype);
+         const c = it.windows(2);
+         try { c.next(); } catch (x) { e = x; }
+         e + ':' + closed + ':' + c.next().done",
+        "7:false:true",
+    );
+    // Re-entering a running helper throws.
+    assert_bool(
+        "let h;
+         const it = { next() { h.next(); return { done: false, value: 0 }; } };
+         h = Iterator.prototype.chunks.call(it, 1);
+         try { h.next(); false } catch (e) { e instanceof TypeError }",
+        true,
+    );
+}
+
+#[test]
+fn chunks_and_windows_over_a_long_generator_survive_gc_stress() {
+    assert_same_under_gc_stress(
+        "function* g(n) { for (let i = 0; i < n; i++) yield { i, s: 'v' + i }; } \
+         let total = 0, last; \
+         for (const c of g(3001).chunks(7)) { total += c.length; last = c; } \
+         let windows = 0, w; \
+         for (w of g(2000).windows(5)) windows++; \
+         const p = [...g(3).windows(9, 'allow-partial')]; \
+         console.log(total, last.length, last[0].s, windows, w[4].s, p[0].length);",
+        "3001 5 v2996 1996 v1999 3\n",
+    );
+}
+
+// --- includes / join -----------------------------------------------------------------
+
+#[test]
+fn includes_compares_with_same_value_zero_past_the_skipped_values() {
+    // No user accessor in these programs.
+    assert_string(
+        "const v = () => [4, 5, NaN, -0, 'x'].values();
+         [v().includes(5), v().includes(NaN), v().includes(0), v().includes('x'), v().includes(6),
+          v().includes(4, 1), v().includes(5, 1), v().includes(5, 2), v().includes(4, undefined),
+          v().includes(4, -0), v().includes(4, Infinity)].join()",
+        "true,true,true,true,false,false,true,false,true,true,false",
+    );
+    assert_bool(
+        "const o = {}; [1, o].values().includes(o) && ![{}].values().includes({})",
+        true,
+    );
+}
+
+#[test]
+fn includes_closes_on_a_match_only() {
+    assert_string(
+        &format!(
+            "{LOGGED}
+             const r = src(5).includes(1);
+             const s = src(2).includes(9);
+             r + ':' + s + ':' + log.join(',')"
+        ),
+        "true:false:next,next,return,next,next,next",
+    );
+}
+
+#[test]
+fn includes_validates_skipped_elements_without_coercion() {
+    for (arg, error) in [
+        ("NaN", "TypeError"),
+        ("0.1", "TypeError"),
+        ("-0.1", "TypeError"),
+        ("'1'", "TypeError"),
+        ("null", "TypeError"),
+        ("true", "TypeError"),
+        (
+            "{ valueOf() { log.push('valueOf'); return 0; } }",
+            "TypeError",
+        ),
+        ("Symbol()", "TypeError"),
+        ("-1", "RangeError"),
+        ("-Infinity", "RangeError"),
+        ("Number.MAX_SAFE_INTEGER + 1", "RangeError"),
+    ] {
+        assert_string(
+            &format!(
+                "{LOGGED}
+                 let e;
+                 try {{ src(2).includes(0, {arg}); }} catch (x) {{ e = x; }}
+                 (e instanceof {error}) + ':' + log.join(',')"
+            ),
+            "true:return",
+        );
+    }
+    assert_bool(
+        "try { Iterator.prototype.includes.call(null, 0, NaN); false } catch (e) { e instanceof TypeError }",
+        true,
+    );
+    assert_bool(
+        "const p = Iterator.prototype;
+         const d = Object.getOwnPropertyDescriptor(p, 'includes');
+         d.writable && !d.enumerable && d.configurable
+           && p.includes.length === 1 && p.includes.name === 'includes'",
+        true,
+    );
+}
+
+#[test]
+fn join_coerces_values_and_the_separator() {
+    // No user accessor in these programs.
+    assert_string(
+        "[[].values().join(), ['a'].values().join(), ['a', 'b'].values().join(),
+          ['a', 'b'].values().join(''), ['a', 'b'].values().join('&&'),
+          ['a', null, 'b', undefined].values().join(), [1, true, {}].values().join('|'),
+          ['a', 'b'].values().join(undefined), ['a', 'b'].values().join(null)].join(' / ')",
+        " / a / a,b / ab / a&&b / a,,b, / 1|true|[object Object] / a,b / anullb",
+    );
+    assert_bool(
+        "const p = Iterator.prototype;
+         const d = Object.getOwnPropertyDescriptor(p, 'join');
+         d.writable && !d.enumerable && d.configurable && p.join.length === 1 && p.join.name === 'join'",
+        true,
+    );
+    assert_bool(
+        "try { new ([].values().join)(); false } catch (e) { e instanceof TypeError }",
+        true,
+    );
+}
+
+#[test]
+fn join_closes_on_coercion_throws_only() {
+    // The separator is converted before `next` is read; a throw closes.
+    assert_string(
+        &format!(
+            "{LOGGED}
+             let e;
+             try {{ src(2).join({{ toString() {{ log.push('sep'); throw 3; }} }}); }} catch (x) {{ e = x; }}
+             e + ':' + log.join(',')"
+        ),
+        "3:sep,return",
+    );
+    assert_string(
+        &format!(
+            "{LOGGED}
+             let e;
+             const bad = {{ toString() {{ throw 4; }} }};
+             const it = Object.setPrototypeOf({{
+               next() {{ log.push('next'); return {{ value: bad, done: false }}; }},
+               return() {{ log.push('return'); return {{}}; }},
+             }}, Iterator.prototype);
+             try {{ it.join(); }} catch (x) {{ e = x; }}
+             e + ':' + log.join(',')"
+        ),
+        "4:next,return",
+    );
+    // A throwing `next` propagates without closing; exhaustion never closes.
+    assert_string(
+        "let closed = false, e;
+         const it = Object.setPrototypeOf({
+           next() { throw 5; }, return() { closed = true; return {}; },
+         }, Iterator.prototype);
+         try { it.join(); } catch (x) { e = x; }
+         e + ':' + closed",
+        "5:false",
+    );
+    assert_string(
+        &format!("{LOGGED} src(2).join('-') + ':' + log.join(',')"),
+        "0-1:next,next,next",
+    );
+    assert_bool(
+        "try { Iterator.prototype.join.call(1); false } catch (e) { e instanceof TypeError }",
         true,
     );
 }

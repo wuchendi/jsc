@@ -36,6 +36,7 @@ mod generator;
 mod global;
 mod iter;
 mod iterator;
+mod iterator_chunks;
 mod iterator_zip;
 mod json;
 mod map_set;
@@ -125,6 +126,7 @@ pub(super) fn fragments(k: u32, binary: bool) -> Vec<IrNode> {
     nodes.extend(iter::fragments(k));
     nodes.extend(async_iter::fragments(k));
     nodes.extend(iterator::fragments());
+    nodes.extend(iterator_chunks::fragments());
     if binary {
         nodes.extend(array_buffer::fragments(k));
         nodes.extend(typed_array::fragments(k));
@@ -377,6 +379,7 @@ pub(super) fn strings(binary: bool, bigints: bool) -> impl Iterator<Item = &'sta
         .chain(async_iter::strings())
         .chain(iterator::STRINGS)
         .chain(iterator_zip::STRINGS)
+        .chain(iterator_chunks::STRINGS)
         .chain(binary_families)
         .chain(proxy_strings())
         .chain(bigints.then_some(bigint::STRINGS).into_iter().flatten())
