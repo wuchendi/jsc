@@ -1209,7 +1209,8 @@ mod regexp_vm {
 
     use crate::emit::{
         CompileOptions, EXC_PENDING_GLOBAL, FnLayout, HEAP_BITS, Helpers, SP_GLOBAL,
-        UNDEFINED_BITS, Unwind, collect_strings, sections::build_type_and_function_sections,
+        UNDEFINED_BITS, Unwind, collect_strings, realm::DisposalScope,
+        sections::build_type_and_function_sections,
     };
     use crate::ir::{IrNode, IrProgram, IrStmt, JsStr};
     use crate::regexp::SyntaxIssue;
@@ -1416,6 +1417,9 @@ mod regexp_vm {
             module_cells: 0,
             arity: 0,
         };
+        // Lay out under the disposal scope `emit` enters, held until after
+        // `emit` returns, so the baked addresses match the module.
+        let _disposal = DisposalScope::of(&program);
         let (offsets, strings_end) = collect_strings(&program);
         let address = |text: &JsStr| *offsets.get_str(text).expect("interned");
         let layout = FnLayout {
