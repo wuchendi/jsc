@@ -214,11 +214,12 @@ fn unit_at(function: &mut FnBuilder<'_>, l: Locals, index: impl Fn(&mut FnBuilde
 
 /// Push `1` when the code unit in `c` is in the ASCII set `mask`.
 fn in_mask(function: &mut FnBuilder<'_>, c: u32, [low, high]: [i64; 2]) {
-    // `i64.shr_u` takes the shift modulo 64; a unit past 127 fails the
-    // range test.
+    // `select` yields its first operand when the condition holds: the low
+    // word for a unit below 64. `i64.shr_u` takes the shift modulo 64; a
+    // unit past 127 fails the range test.
     wasm!(function;
         LocalGet(c), I32Const(128), I32LtU,
-        I64Const(high), I64Const(low), LocalGet(c), I32Const(64), I32LtU, Select,
+        I64Const(low), I64Const(high), LocalGet(c), I32Const(64), I32LtU, Select,
         LocalGet(c), I64ExtendI32U, I64ShrU, I64Const(1), I64And, I32WrapI64,
         I32And,
     );
