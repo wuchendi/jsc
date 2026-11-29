@@ -738,6 +738,8 @@ pub(super) enum Builtin {
     ParseFloat,
     /// The global `parseInt` (also `Number.parseInt`).
     ParseInt,
+    /// A global URI function (DESIGN.md §7.9, `emit/builtins/uri.rs`).
+    Uri(UriOp),
     /// A `Symbol` static or `%Symbol.prototype%` builtin.
     Symbol(SymbolOp),
     /// An iteration builtin (DESIGN.md §6.4, §7.8).
@@ -1199,6 +1201,39 @@ impl ArrayBufferOp {
             | Self::MaxByteLength
             | Self::Resizable
             | Self::Detached => None,
+        }
+    }
+}
+
+/// The global URI functions of DESIGN.md §7.9 (ES2025 §19.2.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum UriOp {
+    /// `encodeURI(uri)`.
+    EncodeUri,
+    /// `encodeURIComponent(uriComponent)`.
+    EncodeUriComponent,
+    /// `decodeURI(encodedURI)`.
+    DecodeUri,
+    /// `decodeURIComponent(encodedURIComponent)`.
+    DecodeUriComponent,
+}
+
+impl UriOp {
+    /// Every URI function, in installation order.
+    pub(super) const ALL: [UriOp; 4] = [
+        Self::DecodeUri,
+        Self::DecodeUriComponent,
+        Self::EncodeUri,
+        Self::EncodeUriComponent,
+    ];
+
+    /// The builtin's `name` (also its global key).
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::EncodeUri => "encodeURI",
+            Self::EncodeUriComponent => "encodeURIComponent",
+            Self::DecodeUri => "decodeURI",
+            Self::DecodeUriComponent => "decodeURIComponent",
         }
     }
 }
@@ -2599,7 +2634,7 @@ impl StringOp {
 
 impl Builtin {
     /// Every builtin, in funcref-table (and `__fn_info`) order.
-    pub(super) const ALL: [Builtin; 513] = [
+    pub(super) const ALL: [Builtin; 517] = [
         Self::FunctionPrototype,
         Self::HasOwnProperty,
         Self::ObjectToString,
@@ -2994,6 +3029,10 @@ impl Builtin {
         Self::IsFinite,
         Self::ParseFloat,
         Self::ParseInt,
+        Self::Uri(UriOp::ALL[0]),
+        Self::Uri(UriOp::ALL[1]),
+        Self::Uri(UriOp::ALL[2]),
+        Self::Uri(UriOp::ALL[3]),
         Self::Symbol(SymbolOp::For),
         Self::Symbol(SymbolOp::KeyFor),
         Self::Symbol(SymbolOp::ToString),
@@ -3261,6 +3300,7 @@ impl Builtin {
             Self::Symbol(op) => op.name(),
             Self::BigInt(op) => op.name(),
             Self::Base64(op) => op.name(),
+            Self::Uri(op) => op.name(),
             Self::DateMethod(op) => op.name(),
             Self::DateBody(op) => op.name(),
             Self::CollectionOp { op, .. } | Self::WeakOp { op, .. } => op.name(),
@@ -3688,7 +3728,7 @@ const NUMBER_CONSTANTS: [(&str, f64); 8] = [
 
 /// The global object's own properties, one line per global binding (design
 /// 4.2).
-const GLOBALS: [(&str, u32, Value); 53] = [
+const GLOBALS: [(&str, u32, Value); 57] = [
     (
         "globalThis",
         METHOD_ATTRS,
@@ -3836,6 +3876,26 @@ const GLOBALS: [(&str, u32, Value); 53] = [
         Value::Method(Builtin::ParseFloat),
     ),
     ("parseInt", METHOD_ATTRS, Value::Method(Builtin::ParseInt)),
+    (
+        "decodeURI",
+        METHOD_ATTRS,
+        Value::Method(Builtin::Uri(UriOp::DecodeUri)),
+    ),
+    (
+        "decodeURIComponent",
+        METHOD_ATTRS,
+        Value::Method(Builtin::Uri(UriOp::DecodeUriComponent)),
+    ),
+    (
+        "encodeURI",
+        METHOD_ATTRS,
+        Value::Method(Builtin::Uri(UriOp::EncodeUri)),
+    ),
+    (
+        "encodeURIComponent",
+        METHOD_ATTRS,
+        Value::Method(Builtin::Uri(UriOp::EncodeUriComponent)),
+    ),
     (
         "ArrayBuffer",
         METHOD_ATTRS,

@@ -5,6 +5,8 @@
 //!   `var` (a block, a `switch` case block, a function body, the script);
 //!   in a block every function declaration is lexical, at a function's (or
 //!   the script's) top level it is var-scoped;
+//! - a name bound by a `for` / `for-in` / `for-of` head's `let`, `const` or
+//!   `using` declaration that the loop body declares by `var`;
 //! - a parameter redeclared lexically in its function's body, a catch
 //!   parameter redeclared lexically in its block (or by `var` when it is a
 //!   destructuring pattern), a duplicate name in a catch parameter, and a
@@ -48,7 +50,7 @@ use swc_ecma_ast::{
     ForHead, Function, FunctionBody, Ident, Key, MemberProp, MethodKind, ObjectLit, ObjectPatProp,
     OptChainBase, ParamOrTsParamProp, Pat, PrivateName, Program, Prop, PropOrSpread, Regex,
     ReturnStmt, StaticBlock, Stmt, SwitchStmt, UnaryExpr, UnaryOp, VarDeclKind, VarDeclOrExpr,
-    YieldExpr,
+    VarDeclarator, YieldExpr,
 };
 use swc_ecma_visit::{Visit, VisitWith};
 
@@ -200,6 +202,22 @@ impl Checker {
                 span,
                 format!("{what} is not allowed in a class static block"),
             );
+        }
+    }
+
+    /// Reject a name bound by a `for` head's lexical declaration `decls`
+    /// that the loop `body` also declares by `var`.
+    fn for_declaration(&mut self, decls: &[VarDeclarator], body: &Stmt) {
+        let mut names = Vec::new();
+        for d in decls {
+            pat_names(&d.name, &mut names);
+        }
+        let mut vars = Vec::new();
+        var_names(body, &mut vars);
+        for (name, span) in vars {
+            if names.iter().any(|(n, _)| *n == name) {
+                self.fail(span, already_declared(&name));
+            }
         }
     }
 
@@ -376,9 +394,25 @@ impl Visit for Checker {
             }
             Stmt::While(w) => self.statement_position(&w.body),
             Stmt::DoWhile(w) => self.statement_position(&w.body),
-            Stmt::For(f) => self.statement_position(&f.body),
-            Stmt::ForIn(f) => self.statement_position(&f.body),
-            Stmt::ForOf(f) => self.statement_position(&f.body),
+            Stmt::For(f) => {
+                self.statement_position(&f.body);
+                if let Some(VarDeclOrExpr::VarDecl(v)) = &f.init
+                    && v.kind != VarDeclKind::Var
+                {
+                    self.for_declaration(&v.decls, &f.body);
+                }
+            }
+            Stmt::ForIn(swc_ecma_ast::ForInStmt { left, body, .. })
+            | Stmt::ForOf(swc_ecma_ast::ForOfStmt { left, body, .. }) => {
+                self.statement_position(body);
+                match left {
+                    ForHead::VarDecl(v) if v.kind != VarDeclKind::Var => {
+                        self.for_declaration(&v.decls, body);
+                    }
+                    ForHead::UsingDecl(u) => self.for_declaration(&u.decls, body),
+                    _ => {}
+                }
+            }
             Stmt::Labeled(l) => {
                 // A labelled function declaration is sloppy-mode-only (B.3.1);
                 // every function here is strict.
