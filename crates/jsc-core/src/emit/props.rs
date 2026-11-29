@@ -35,7 +35,9 @@ macro_rules! wasm {
 }
 
 mod descriptor;
+mod proxy;
 pub(super) use descriptor::*;
+pub(super) use proxy::*;
 
 /// Kind byte of an own-property table (see [`abi::TYPE_PROPS`]).
 const TYPE_PROPS: i32 = abi::TYPE_PROPS as i32;
@@ -88,7 +90,8 @@ const FNV_PRIME: u32 = 0x0100_0193;
 
 /// The dense bound of an array store (DESIGN.md §5.4): an element store at
 /// `i >= len + DENSE_GAP`, or a `length` growth past it, makes the array
-/// `SPARSE` instead of allocating the gap. The bound is a gap, not a multiple
+/// `SPARSE` instead of allocating the gap (contiguous stores from the store's
+/// end grow it back, `emit_sparse_regrow`). The bound is a gap, not a multiple
 /// of the capacity, so each store can add at most this many hole slots and
 /// stores that keep doubling the index stay small.
 const DENSE_GAP: i32 = 1024;
@@ -737,7 +740,9 @@ pub(super) fn emit_str_exotic_index(helpers: Helpers<'_>, leaves: &LeafSet) -> F
 /// is formatted in-guest; anything else goes through `__to_string`. The
 /// resulting string is then interned (`insert`) or looked up (`0` on a miss).
 /// A lookup still interns a canonical array index, so an array or string
-/// element is found by an index key that no property ever used.
+/// element is found by an index key that no property ever used. When the
+/// program can hold proxies every conversion interns (a trap receives the
+/// key itself, DESIGN.md §6.11).
 pub(super) fn emit_to_key(
     strings: &StrOffsets,
     helpers: Helpers<'_>,
@@ -749,6 +754,10 @@ pub(super) fn emit_to_key(
         &[ROOT_BASE, ROOT_BASE, RAW_F64],
     );
     let (v, insert, s, r, d) = (0, 1, 2, 3, 4);
+    if helpers.proxies() {
+        // A trap must receive the real key: every conversion interns.
+        wasm!(f; I32Const(1), LocalSet(insert));
+    }
     emit_is_string(&mut f, v);
     wasm!(f;
         If(BlockType::Empty),
@@ -854,15 +863,16 @@ const DEFINE_LOCALS: [LocalClass; 7] = [
 /// slot is rewritten; when the new table cannot be had (out of memory,
 /// design/runtime-memory.md §5.8) nothing changes and the `RangeError` is
 /// left pending. A watched table sets its dirty bit when the program
-/// tracks them.
+/// tracks them. On a proxy a public key goes through the `defineProperty`
+/// trap with the complete descriptor (a rejection throws `PROXY_FALSISH`);
+/// a private name is appended to the proxy's own table (DESIGN.md §6.11).
 pub(super) fn emit_define(helpers: Helpers<'_>, leaves: &LeafSet) -> Function {
     let mut f = helper_builder(
         leaves,
         &[ROOT_BASE, ROOT_BASE, ROOT_JS, RAW_I32],
         &DEFINE_LOCALS,
     );
-    let (o, key, v, attrs) = (0, 1, 2, 3);
-    let (e, p, q, n, src, end, cap) = (4, 5, 6, 7, 8, 9, 10);
+    let (o, key, v, attrs, e, p, q, n, src, end, cap) = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10);
     // Throw the keyed `__prop_throw` TypeError of `mode` for `o` / `key`.
     let throw = |f: &mut FnBuilder<'_>, mode: i32| {
         wasm!(f; LocalGet(o));
@@ -871,6 +881,8 @@ pub(super) fn emit_define(helpers: Helpers<'_>, leaves: &LeafSet) -> Function {
         emit_box_heap(f);
         wasm!(f; I32Const(mode), Call(helpers.prop_throw), Return);
     };
+    emit_define_proxy(&mut f, [o, key, v, attrs, n], helpers);
+    emit_ta_define_arm(&mut f, [o, key, v, attrs, n], helpers);
     wasm!(f;
         LocalGet(o), LocalGet(key), Call(helpers.prop_find), LocalTee(e), I32Eqz,
         If(BlockType::Empty),
@@ -958,12 +970,32 @@ pub(super) fn emit_define(helpers: Helpers<'_>, leaves: &LeafSet) -> Function {
         I32Store8(m8(P_TFLAGS)),
         End,
     );
-    if helpers.dirty_tracking {
-        wasm!(f; LocalGet(o), I32Load(m32(OBJ_PROPS)), LocalSet(p));
-        emit_mark_dirty(&mut f, p);
-    }
+    emit_store_dirty(&mut f, o, p, helpers);
     wasm!(f; End);
     finish_builder(f)
+}
+
+/// The typed-array arm of `__define` (DESIGN.md §6.3): a numeric key never
+/// reaches the table of the typed array in i32 `o` — a valid index with the
+/// default attributes is `TypedArraySetElement` of `v`, anything else the
+/// redefinition `TypeError` (left pending). `i` is i32 scratch.
+fn emit_ta_define_arm(
+    f: &mut FnBuilder<'_>,
+    [o, key, v, attrs, i]: [u32; 5],
+    helpers: Helpers<'_>,
+) {
+    emit_if_ta_numeric(f, o, key, i, helpers, |f| {
+        emit_ta_valid(f, o, i, helpers);
+        wasm!(f;
+            LocalGet(attrs), I32Const(ATTRS_DEFAULT), I32Eq, I32And,
+            If(BlockType::Empty),
+            LocalGet(o), LocalGet(i), LocalGet(v), Call(helpers.ta_set_value()), Return,
+            End,
+            LocalGet(o), I64ExtendI32U, I64Const(HEAP_BITS), I64Or,
+            LocalGet(key), I64ExtendI32U, I64Const(HEAP_BITS), I64Or,
+            I32Const(PROP_THROW_REDEFINE), Call(helpers.prop_throw), Return,
+        );
+    });
 }
 
 /// `__fn_materialize(o: i32)`: clear the `LAZY` flag of the function block `o`
@@ -1054,6 +1086,58 @@ pub(super) fn emit_fn_materialize(
     finish_builder(f)
 }
 
+/// The proxy arm of `__define` (§6.11): a public key on a proxy `o` goes
+/// through `__proxy_define_own` with the complete descriptor `(v, attrs)`
+/// (an `ACCESSOR` value split into its getter and setter), a rejection
+/// throwing `PROXY_FALSISH`, and returns; a private name falls through to the
+/// proxy's own table. `b` is i32 scratch.
+fn emit_define_proxy(
+    function: &mut FnBuilder<'_>,
+    [o, key, v, attrs, b]: [u32; 5],
+    helpers: Helpers<'_>,
+) {
+    if !helpers.proxies() {
+        return;
+    }
+    let both = DESC_HAS_ENUMERABLE | DESC_HAS_CONFIGURABLE;
+    wasm!(function; LocalGet(key));
+    emit_is_private_key(function);
+    wasm!(function;
+        I32Eqz,
+        LocalGet(o), I32Load8U(m8(0)), I32Const(TYPE_PROXY), I32Eq, I32And,
+        If(BlockType::Empty),
+        LocalGet(o), LocalGet(key),
+        LocalGet(attrs), I32Const(ATTR_ACCESSOR), I32And, LocalTee(b),
+        If(BlockType::Result(ValType::I32)),
+        LocalGet(attrs), I32Const(ATTR_ENUMERABLE | ATTR_CONFIGURABLE), I32And,
+        I32Const(both | DESC_HAS_GET | DESC_HAS_SET), I32Or,
+        Else,
+        LocalGet(attrs), I32Const(ATTRS_DEFAULT), I32And,
+        I32Const(both | DESC_HAS_VALUE | DESC_HAS_WRITABLE), I32Or,
+        End,
+        I64Const(UNDEFINED_BITS), LocalGet(v), LocalGet(b), Select,
+        LocalGet(b), If(BlockType::Result(ValType::I64)),
+        LocalGet(v), I32WrapI64, I64Load(m64(ACCESSOR_GET_OFFSET)),
+        Else, I64Const(UNDEFINED_BITS), End,
+        LocalGet(b), If(BlockType::Result(ValType::I64)),
+        LocalGet(v), I32WrapI64, I64Load(m64(ACCESSOR_SET_OFFSET)),
+        Else, I64Const(UNDEFINED_BITS), End,
+        Call(helpers.proxy_define_own()),
+        I32Const(DEFINE_REJECT), I32Eq, GlobalGet(EXC_PENDING_GLOBAL), I32Eqz, I32And,
+        If(BlockType::Empty),
+        LocalGet(o),
+    );
+    emit_box_heap(function);
+    wasm!(function; LocalGet(key));
+    emit_box_heap(function);
+    wasm!(function;
+        I32Const(PROP_THROW_PROXY_FALSISH), Call(helpers.prop_throw),
+        End,
+        Return,
+        End,
+    );
+}
+
 /// Materialize the `LAZY` function whose block base is in i32 local `o` (a
 /// no-op for any other block), so its own `length` / `name` / `prototype`
 /// exist before a whole-table walk or an integrity change.
@@ -1127,6 +1211,55 @@ fn emit_exotic_index(function: &mut impl Sink, key: u32, i: u32, helpers: Helper
     );
 }
 
+/// Kind byte of a typed array (see [`abi::TYPE_TYPEDARRAY`]).
+const TYPE_TYPEDARRAY: i32 = abi::TYPE_TYPEDARRAY as i32;
+
+/// The integer-indexed exotic arm (DESIGN.md §6.3), emitted only in a
+/// program that can reach binary data: when the object-family block in i32
+/// local `o` is a typed array and the `key` (i32 local, nonzero; interned or
+/// a fresh index string from `__own_keys`) is a canonical numeric string,
+/// run `body` with its integer index in i32 local `i` — the value of a
+/// canonical array index (`__index_value`, by content), `-1` (never valid)
+/// for any other canonical numeric key (`__ta_canonical`, which allocates)
+/// and for an index past `2^31`, since a valid index is below `2^29`.
+/// `body` decides and leaves the helper; other keys fall through to the
+/// ordinary steps.
+pub(super) fn emit_if_ta_numeric<S: Sink>(
+    function: &mut S,
+    o: u32,
+    key: u32,
+    i: u32,
+    helpers: Helpers<'_>,
+    body: impl FnOnce(&mut S),
+) {
+    if !helpers.has_binary() {
+        return;
+    }
+    wasm!(function;
+        LocalGet(o), I32Load8U(m8(0)), I32Const(TYPE_TYPEDARRAY), I32Eq,
+        If(BlockType::Empty),
+        LocalGet(key), I32Load8U(m8(0)), I32Const(TYPE_STRING), I32Eq,
+        If(BlockType::Result(ValType::I32)),
+        LocalGet(key), Call(helpers.index_value), LocalTee(i), I32Const(-1), I32Ne,
+        If(BlockType::Result(ValType::I32)),
+        LocalGet(i), I32Const(-1), LocalGet(i), I32Const(0), I32GeS, Select,
+        Else,
+        I32Const(-1), I32Const(-2), LocalGet(key), Call(helpers.ta_canonical()), Select,
+        End,
+        Else, I32Const(-2), End,
+        LocalTee(i), I32Const(-2), I32Ne,
+        If(BlockType::Empty),
+    );
+    body(function);
+    wasm!(function; End, End);
+}
+
+/// Push `IsValidIntegerIndex` of the typed array in i32 local `o` and the
+/// index in i32 local `i` (unsigned: `-1` is never valid).
+pub(super) fn emit_ta_valid(function: &mut impl Sink, o: u32, i: u32, helpers: Helpers<'_>) {
+    wasm!(function; LocalGet(i), LocalGet(o), Call(helpers.ta_length()), I32LtU);
+}
+
 /// `__get(recv: i64, key: i32) -> i64`: `OrdinaryGet` of the interned `key` on
 /// any jsval. Each object on the way — `recv`, then each `proto` — answers
 /// first from its exotic own keys when it is a string or an array (`length`,
@@ -1187,10 +1320,19 @@ fn emit_get_from(
     );
     let bits = intrinsic_bits(SYMBOL_PROTOTYPE, helpers);
     wasm!(f; I32Const(u32::try_from(bits & 0xffff_ffff).unwrap_or(0).cast_signed()), LocalSet(o));
-    wasm!(f;
-        End,
-        Else,
-    );
+    // A BigInt receiver starts at `%BigInt.prototype%`; without the
+    // `bigints` gate no BigInt exists (DESIGN.md §6.10.9).
+    wasm!(f; End);
+    if helpers.bigints() {
+        let bits = intrinsic_bits(Intrinsic::BigIntPrototype, helpers);
+        wasm!(f;
+            LocalGet(o), I32Load8U(m8(0)), I32Const(TYPE_BIGINT), I32Eq,
+            If(BlockType::Empty),
+            I32Const(u32::try_from(bits & 0xffff_ffff).unwrap_or(0).cast_signed()), LocalSet(o),
+            End,
+        );
+    }
+    wasm!(f; Else);
     emit_is_number(&mut f, recv);
     wasm!(f;
         If(BlockType::Empty),
@@ -1204,6 +1346,15 @@ fn emit_get_from(
         Loop(BlockType::Empty),
         LocalGet(o), I32Load8U(m8(0)), LocalSet(t),
     );
+    // A proxy on the way takes the rest of the lookup (§6.11).
+    emit_if_proxy(&mut f, o, helpers, |f| {
+        wasm!(f; LocalGet(o), LocalGet(key), LocalGet(this), Call(helpers.proxy_get()), Return);
+    });
+    // A typed array answers a numeric key itself, on the receiver or as a
+    // prototype; the chain is not consulted.
+    emit_if_ta_numeric(&mut f, o, key, i, helpers, |f| {
+        wasm!(f; LocalGet(o), LocalGet(i), Call(helpers.ta_get()), Return);
+    });
     emit_is_string_or_array_kind(&mut f, t);
     wasm!(f; If(BlockType::Empty));
     emit_exotic_get(&mut f, o, t, key, i, e, p, strings, helpers);
@@ -1227,7 +1378,7 @@ fn emit_get_from(
             LocalGet(e), I64Load(m64(E_VALUE)), I32WrapI64, I64Load(m64(ACCESSOR_GET_OFFSET)),
             LocalSet(p),
         );
-        emit_is_function(&mut f, p);
+        emit_is_function(&mut f, p, helpers);
         wasm!(f; I32Eqz, If(BlockType::Empty), I64Const(UNDEFINED_BITS), Return, End);
         emit_accessor_call(&mut f, p, this, None, base, helpers);
         wasm!(f; Return, End);
@@ -1279,7 +1430,14 @@ pub(super) fn emit_symbol_get(helpers: Helpers<'_>, leaves: &LeafSet) -> Functio
     f.instruction(&proto_base(realm::prototype_of(BuiltinCtor::String)));
     wasm!(f; LocalSet(o), End, LocalGet(p), I32Const(TYPE_SYMBOL), I32Eq, If(BlockType::Empty));
     f.instruction(&proto_base(SYMBOL_PROTOTYPE));
-    wasm!(f; LocalSet(o), End, Else);
+    wasm!(f; LocalSet(o), End);
+    // Without the `bigints` gate no BigInt exists (DESIGN.md §6.10.9).
+    if helpers.bigints() {
+        wasm!(f; LocalGet(p), I32Const(TYPE_BIGINT), I32Eq, If(BlockType::Empty));
+        f.instruction(&proto_base(Intrinsic::BigIntPrototype));
+        wasm!(f; LocalSet(o), End);
+    }
+    wasm!(f; Else);
     emit_is_number(&mut f, v);
     wasm!(f; If(BlockType::Empty));
     f.instruction(&proto_base(realm::prototype_of(BuiltinCtor::Number)));
@@ -1295,6 +1453,12 @@ pub(super) fn emit_symbol_get(helpers: Helpers<'_>, leaves: &LeafSet) -> Functio
         End,
         End,
         Loop(BlockType::Empty),
+    );
+    // A proxy on the way takes the rest of the lookup (§6.11).
+    emit_if_proxy(&mut f, o, helpers, |f| {
+        wasm!(f; LocalGet(o), LocalGet(sym), LocalGet(v), Call(helpers.proxy_get()), Return);
+    });
+    wasm!(f;
         LocalGet(o), I32Load(m32(OBJ_PROPS)), LocalTee(p),
         If(BlockType::Empty),
         LocalGet(p), I32Load8U(m8(P_TFLAGS)), I32Const(HAS_SYMBOL_KEYS), I32And,
@@ -1306,7 +1470,7 @@ pub(super) fn emit_symbol_get(helpers: Helpers<'_>, leaves: &LeafSet) -> Functio
         LocalGet(e), I64Load(m64(E_VALUE)), I32WrapI64, I64Load(m64(ACCESSOR_GET_OFFSET)),
         LocalSet(g),
     );
-    emit_is_function(&mut f, g);
+    emit_is_function(&mut f, g, helpers);
     wasm!(f; I32Eqz, If(BlockType::Empty), I64Const(UNDEFINED_BITS), Return, End);
     emit_accessor_call(&mut f, g, v, None, base, helpers);
     wasm!(f;
@@ -1340,7 +1504,7 @@ pub(super) fn emit_symbol_get(helpers: Helpers<'_>, leaves: &LeafSet) -> Functio
 /// dirty bit when the program tracks them (an add does so in `__define`). A
 /// throw leaves the exception pending.
 pub(super) fn emit_set(helpers: Helpers<'_>, leaves: &LeafSet) -> Function {
-    emit_set_from(None, helpers, leaves)
+    emit_set_from(SetForm::Set, None, helpers, leaves)
 }
 
 /// `__super_set(home: i64, key: i32, v: i64, recv: i64)`: `home.[[Set]](key,
@@ -1354,51 +1518,169 @@ pub(super) fn emit_set(helpers: Helpers<'_>, leaves: &LeafSet) -> Function {
 /// a writable one takes the value in place; an exotic own key (an array
 /// element or `length`) is updated with `__define_own` of `{value}`, and a
 /// missing key is created with `CreateDataProperty` (a non-extensible `recv`
-/// throws). A throw leaves the exception pending.
+/// throws). A proxy `recv` takes the store through its
+/// `getOwnPropertyDescriptor` and `defineProperty` traps, a proxy on the
+/// chain through its `set` trap (DESIGN.md §6.11). A throw leaves the
+/// exception pending.
 pub(super) fn emit_super_set(
     strings: &StrOffsets,
     helpers: Helpers<'_>,
     leaves: &LeafSet,
 ) -> Function {
-    emit_set_from(Some(strings), helpers, leaves)
+    emit_set_from(SetForm::Super, Some(strings), helpers, leaves)
 }
 
-/// The body of [`emit_set`] (`receiver` = `None`) and [`emit_super_set`]
-/// (an extra receiver param; `Some` carries the static key offsets).
-fn emit_set_from(
-    receiver: Option<&StrOffsets>,
+/// `__set_bool(target: i64, key: i32, v: i64, recv: i64) -> i32`:
+/// `target.[[Set]](key, v, recv)` returning its boolean — the walk of
+/// [`emit_super_set`] where every failure (a setter-less accessor, a
+/// read-only property, a primitive or refusing receiver, a falsish `set`
+/// trap) returns `0` instead of throwing; `1` on success. It backs the
+/// trap-less `[[Set]]` of a proxy (DESIGN.md §6.11). A throw (a setter's, a
+/// trap's) leaves the exception pending.
+pub(super) fn emit_set_bool(
+    strings: &StrOffsets,
     helpers: Helpers<'_>,
     leaves: &LeafSet,
 ) -> Function {
+    emit_set_from(SetForm::Bool, Some(strings), helpers, leaves)
+}
+
+/// The three bodies of `[[Set]]`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SetForm {
+    /// `__set`: the walk starts at the receiver; failures throw.
+    Set,
+    /// `__super_set`: an explicit receiver; failures throw.
+    Super,
+    /// `__set_bool`: an explicit receiver; failures return `0`.
+    Bool,
+}
+
+impl SetForm {
+    /// Fail with the `__prop_throw` `mode` for `recv` / `key` (or return `0`).
+    fn fail(self, f: &mut impl Sink, recv: u32, key: u32, mode: i32, helpers: Helpers<'_>) {
+        if self == Self::Bool {
+            wasm!(f; I32Const(0), Return);
+        } else {
+            emit_prop_throw_return(f, recv, key, mode, helpers);
+        }
+    }
+
+    /// Return after a success.
+    fn ok(self, f: &mut impl Sink) {
+        if self == Self::Bool {
+            wasm!(f; I32Const(1));
+        }
+        wasm!(f; Return);
+    }
+
+    /// Return the failure value when an exception is pending.
+    fn check(self, f: &mut impl Sink) {
+        wasm!(f; GlobalGet(EXC_PENDING_GLOBAL), If(BlockType::Empty));
+        if self == Self::Bool {
+            wasm!(f; I32Const(0));
+        }
+        wasm!(f; Return, End);
+    }
+}
+
+/// The proxy arm of the `[[Set]]` walk (§6.11): a proxy `q` on the way
+/// takes the rest of the store through `__proxy_set`; a falsish result
+/// fails (`a` is i32 scratch).
+fn emit_set_proxy(
+    f: &mut FnBuilder<'_>,
+    form: SetForm,
+    [q, key, v, this, a]: [u32; 5],
+    helpers: Helpers<'_>,
+) {
+    emit_if_proxy(f, q, helpers, |f| {
+        wasm!(f; LocalGet(q), LocalGet(key), LocalGet(v), LocalGet(this), Call(helpers.proxy_set()));
+        if form == SetForm::Bool {
+            wasm!(f; Return);
+        } else {
+            wasm!(f; LocalSet(a));
+            form.check(f);
+            wasm!(f; LocalGet(a), I32Eqz, If(BlockType::Empty));
+            form.fail(f, this, key, PROP_THROW_PROXY_FALSISH, helpers);
+            wasm!(f; End, Return);
+        }
+    });
+}
+
+/// The accessor hit of the `[[Set]]` walk (entry `e`, attributes `a`): its
+/// setter is called with `this` (the owner `q` as callee scratch, `s` the
+/// setter), a getter-only accessor fails. Only emitted when the program has
+/// accessors.
+fn emit_set_accessor(
+    f: &mut FnBuilder<'_>,
+    form: SetForm,
+    [e, a, s, q]: [u32; 4],
+    [this, key, v]: [u32; 3],
+    helpers: Helpers<'_>,
+) {
+    if !helpers.has_accessors {
+        return;
+    }
+    wasm!(f;
+        LocalGet(a), I32Const(ATTR_ACCESSOR), I32And,
+        If(BlockType::Empty),
+        LocalGet(e), I64Load(m64(E_VALUE)), I32WrapI64, I64Load(m64(ACCESSOR_SET_OFFSET)),
+        LocalSet(s),
+    );
+    emit_is_function(f, s, helpers);
+    wasm!(f; If(BlockType::Empty));
+    emit_accessor_call(f, s, this, Some(v), q, helpers);
+    wasm!(f; Drop);
+    form.ok(f);
+    wasm!(f; End);
+    form.fail(f, this, key, PROP_THROW_GETTER_ONLY, helpers);
+    wasm!(f; End);
+}
+
+/// The body of [`emit_set`], [`emit_super_set`] and [`emit_set_bool`] (the
+/// last two take an extra receiver param; `strings` carries the static key
+/// offsets they need).
+fn emit_set_from(
+    form: SetForm,
+    strings: Option<&StrOffsets>,
+    helpers: Helpers<'_>,
+    leaves: &LeafSet,
+) -> Function {
+    let receiver = form != SetForm::Set;
     let mut f = FnBuilder::new(leaves);
     f.param(ROOT_JS);
     f.param(ROOT_BASE);
     f.param(ROOT_JS);
-    if receiver.is_some() {
+    if receiver {
         f.param(ROOT_JS);
     }
-    for class in [ROOT_BASE, ROOT_BASE, RAW_I32, RAW_I32, RAW_I32, ROOT_JS] {
-        f.local(class); // o, q, e, own, a, s
+    for class in [
+        ROOT_BASE, ROOT_BASE, RAW_I32, RAW_I32, RAW_I32, ROOT_JS, ROOT_BASE,
+    ] {
+        f.local(class); // o, q, e, own, a, s, list
     }
-    let shift = u32::from(receiver.is_some());
+    let shift = u32::from(receiver);
     let (recv, key, v) = (0, 1, 2);
-    let (o, q, e, own, a, s) = (
+    let (o, q, e, own, a, s, list) = (
         3 + shift,
         4 + shift,
         5 + shift,
         6 + shift,
         7 + shift,
         8 + shift,
+        9 + shift,
     );
-    let this = if receiver.is_some() { 3 } else { recv };
+    let this = if receiver { 3 } else { recv };
     wasm!(f;
         LocalGet(recv), I32WrapI64, LocalTee(o), LocalSet(q),
-        I32Const(i32::from(receiver.is_none())), LocalSet(own),
+        I32Const(i32::from(!receiver)), LocalSet(own),
         Block(BlockType::Empty), Loop(BlockType::Empty),
     );
+    emit_set_proxy(&mut f, form, [q, key, v, this, a], helpers);
+    emit_ta_set_arm(&mut f, form, [q, key, v, this, own, a, e], helpers);
     // A String wrapper's index is a read-only data property.
     emit_if_str_exotic(&mut f, q, key, a, helpers, |f| {
-        emit_prop_throw_return(f, this, key, PROP_THROW_READ_ONLY, helpers);
+        form.fail(f, this, key, PROP_THROW_READ_ONLY, helpers);
     });
     wasm!(f;
         LocalGet(q), LocalGet(key), Call(helpers.prop_find), LocalTee(e), BrIf(1),
@@ -1415,27 +1697,14 @@ fn emit_set_from(
         If(BlockType::Empty),
         LocalGet(e), I32Load(m32(E_ATTRS)), LocalSet(a),
     );
-    if helpers.has_accessors {
-        wasm!(f;
-            LocalGet(a), I32Const(ATTR_ACCESSOR), I32And,
-            If(BlockType::Empty),
-            LocalGet(e), I64Load(m64(E_VALUE)), I32WrapI64, I64Load(m64(ACCESSOR_SET_OFFSET)),
-            LocalSet(s),
-        );
-        emit_is_function(&mut f, s);
-        wasm!(f; If(BlockType::Empty));
-        emit_accessor_call(&mut f, s, this, Some(v), q, helpers);
-        wasm!(f; Drop, Return, End);
-        emit_prop_throw_return(&mut f, this, key, PROP_THROW_GETTER_ONLY, helpers);
-        wasm!(f; End);
-    }
+    emit_set_accessor(&mut f, form, [e, a, s, q], [this, key, v], helpers);
     wasm!(f;
         LocalGet(a), I32Const(ATTR_WRITABLE), I32And, I32Eqz,
         If(BlockType::Empty),
     );
-    emit_prop_throw_return(&mut f, this, key, PROP_THROW_READ_ONLY, helpers);
+    form.fail(&mut f, this, key, PROP_THROW_READ_ONLY, helpers);
     wasm!(f; End);
-    let Some(strings) = receiver else {
+    let Some(strings) = strings else {
         wasm!(f;
             LocalGet(own),
             If(BlockType::Empty),
@@ -1459,27 +1728,113 @@ fn emit_set_from(
     };
     // A writable data property or a miss: the receiver takes the value.
     wasm!(f; End);
-    emit_receiver_set(&mut f, [this, key, v], [o, e, a], strings, helpers);
+    emit_receiver_set(
+        &mut f,
+        form,
+        [this, key, v],
+        [o, e, a, list],
+        strings,
+        helpers,
+    );
+    if form == SetForm::Bool {
+        wasm!(f; I32Const(1));
+    }
     wasm!(f; End);
     finish_builder(f)
 }
 
-/// The receiver half of [`emit_super_set`] (`OrdinarySetWithOwnDescriptor`
-/// steps 2.b-e): store the jsval `v` under the interned `key` on the jsval
-/// `this`, with the i32 scratch locals `o`, `e`, `a`.
+/// The typed-array arm of [`emit_set_from`]'s chain walk at the object in
+/// i32 `q` (DESIGN.md §6.3): the first typed array on the way decides a
+/// numeric key — the receiver itself (`own` for `__set`; the jsval `this`
+/// for the explicit-receiver forms) takes `TypedArraySetElement` of `v`
+/// (success, or the form's failure when its conversion throws); on the chain
+/// an invalid index is a silent success and a valid one acts as a writable
+/// data property found there (`e = 0`, leaving the walk for the receiver
+/// path). `a` is i32 scratch.
+fn emit_ta_set_arm(
+    f: &mut FnBuilder<'_>,
+    form: SetForm,
+    [q, key, v, this, own, a, e]: [u32; 7],
+    helpers: Helpers<'_>,
+) {
+    emit_if_ta_numeric(f, q, key, a, helpers, |f| {
+        if form == SetForm::Set {
+            wasm!(f; LocalGet(own));
+        } else {
+            emit_is_pointer(f, this);
+            wasm!(f;
+                If(BlockType::Result(ValType::I32)),
+                LocalGet(q), LocalGet(this), I32WrapI64, I32Eq,
+                Else, I32Const(0), End,
+            );
+        }
+        wasm!(f;
+            If(BlockType::Empty),
+            LocalGet(q), LocalGet(a), LocalGet(v), Call(helpers.ta_set_value()),
+        );
+        form.check(f);
+        form.ok(f);
+        wasm!(f; End);
+        emit_ta_valid(f, q, a, helpers);
+        wasm!(f; I32Eqz, If(BlockType::Empty));
+        form.ok(f);
+        wasm!(f; End, I32Const(0), LocalSet(e), Br(3));
+    });
+}
+
+/// The receiver half of [`emit_super_set`] / [`emit_set_bool`]
+/// (`OrdinarySetWithOwnDescriptor` steps 2.b-e): store the jsval `v` under
+/// the interned `key` on the jsval `this`, with the i32 scratch locals `o`,
+/// `e`, `a` and the rooted `list`. A proxy receiver goes through its
+/// `getOwnPropertyDescriptor` and `defineProperty` traps (§6.11).
 fn emit_receiver_set(
-    f: &mut impl Sink,
+    f: &mut FnBuilder<'_>,
+    form: SetForm,
     [this, key, v]: [u32; 3],
-    [o, e, a]: [u32; 3],
+    [o, e, a, list]: [u32; 4],
     strings: &StrOffsets,
     helpers: Helpers<'_>,
 ) {
     emit_is_object(f, this);
     wasm!(f; I32Eqz, If(BlockType::Empty));
-    emit_prop_throw_return(f, this, key, PROP_THROW_PRIMITIVE, helpers);
+    form.fail(f, this, key, PROP_THROW_PRIMITIVE, helpers);
     wasm!(f; End, LocalGet(this), I32WrapI64, LocalSet(o));
+    emit_if_proxy(f, o, helpers, |f| {
+        wasm!(f;
+            I32Const(0), Call(helpers.new_array()), LocalSet(list),
+            LocalGet(this), LocalGet(key), LocalGet(list), Call(helpers.own_prop()), LocalSet(a),
+        );
+        form.check(f);
+        wasm!(f; LocalGet(a), If(BlockType::Result(ValType::I32)));
+        // An existing accessor or read-only property refuses; a writable one
+        // is redefined with `{value}`.
+        wasm!(f;
+            LocalGet(list), I32Load(m32(ARRAY_ELEMS_OFFSET)), I64Load(m64(ELEMS_DATA_OFFSET)),
+            F64ReinterpretI64, I32TruncSatF64U, LocalTee(a), I32Const(DESC_HAS_GET), I32And,
+            If(BlockType::Empty),
+        );
+        form.fail(f, this, key, PROP_THROW_GETTER_ONLY, helpers);
+        wasm!(f; End, LocalGet(a), I32Const(ATTR_WRITABLE), I32And, I32Eqz, If(BlockType::Empty));
+        form.fail(f, this, key, PROP_THROW_READ_ONLY, helpers);
+        wasm!(f;
+            End,
+            I32Const(DESC_HAS_VALUE),
+            Else,
+            I32Const(DESC_DATA_DEFAULT),
+            End,
+            LocalSet(a),
+            LocalGet(o), LocalGet(key), LocalGet(a), LocalGet(v),
+            I64Const(UNDEFINED_BITS), I64Const(UNDEFINED_BITS),
+            Call(helpers.define_own()), LocalSet(a),
+        );
+        form.check(f);
+        wasm!(f; LocalGet(a), I32Const(DEFINE_OK), I32Ne, If(BlockType::Empty));
+        form.fail(f, this, key, PROP_THROW_PROXY_FALSISH, helpers);
+        wasm!(f; End);
+        form.ok(f);
+    });
     emit_if_str_exotic(f, o, key, a, helpers, |f| {
-        emit_prop_throw_return(f, this, key, PROP_THROW_READ_ONLY, helpers);
+        form.fail(f, this, key, PROP_THROW_READ_ONLY, helpers);
     });
     wasm!(f;
         LocalGet(o), I32Load8U(m8(0)), I32Const(TYPE_ARRAY), I32Eq,
@@ -1488,7 +1843,7 @@ fn emit_receiver_set(
         LocalGet(o), I32Load8U(m8(FLAGS)), I32Const(ARRAY_LENGTH_READONLY), I32And,
         If(BlockType::Empty),
     );
-    emit_prop_throw_return(f, this, key, PROP_THROW_READ_ONLY, helpers);
+    form.fail(f, this, key, PROP_THROW_READ_ONLY, helpers);
     wasm!(f;
         End,
         End,
@@ -1498,36 +1853,38 @@ fn emit_receiver_set(
     );
     if helpers.has_accessors {
         wasm!(f; LocalGet(a), I32Const(ATTR_ACCESSOR), I32And, If(BlockType::Empty));
-        emit_prop_throw_return(f, this, key, PROP_THROW_GETTER_ONLY, helpers);
+        form.fail(f, this, key, PROP_THROW_GETTER_ONLY, helpers);
         wasm!(f; End);
     }
     wasm!(f;
         LocalGet(a), I32Const(ATTR_WRITABLE), I32And, I32Eqz,
         If(BlockType::Empty),
     );
-    emit_prop_throw_return(f, this, key, PROP_THROW_READ_ONLY, helpers);
+    form.fail(f, this, key, PROP_THROW_READ_ONLY, helpers);
     wasm!(f; End, LocalGet(e), LocalGet(v), I64Store(m64(E_VALUE)));
     emit_store_dirty(f, o, a, helpers);
+    form.ok(f);
     // An exotic own key keeps its attributes; a missing one is created.
     wasm!(f;
-        Return,
         End,
         LocalGet(o), LocalGet(key),
         I32Const(DESC_HAS_VALUE), I32Const(DESC_DATA_DEFAULT),
         LocalGet(key), LocalGet(this), Call(helpers.has_own()), Select,
         LocalGet(v), I64Const(UNDEFINED_BITS), I64Const(UNDEFINED_BITS),
         Call(helpers.define_own()), LocalSet(a),
-        GlobalGet(EXC_PENDING_GLOBAL), If(BlockType::Empty), Return, End,
+    );
+    form.check(f);
+    wasm!(f;
         LocalGet(a), I32Const(DEFINE_NOT_EXTENSIBLE), I32Eq,
         If(BlockType::Empty),
     );
-    emit_prop_throw_return(f, this, key, PROP_THROW_NOT_EXTENSIBLE, helpers);
+    form.fail(f, this, key, PROP_THROW_NOT_EXTENSIBLE, helpers);
     wasm!(f;
         End,
         LocalGet(a), I32Const(DEFINE_REJECT), I32Eq,
         If(BlockType::Empty),
     );
-    emit_prop_throw_return(f, this, key, PROP_THROW_READ_ONLY, helpers);
+    form.fail(f, this, key, PROP_THROW_READ_ONLY, helpers);
     wasm!(f; End);
 }
 
@@ -1547,8 +1904,8 @@ fn emit_store_dirty(function: &mut impl Sink, o: u32, table: u32, helpers: Helpe
 /// it exotically (`length`, an in-range index whose store slot is not a
 /// hole) or a `String` wrapper owning it (an index), or when its own table
 /// has it (an array's named keys, and a `SPARSE` array's elements past its
-/// store). A primitive `obj` throws the `in`
-/// `TypeError` (left pending, result `0`).
+/// store). A proxy on the way answers with its `has` trap (DESIGN.md §6.11).
+/// A primitive `obj` throws the `in` `TypeError` (left pending, result `0`).
 pub(super) fn emit_has(strings: &StrOffsets, helpers: Helpers<'_>, leaves: &LeafSet) -> Function {
     emit_has_lookup(strings, helpers, false, leaves)
 }
@@ -1563,6 +1920,20 @@ pub(super) fn emit_has_own(
     emit_has_lookup(strings, helpers, true, leaves)
 }
 
+/// Set `o` to the block base on the stack, first returning `0` for a
+/// `BigInt`, which has no own properties (and no `props` slot); none exists
+/// without the `bigints` gate (DESIGN.md §6.10.9), so the test is left out.
+fn set_base_unless_bigint(f: &mut impl Sink, o: u32, helpers: Helpers<'_>) {
+    if helpers.bigints() {
+        wasm!(f;
+            LocalTee(o), I32Load8U(m8(0)), I32Const(TYPE_BIGINT), I32Eq,
+            If(BlockType::Empty), I32Const(0), Return, End,
+        );
+    } else {
+        wasm!(f; LocalSet(o));
+    }
+}
+
 /// The body of [`emit_has`] (`own` = `false`) and [`emit_has_own`].
 fn emit_has_lookup(
     strings: &StrOffsets,
@@ -1573,9 +1944,9 @@ fn emit_has_lookup(
     let mut f = helper_builder(
         leaves,
         &[ROOT_BASE, ROOT_JS],
-        &[ROOT_BASE, RAW_I32, RAW_I32, RAW_I32, ROOT_JS],
+        &[ROOT_BASE, RAW_I32, RAW_I32, RAW_I32, ROOT_JS, ROOT_BASE],
     );
-    let (key, obj, o, t, i, a, p) = (0, 1, 2, 3, 4, 5, 6);
+    let (key, obj, o, t, i, a, p, list) = (0, 1, 2, 3, 4, 5, 6, 7);
     if !own {
         // `key in primitive` is a TypeError.
         emit_is_object(&mut f, obj);
@@ -1591,10 +1962,30 @@ fn emit_has_lookup(
     emit_is_pointer(&mut f, obj);
     wasm!(f;
         I32Eqz, If(BlockType::Empty), I32Const(0), Return, End,
-        LocalGet(obj), I32WrapI64, LocalSet(o),
+        LocalGet(obj), I32WrapI64,
+    );
+    set_base_unless_bigint(&mut f, o, helpers);
+    wasm!(f;
         Loop(BlockType::Empty),
         LocalGet(o), I32Load8U(m8(0)), LocalSet(t),
     );
+    // A proxy on the way answers through its traps (§6.11).
+    emit_if_proxy(&mut f, o, helpers, |f| {
+        if own {
+            wasm!(f;
+                I32Const(0), Call(helpers.new_array()), LocalSet(list),
+                LocalGet(o), LocalGet(key), LocalGet(list), Call(helpers.proxy_own_prop()), Return,
+            );
+        } else {
+            wasm!(f; LocalGet(o), LocalGet(key), Call(helpers.proxy_has()), Return);
+        }
+    });
+    // A typed array's numeric key is `IsValidIntegerIndex`; the chain is not
+    // consulted.
+    emit_if_ta_numeric(&mut f, o, key, i, helpers, |f| {
+        emit_ta_valid(f, o, i, helpers);
+        wasm!(f; Return);
+    });
     emit_is_string_or_array_kind(&mut f, t);
     wasm!(f;
         If(BlockType::Empty),
@@ -1651,14 +2042,19 @@ fn emit_has_lookup(
     finish_builder(f)
 }
 
-/// `__delete(obj: i64, key: i32)`: delete the own property `key` of an
-/// object-family `obj` by tombstoning its entry (key `0`, value `undefined`,
-/// `live` decremented); a non-configurable property throws. On an array an
-/// in-range index becomes a hole and `length` (non-configurable) throws; its
-/// named keys (and a `SPARSE` array's elements past its store) are table
-/// entries. A `String` wrapper's index (non-configurable) throws. A primitive
-/// (a string or symbol included) is left unchanged. A delete on a watched
-/// table sets its dirty bit when the program tracks them.
+/// `__delete(obj: i64, key: i32, strict: i32) -> i32`: `[[Delete]]` of the
+/// own property `key` of an object-family `obj` by tombstoning its entry
+/// (key `0`, value `undefined`, `live` decremented); `1` when deleted or
+/// absent, `0` when non-configurable — with `strict` set (the `delete`
+/// operator, `DeletePropertyOrThrow`) that throws instead (left pending). On
+/// an array an in-range index becomes a hole and `length` (non-configurable)
+/// refuses; its named keys (and a `SPARSE` array's elements past its store)
+/// are table entries. A `String` wrapper's index (non-configurable) refuses.
+/// A primitive (a string, symbol or `BigInt` included) is left unchanged
+/// (`1`). A proxy asks its `deleteProperty` trap (DESIGN.md §6.11): a
+/// falsish result is `0`, or with `strict` the `PROXY_FALSISH` `TypeError`.
+/// A delete on a watched table sets its dirty bit when the program tracks
+/// them.
 pub(super) fn emit_delete(
     strings: &StrOffsets,
     helpers: Helpers<'_>,
@@ -1666,23 +2062,53 @@ pub(super) fn emit_delete(
 ) -> Function {
     let mut f = helper_builder(
         leaves,
-        &[ROOT_JS, ROOT_BASE],
+        &[ROOT_JS, ROOT_BASE, RAW_I32],
         &[ROOT_BASE, RAW_I32, RAW_I32, RAW_I32],
     );
-    let (obj, key, o, e, t, i) = (0, 1, 2, 3, 4, 5);
+    let (obj, key, strict, o, e, t, i) = (0, 1, 2, 3, 4, 5, 6);
+    // Refuse: `0`, or with `strict` the `TypeError` of `mode`.
+    let refuse = |f: &mut FnBuilder<'_>, mode: i32| {
+        wasm!(f; LocalGet(strict), I32Eqz, If(BlockType::Empty), I32Const(0), Return, End);
+        wasm!(f; LocalGet(obj), LocalGet(key));
+        emit_box_heap(f);
+        wasm!(f; I32Const(mode), Call(helpers.prop_throw), I32Const(0), Return);
+    };
     emit_is_pointer(&mut f, obj);
     wasm!(f;
-        I32Eqz, If(BlockType::Empty), Return, End,
-        LocalGet(key), I32Eqz, If(BlockType::Empty), Return, End,
+        I32Eqz, If(BlockType::Empty), I32Const(1), Return, End,
+        LocalGet(key), I32Eqz, If(BlockType::Empty), I32Const(1), Return, End,
         LocalGet(obj), I32WrapI64, LocalTee(o), I32Load8U(m8(0)), LocalTee(t),
         I32Const(TYPE_STRING), I32Eq, LocalGet(t), I32Const(TYPE_SYMBOL), I32Eq, I32Or,
-        If(BlockType::Empty), Return, End,
+    );
+    // Without the `bigints` gate no BigInt exists (DESIGN.md §6.10.9).
+    if helpers.bigints() {
+        wasm!(f; LocalGet(t), I32Const(TYPE_BIGINT), I32Eq, I32Or);
+    }
+    wasm!(f;
+        If(BlockType::Empty), I32Const(1), Return, End,
+    );
+    emit_if_proxy(&mut f, o, helpers, |f| {
+        wasm!(f;
+            LocalGet(o), LocalGet(key), Call(helpers.proxy_delete()), LocalTee(e),
+            GlobalGet(EXC_PENDING_GLOBAL), I32Or, If(BlockType::Empty), LocalGet(e), Return, End,
+        );
+        refuse(f, PROP_THROW_PROXY_FALSISH);
+    });
+    // A typed array's valid index is non-configurable; an invalid numeric
+    // key has nothing to delete (the table is not touched).
+    emit_if_ta_numeric(&mut f, o, key, i, helpers, |f| {
+        emit_ta_valid(f, o, i, helpers);
+        wasm!(f; If(BlockType::Empty));
+        refuse(f, PROP_THROW_DELETE);
+        wasm!(f; End, I32Const(1), Return);
+    });
+    wasm!(f;
         LocalGet(t), I32Const(TYPE_ARRAY), I32Eq,
         If(BlockType::Empty),
         LocalGet(key), I32Const(static_key(strings, INDEX_LENGTH_KEY)), I32Eq,
         If(BlockType::Empty),
     );
-    emit_prop_throw_return(&mut f, obj, key, PROP_THROW_DELETE, helpers);
+    refuse(&mut f, PROP_THROW_DELETE);
     wasm!(f; End);
     emit_exotic_index(&mut f, key, i, helpers);
     wasm!(f;
@@ -1705,22 +2131,20 @@ pub(super) fn emit_delete(
     );
     emit_elem_addr(&mut f, o, i);
     wasm!(f;
-        I64Const(HOLE_BITS), I64Store(m64(ELEMS_DATA_OFFSET)), Return,
+        I64Const(HOLE_BITS), I64Store(m64(ELEMS_DATA_OFFSET)), I32Const(1), Return,
         End,
         End,
         End,
     );
     // A String wrapper's index is non-configurable.
-    emit_if_str_exotic(&mut f, o, key, i, helpers, |f| {
-        emit_prop_throw_return(f, obj, key, PROP_THROW_DELETE, helpers);
-    });
+    emit_if_str_exotic(&mut f, o, key, i, helpers, |f| refuse(f, PROP_THROW_DELETE));
     wasm!(f;
         LocalGet(o), LocalGet(key), Call(helpers.prop_find), LocalTee(e), I32Eqz,
-        If(BlockType::Empty), Return, End,
+        If(BlockType::Empty), I32Const(1), Return, End,
         LocalGet(e), I32Load(m32(E_ATTRS)), I32Const(ATTR_CONFIGURABLE), I32And, I32Eqz,
         If(BlockType::Empty),
     );
-    emit_prop_throw_return(&mut f, obj, key, PROP_THROW_DELETE, helpers);
+    refuse(&mut f, PROP_THROW_DELETE);
     wasm!(f;
         End,
         LocalGet(e), I64Const(0), I64Store(m64(0)),
@@ -1731,7 +2155,7 @@ pub(super) fn emit_delete(
     if helpers.dirty_tracking {
         emit_mark_dirty(&mut f, e);
     }
-    wasm!(f; End);
+    wasm!(f; I32Const(1), End);
     finish_builder(f)
 }
 
@@ -1944,7 +2368,7 @@ pub(super) fn emit_sparse_get(helpers: Helpers<'_>, leaves: &LeafSet) -> Functio
             LocalGet(e), I64Load(m64(E_VALUE)), I32WrapI64, I64Load(m64(ACCESSOR_GET_OFFSET)),
             LocalSet(g),
         );
-        emit_is_function(&mut f, g);
+        emit_is_function(&mut f, g, helpers);
         wasm!(f; I32Eqz, If(BlockType::Empty), I64Const(UNDEFINED_BITS), Return, End, LocalGet(o));
         emit_box_heap(&mut f);
         wasm!(f; LocalSet(this));
@@ -1967,7 +2391,9 @@ pub(super) fn emit_sparse_get(helpers: Helpers<'_>, leaves: &LeafSet) -> Functio
 
 /// `__sparse_set(o: i32, i: i32, v: i64)`: the strict `[[Set]]` of element
 /// `i` of the `SPARSE` array `o` — a store slot when `i < cap` (a hole slot
-/// after `__proto_set` leaves it to the array), else `__set`
+/// after `__proto_set` leaves it to the array), at `i == cap` outside
+/// dictionary mode a grown store (`emit_sparse_regrow`, which may make the
+/// array dense again), else `__set`
 /// of the interned index key `i` (so a read-only or accessor element and a
 /// non-extensible array behave as on any object) — then raise `length` to
 /// `i + 1` when `i` is at or past it (a push at the maximum length `2^32 - 1`
@@ -1982,15 +2408,16 @@ pub(super) fn emit_sparse_set(helpers: Helpers<'_>, define: bool, leaves: &LeafS
     let mut f = helper_builder(
         leaves,
         &[ROOT_BASE, RAW_I32, ROOT_JS],
-        &[RAW_I32, ROOT_BASE],
+        &[
+            RAW_I32, ROOT_BASE, RAW_I32, RAW_I32, RAW_I32, RAW_I32, RAW_I32,
+        ],
     );
     let (o, i, v, a, k) = (0, 1, 2, 3, 4);
+    let (cap, j, e, end, m) = (5, 6, 7, 8, 9);
     wasm!(f;
         LocalGet(o), I32Load(m32(ARRAY_ELEMS_OFFSET)), LocalTee(a),
-        If(BlockType::Result(ValType::I32)),
-        LocalGet(i), LocalGet(a), I32Load(m32(ELEMS_CAP_OFFSET)), I32LtU,
-        Else, I32Const(0),
-        End,
+        If(BlockType::Result(ValType::I32)), LocalGet(a), I32Load(m32(ELEMS_CAP_OFFSET)), Else, I32Const(0), End,
+        LocalTee(cap), LocalGet(i), I32GtU,
         If(BlockType::Empty),
     );
     if !define {
@@ -2009,6 +2436,9 @@ pub(super) fn emit_sparse_set(helpers: Helpers<'_>, define: bool, leaves: &LeafS
     wasm!(f;
         LocalGet(v), I64Store(m64(ELEMS_DATA_OFFSET)),
         Else,
+    );
+    emit_sparse_regrow(&mut f, helpers, define, [o, i, v, a, cap, j, e, end, m, k]);
+    wasm!(f;
         LocalGet(i), Call(helpers.index_string), Call(helpers.intern), LocalSet(k),
         LocalGet(i), LocalGet(o), I32Load(m32(ARRAY_LEN_OFFSET)), I32GeU,
         LocalGet(o), I32Load8U(m8(FLAGS)), I32Const(ARRAY_LENGTH_READONLY), I32And, I32Const(0), I32Ne,
@@ -2043,14 +2473,109 @@ pub(super) fn emit_sparse_set(helpers: Helpers<'_>, define: bool, leaves: &LeafS
     finish_builder(f)
 }
 
+/// The re-densify arm of `__sparse_set` / `__sparse_define` (DESIGN.md
+/// §5.4), entered when element `i` is past the store (`cap`, `0` without
+/// one): a store at `i == cap` on a `SPARSE` array outside dictionary mode
+/// extends the store instead of adding a table key. `__array_reserve(o, i +
+/// 1)` grows it to `cap'`, the slots `min(len, cap)..cap'` become holes, and
+/// every array-index table key in `cap..cap'` moves into its slot (outside
+/// dictionary mode an index key is a default data property, so the slot
+/// represents it exactly). Then element `i` is stored (without `define`, an
+/// absent one first offers the write to `__proto_set`), `length` rises past
+/// `i`, and once `cap' >= length` no index key is left in the table and the
+/// array is dense again (`SPARSE` cleared). Returns from the helper when it
+/// applies (or on out of memory, with nothing stored), else falls through.
+/// The locals are `[o, i, v, a, cap, j, e, end, m, k]`; `a` and the last
+/// five are scratch.
+fn emit_sparse_regrow(
+    f: &mut FnBuilder<'_>,
+    helpers: Helpers<'_>,
+    define: bool,
+    locals: [u32; 10],
+) {
+    let [o, i, v, a, cap, j, e, end, m, k] = locals;
+    wasm!(f;
+        LocalGet(i), LocalGet(cap), I32Eq,
+        LocalGet(o), I32Load8U(m8(FLAGS)), I32Const(ARRAY_DICTIONARY), I32And, I32Eqz, I32And,
+        If(BlockType::Empty),
+        LocalGet(o), LocalGet(i), I32Const(1), I32Add, Call(helpers.array_reserve()),
+        GlobalGet(EXC_PENDING_GLOBAL), If(BlockType::Empty), Return, End,
+        // Hole the slots min(len, cap)..cap' the copy did not carry; j ends
+        // at cap'.
+        LocalGet(o), I32Load(m32(ARRAY_LEN_OFFSET)), LocalTee(j),
+        LocalGet(cap), LocalGet(j), LocalGet(cap), I32LtU, Select, LocalSet(j),
+        LocalGet(o), I32Load(m32(ARRAY_ELEMS_OFFSET)), I32Load(m32(ELEMS_CAP_OFFSET)), LocalSet(end),
+    );
+    emit_fill_holes(f, o, j, end);
+    // Fold the table's index keys in cap..cap' into their slots.
+    wasm!(f;
+        LocalGet(o), I32Load(m32(OBJ_PROPS)), LocalTee(a),
+        If(BlockType::Empty),
+        LocalGet(a), I32Load(m32(P_COUNT)), I32Const(4), I32Shl, LocalGet(a), I32Add,
+        I32Const(P_HEADER), I32Add, LocalSet(end),
+        LocalGet(a), I32Const(P_HEADER), I32Add, LocalSet(e),
+        Block(BlockType::Empty), Loop(BlockType::Empty),
+        LocalGet(e), LocalGet(end), I32GeU, BrIf(1),
+        LocalGet(e), I32Load(m32(E_KEY)), LocalTee(k),
+        If(BlockType::Empty),
+        LocalGet(k), I32Load8U(m8(FLAGS)), I32Const(STR_ARRAY_INDEX), I32And,
+        If(BlockType::Empty),
+        LocalGet(k), Call(helpers.index_value), LocalTee(m), LocalGet(cap), I32GeU,
+        LocalGet(m), LocalGet(j), I32LtU, I32And,
+        If(BlockType::Empty),
+    );
+    emit_elem_addr(f, o, m);
+    wasm!(f;
+        LocalGet(e), I64Load(m64(E_VALUE)), I64Store(m64(ELEMS_DATA_OFFSET)),
+        LocalGet(e), I64Const(0), I64Store(m64(0)),
+        LocalGet(e), I64Const(UNDEFINED_BITS), I64Store(m64(E_VALUE)),
+        LocalGet(a), LocalGet(a), I32Load(m32(P_LIVE)), I32Const(1), I32Sub, I32Store(m32(P_LIVE)),
+        End,
+        End,
+        End,
+        LocalGet(e), I32Const(ENTRY), I32Add, LocalSet(e),
+        Br(0),
+        End, End,
+        End,
+    );
+    if !define {
+        // An absent element: the prototype chain may consume the write.
+        emit_elem_addr(f, o, i);
+        wasm!(f;
+            I64Load(m64(ELEMS_DATA_OFFSET)), I64Const(HOLE_BITS), I64Eq,
+            If(BlockType::Empty),
+            LocalGet(o), LocalGet(i), LocalGet(v), Call(helpers.proto_set()),
+            If(BlockType::Empty), Return, End,
+            End,
+        );
+    }
+    emit_elem_addr(f, o, i);
+    wasm!(f;
+        LocalGet(v), I64Store(m64(ELEMS_DATA_OFFSET)),
+        LocalGet(i), LocalGet(o), I32Load(m32(ARRAY_LEN_OFFSET)), I32GeU,
+        If(BlockType::Empty),
+        LocalGet(o), LocalGet(i), I32Const(1), I32Add, I32Store(m32(ARRAY_LEN_OFFSET)),
+        End,
+        // The store covers the length: dense again.
+        LocalGet(j), LocalGet(o), I32Load(m32(ARRAY_LEN_OFFSET)), I32GeU,
+        If(BlockType::Empty),
+        LocalGet(o), LocalGet(o), I32Load8U(m8(FLAGS)), I32Const(!ARRAY_SPARSE), I32And,
+        I32Store8(m8(FLAGS)),
+        End,
+        Return,
+        End,
+    );
+}
+
 /// `__protos_indexless(o: i32) -> i32`: `1` when nothing on the `proto`
 /// chain of the object-family block `o` can hold an integer-index property —
 /// no prototype is an array outside dictionary mode or a `String` wrapper and
-/// none has a table flagged `HAS_INDEX_KEYS` — so every index `o` does not own
+/// none has a table flagged `HAS_INDEX_KEYS` and none is a proxy — so every
+/// index `o` does not own
 /// is absent; else `0`. A dictionary-mode array (`%Array.prototype%`) keeps
 /// every element in its table, so its table flag covers it. The builtins'
 /// array fast paths that read a hole as absent run only under it.
-pub(super) fn emit_protos_indexless(leaves: &LeafSet) -> Function {
+pub(super) fn emit_protos_indexless(helpers: Helpers<'_>, leaves: &LeafSet) -> Function {
     let mut f = helper_builder(leaves, &[ROOT_BASE], &[ROOT_JS, RAW_I32]);
     let (o, p, t) = (0, 1, 2);
     wasm!(f;
@@ -2063,9 +2588,17 @@ pub(super) fn emit_protos_indexless(leaves: &LeafSet) -> Function {
         LocalGet(p), I32WrapI64, LocalTee(o), I32Load8U(m8(0)), I32Const(TYPE_ARRAY), I32Eq,
         LocalGet(o), I32Load8U(m8(FLAGS)), I32Const(ARRAY_DICTIONARY), I32And, I32Eqz, I32And,
     );
+    if helpers.proxies() {
+        // A proxy may answer any index (§6.11).
+        wasm!(f; LocalGet(o), I32Load8U(m8(0)), I32Const(TYPE_PROXY), I32Eq, I32Or);
+    }
     emit_is_string_wrapper(&mut f, o);
+    wasm!(f; I32Or);
+    // A typed-array prototype answers its own indices (DESIGN.md §6.3).
+    if helpers.has_binary() {
+        wasm!(f; LocalGet(o), I32Load8U(m8(0)), I32Const(TYPE_TYPEDARRAY), I32Eq, I32Or);
+    }
     wasm!(f;
-        I32Or,
         If(BlockType::Empty), I32Const(0), Return, End,
         LocalGet(o), I32Load(m32(OBJ_PROPS)), LocalTee(t),
         If(BlockType::Empty),
@@ -2139,9 +2672,35 @@ pub(super) fn emit_proto_set(helpers: Helpers<'_>, leaves: &LeafSet) -> Function
     emit_is_pointer(&mut f, p);
     wasm!(f;
         I32Eqz, If(BlockType::Empty), I32Const(0), Return, End,
+        LocalGet(p), I32WrapI64, LocalTee(q),
+    );
+    // A proxy prototype consumes the store through its `set` trap (§6.11).
+    if helpers.proxies() {
+        wasm!(f; Drop);
+    }
+    emit_if_proxy(&mut f, q, helpers, |f| {
+        wasm!(f;
+            LocalGet(q), LocalGet(k), LocalGet(v), LocalGet(recv), Call(helpers.proxy_set()),
+            GlobalGet(EXC_PENDING_GLOBAL), I32Or, If(BlockType::Empty), I32Const(1), Return, End,
+            I32Const(1),
+        );
+        emit_prop_throw_return(f, recv, k, PROP_THROW_PROXY_FALSISH, helpers);
+    });
+    if helpers.proxies() {
+        wasm!(f; LocalGet(q));
+    }
+    // A typed-array prototype decides (DESIGN.md §6.3): a valid index is a
+    // writable data property there (the own element is created), an invalid
+    // one a silent success.
+    if helpers.has_binary() {
+        wasm!(f; LocalSet(q), LocalGet(q), I32Load8U(m8(0)), I32Const(TYPE_TYPEDARRAY), I32Eq, If(BlockType::Empty));
+        emit_ta_valid(&mut f, q, i, helpers);
+        wasm!(f; I32Eqz, Return, End, LocalGet(q));
+    }
+    wasm!(f;
         // A present store element of an array prototype is a writable data
         // property (an attributed one lives in a dictionary array's table).
-        LocalGet(p), I32WrapI64, LocalTee(q), I32Load8U(m8(0)), I32Const(TYPE_ARRAY), I32Eq,
+        I32Load8U(m8(0)), I32Const(TYPE_ARRAY), I32Eq,
         If(BlockType::Empty),
         LocalGet(i), LocalGet(q), I32Load(m32(ARRAY_LEN_OFFSET)), I32LtU,
         LocalGet(q), I32Load(m32(ARRAY_ELEMS_OFFSET)), LocalTee(e), I32Const(0), I32Ne, I32And,
@@ -2173,7 +2732,7 @@ pub(super) fn emit_proto_set(helpers: Helpers<'_>, leaves: &LeafSet) -> Function
             LocalGet(e), I64Load(m64(E_VALUE)), I32WrapI64, I64Load(m64(ACCESSOR_SET_OFFSET)),
             LocalSet(p),
         );
-        emit_is_function(&mut f, p);
+        emit_is_function(&mut f, p, helpers);
         wasm!(f; If(BlockType::Empty));
         emit_accessor_call(&mut f, p, recv, Some(v), q, helpers);
         wasm!(f; Drop, I32Const(1), Return, End, I32Const(1));
@@ -2200,17 +2759,23 @@ pub(super) fn emit_proto_set(helpers: Helpers<'_>, leaves: &LeafSet) -> Function
 
 /// `__array_set_length(o: i32, v: i64)`: the `length` write `o.length = v` on
 /// the array `o` (`ArraySetLength`). A read-only `length` throws `Cannot
-/// assign to read only property 'length'` before any conversion. `n =
-/// ToUint32(v)`; an abrupt `ToNumber(v)` propagates, and when `ToNumber(v) !=
-/// n` it raises the `RangeError` "Invalid array length" (left pending); both
-/// change nothing. A shrink (`n < len`)
+/// assign to read only property 'length'` before any conversion (the
+/// `OrdinarySet` check). `n = ToUint32(v)`, then `ToNumber(v)` again (two
+/// conversions of a non-number); an abrupt one propagates, and when the
+/// second `!= n` it raises the `RangeError` "Invalid array length" (left
+/// pending); both change nothing. A `length` a conversion made read-only
+/// then throws the same `TypeError`. A shrink (`n < len`)
 /// turns the slots `n..len` into holes and keeps the store (so a regrowth and
 /// a GC walk see no stale element); a `SPARSE` array also drops its index
 /// keys `>= n`, except that a non-configurable element `k >= n` stops the
 /// deletion: the length becomes `k + 1` (the highest such `k`) and `Cannot
-/// delete property 'k'` is left pending. A growth past the length fills holes
-/// densely while `n - 1 < len + DENSE_GAP` and otherwise makes the
-/// array `SPARSE` without allocating the gap. Then `len = n`.
+/// delete property 'k'` is left pending. Outside dictionary mode a `SPARSE`
+/// array whose new length is within its store (`n <= cap`) is dense again. A
+/// dense growth past the length fills holes densely while `n - 1 < len +
+/// DENSE_GAP` and otherwise makes the array `SPARSE` without allocating the
+/// gap: the store keeps the written prefix, the tail is holes past it, and a
+/// later fill from the store's end re-densifies it (`__sparse_set`). Then
+/// `len = n`.
 #[allow(clippy::too_many_lines)] // one straight-line helper body
 pub(super) fn emit_array_set_length(
     strings: &StrOffsets,
@@ -2227,7 +2792,7 @@ pub(super) fn emit_array_set_length(
     // `k` aliases the integer `j`, so neither is rooted: no key is held
     // across a safepoint here.
     f.locals(9, RAW_I32);
-    f.local(RAW_F64);
+    f.locals(2, RAW_F64);
     let (n, len, a, cap, j, e, end) = (
         base,
         base + 1,
@@ -2238,7 +2803,7 @@ pub(super) fn emit_array_set_length(
         base + 6,
     );
     let (m, stopped) = (base + 7, base + 8);
-    let d = base + 9;
+    let (d, x) = (base + 9, base + 10);
     let k = j;
     let length_key = static_key(strings, INDEX_LENGTH_KEY);
     // Walk the live array-index entries of the table in `a` (nonzero): `body`
@@ -2265,30 +2830,41 @@ pub(super) fn emit_array_set_length(
         );
     };
     // A read-only `length` rejects any write.
-    wasm!(f;
-        LocalGet(o), I32Load8U(m8(FLAGS)), I32Const(ARRAY_LENGTH_READONLY), I32And,
-        If(BlockType::Empty),
-        LocalGet(o),
-    );
-    emit_box_heap(&mut f);
-    wasm!(f;
-        I64Const(HEAP_BITS | i64::from(length_key)),
-        I32Const(PROP_THROW_READ_ONLY), Call(helpers.prop_throw), Return,
-        End,
-    );
-    // d = ToNumber(v); a value that is not an integer in 0..2^32 is invalid.
+    let read_only = |f: &mut FnBuilder<'_>| {
+        wasm!(f;
+            LocalGet(o), I32Load8U(m8(FLAGS)), I32Const(ARRAY_LENGTH_READONLY), I32And,
+            If(BlockType::Empty),
+            LocalGet(o),
+        );
+        emit_box_heap(f);
+        wasm!(f;
+            I64Const(HEAP_BITS | i64::from(length_key)),
+            I32Const(PROP_THROW_READ_ONLY), Call(helpers.prop_throw), Return,
+            End,
+        );
+    };
+    read_only(&mut f);
+    // x = ToNumber(v) (for `ToUint32`), d = ToNumber(v); `n = ToUint32(x)`
+    // must equal `d`.
     emit_is_number(&mut f, v);
     wasm!(f;
-        If(BlockType::Result(ValType::I64)),
-        LocalGet(v),
+        If(BlockType::Empty),
+        LocalGet(v), F64ReinterpretI64, LocalTee(x), LocalSet(d),
         Else,
         LocalGet(v), Call(helpers.to_number),
         GlobalGet(EXC_PENDING_GLOBAL), If(BlockType::Empty), Return, End,
+        F64ReinterpretI64, LocalSet(x),
+        LocalGet(v), Call(helpers.to_number),
+        GlobalGet(EXC_PENDING_GLOBAL), If(BlockType::Empty), Return, End,
+        F64ReinterpretI64, LocalSet(d),
         End,
-        F64ReinterpretI64, LocalTee(d), F64Const(0.0.into()), F64Ge,
-        LocalGet(d), F64Const(4_294_967_296.0.into()), F64Lt, I32And,
-        LocalGet(d), F64Trunc, LocalGet(d), F64Eq, I32And,
-        I32Eqz,
+        // ToUint32(x) = t - 2^32 * floor(t / 2^32), t = trunc(x) (NaN /
+        // infinities saturate to 0).
+        LocalGet(x), F64Trunc,
+        LocalGet(x), F64Trunc, F64Const((1.0 / 4_294_967_296.0).into()), F64Mul,
+        F64Floor, F64Const(4_294_967_296.0.into()), F64Mul, F64Sub,
+        I32TruncSatF64U, LocalTee(n),
+        F64ConvertI32U, LocalGet(d), F64Ne,
         If(BlockType::Empty),
     );
     let error = IrNode::error_object(
@@ -2303,7 +2879,10 @@ pub(super) fn emit_array_set_length(
         I32Const(0), GlobalSet(CF_KIND_GLOBAL),
         Return,
         End,
-        LocalGet(d), I32TruncSatF64U, LocalSet(n),
+    );
+    // A conversion may have made `length` read-only.
+    read_only(&mut f);
+    wasm!(f;
         LocalGet(o), I32Load(m32(ARRAY_LEN_OFFSET)), LocalSet(len),
         LocalGet(o), I32Load(m32(ARRAY_ELEMS_OFFSET)), LocalTee(a),
         If(BlockType::Result(ValType::I32)), LocalGet(a), I32Load(m32(ELEMS_CAP_OFFSET)), Else, I32Const(0), End,
@@ -2354,6 +2933,14 @@ pub(super) fn emit_array_set_length(
         End,
         End,
         LocalGet(o), LocalGet(n), I32Store(m32(ARRAY_LEN_OFFSET)),
+        // Outside dictionary mode a length within the store leaves no index
+        // key in the table: dense again.
+        LocalGet(n), LocalGet(cap), I32LeU,
+        LocalGet(o), I32Load8U(m8(FLAGS)), I32Const(ARRAY_DICTIONARY), I32And, I32Eqz, I32And,
+        If(BlockType::Empty),
+        LocalGet(o), LocalGet(o), I32Load8U(m8(FLAGS)), I32Const(!ARRAY_SPARSE), I32And,
+        I32Store8(m8(FLAGS)),
+        End,
         LocalGet(stopped),
         If(BlockType::Empty),
         LocalGet(o),
@@ -2488,15 +3075,27 @@ pub(super) fn emit_own_keys(helpers: Helpers<'_>, leaves: &LeafSet) -> Function 
         entry_loop_tail(f);
     };
 
+    // A non-heap value or a BigInt (no `props` slot) has no own keys.
     emit_is_pointer(&mut f, obj);
+    wasm!(f; I32Eqz);
+    // Without the `bigints` gate no BigInt exists (DESIGN.md §6.10.9).
+    if helpers.bigints() {
+        bigint::emit_is_bigint(&mut f, obj);
+        wasm!(f; I32Or);
+    }
     wasm!(f;
-        I32Eqz,
         If(BlockType::Empty), I32Const(0), Call(new_array),
     );
     emit_box_heap(&mut f);
     wasm!(f;
         Return, End,
         LocalGet(obj), I32WrapI64, LocalTee(o), I32Load8U(m8(0)), LocalSet(t),
+    );
+    // A proxy lists its keys through its traps (§6.11).
+    emit_if_proxy(&mut f, o, helpers, |f| {
+        wasm!(f; LocalGet(o), LocalGet(mode), Call(helpers.proxy_own_keys()), Return);
+    });
+    wasm!(f;
         I32Const(0), LocalSet(j),
         // OWN_SYMBOLS: only a table with HAS_SYMBOL_KEYS has any.
         LocalGet(mode), I32Const(OWN_SYMBOLS), I32Eq,
@@ -2587,13 +3186,27 @@ pub(super) fn emit_own_keys(helpers: Helpers<'_>, leaves: &LeafSet) -> Function 
     wasm!(f;
         Else,
     );
-    // A String wrapper lists its virtual indices `0..n` first.
+    // A String wrapper lists its virtual indices `0..n` first, as does a
+    // typed array (its current length, DESIGN.md §6.3).
     emit_is_string_wrapper(&mut f, o);
     wasm!(f;
         If(BlockType::Result(ValType::I32)),
         LocalGet(o), I64Load(m64(u64::from(abi::WRAPPER_VALUE_OFFSET))), I32WrapI64,
         I32Load(m32(STR_LEN_OFFSET)),
-        Else, I32Const(0), End,
+        Else,
+    );
+    if helpers.has_binary() {
+        wasm!(f;
+            LocalGet(t), I32Const(TYPE_TYPEDARRAY), I32Eq,
+            If(BlockType::Result(ValType::I32)),
+            LocalGet(o), Call(helpers.ta_length()),
+            Else, I32Const(0), End,
+        );
+    } else {
+        wasm!(f; I32Const(0));
+    }
+    wasm!(f;
+        End,
         LocalTee(n), I32Eqz,
         LocalGet(p), I32Eqz, I32And,
         If(BlockType::Empty), I32Const(0), Call(new_array),
@@ -2731,14 +3344,40 @@ pub(super) fn emit_own_keys(helpers: Helpers<'_>, leaves: &LeafSet) -> Function 
     // `__get`.
     wasm!(f;
         Else,
-        LocalGet(t), I32Const(TYPE_ARRAY), I32Eq, LocalGet(recheck), I32Eqz, I32And,
+        LocalGet(t), I32Const(TYPE_ARRAY), I32Eq,
+    );
+    if helpers.has_binary() {
+        // A typed array's index key (a fresh string) reads its element.
+        wasm!(f; LocalGet(t), I32Const(TYPE_TYPEDARRAY), I32Eq, I32Or);
+    }
+    wasm!(f;
+        LocalGet(recheck), I32Eqz, I32And,
         If(BlockType::Result(ValType::I32)),
         LocalGet(kv), I32WrapI64, Call(helpers.index_value), LocalTee(n), I32Const(-1), I32Ne,
         Else, I32Const(0),
         End,
         If(BlockType::Result(ValType::I64)),
     );
-    emit_elem_load(&mut f, o, n, helpers.sparse_get());
+    if helpers.has_binary() {
+        wasm!(f;
+            LocalGet(t), I32Const(TYPE_TYPEDARRAY), I32Eq,
+            If(BlockType::Result(ValType::I64)),
+            LocalGet(o), LocalGet(n), Call(helpers.ta_get()),
+        );
+        if helpers.bigints() {
+            // A `BigInt` element read allocates; out of memory leaves the
+            // `RangeError` pending: return the list as it stands (the
+            // caller propagates) before the placeholder value is stored.
+            wasm!(f; GlobalGet(EXC_PENDING_GLOBAL), If(BlockType::Empty), LocalGet(out));
+            emit_box_heap(&mut f);
+            wasm!(f; Return, End);
+        }
+        wasm!(f; Else);
+        emit_elem_load(&mut f, o, n, helpers.sparse_get());
+        wasm!(f; End);
+    } else {
+        emit_elem_load(&mut f, o, n, helpers.sparse_get());
+    }
     wasm!(f;
         Else,
         LocalGet(obj), LocalGet(kv), I32WrapI64, Call(helpers.get),
@@ -2798,44 +3437,43 @@ const FOR_IN_LOCALS: [LocalClass; 11] = [
     RAW_I32,
 ];
 
-/// `__for_in_keys(obj: i64) -> i64`: the `for-in` key snapshot — `obj`'s own
-/// enumerable string keys, then each prototype's enumerable keys not already
-/// seen (a key seen at a nearer level, enumerable or not, shadows it). An
-/// object whose prototypes have no enumerable property (an ordinary object
-/// over `%Object.prototype%`) is just its own keys.
-pub(super) fn emit_for_in_keys(helpers: Helpers<'_>, leaves: &LeafSet) -> Function {
-    let mut f = helper_builder(leaves, &[ROOT_JS], &FOR_IN_LOCALS);
-    let obj = 0;
-    let (o, ks, n, i, j, m) = (1, 2, 3, 4, 5, 6);
-    let (out, seen, cur, k) = (7, 8, 9, 10);
-    let cursor = 11;
-    let new_array = helpers.new_array();
-    // A primitive (a symbol included) has no enumerable keys of its own or on
-    // its prototype chain.
-    emit_is_pointer(&mut f, obj);
+/// The prescan of `__for_in_keys`: `j` = whether some prototype of the
+/// object `o` may contribute a key — a string/array (exotic keys), a proxy
+/// (§6.11), or a table holding a live enumerable entry; a proxy `o` always
+/// takes the walk. `cur`, `m`, `i`, `n`, `cursor` are scratch.
+fn emit_for_in_prescan(
+    f: &mut FnBuilder<'_>,
+    [o, cur, j, m, i, n, cursor]: [u32; 7],
+    helpers: Helpers<'_>,
+) {
     wasm!(f;
-        If(BlockType::Result(ValType::I32)),
-        LocalGet(obj), I32WrapI64, LocalTee(o), I32Load8U(m8(0)), LocalTee(i),
-        I32Const(TYPE_SYMBOL), I32Ne,
-        Else, I32Const(0), End,
-        If(BlockType::Empty),
-    );
-    emit_is_string_or_array_kind(&mut f, i);
-    wasm!(f;
-        I32Eqz,
-        If(BlockType::Empty),
         LocalGet(o), I64Load(m64(OBJ_PROTO_OFFSET)), LocalSet(cur),
         // j = whether some prototype may contribute a key: a string/array
-        // (exotic keys) or a table holding a live enumerable entry.
+        // (exotic keys), a proxy (§6.11), or a table holding a live
+        // enumerable entry. A proxy `obj` always takes the walk.
         I32Const(0), LocalSet(j),
-        Block(BlockType::Empty), Loop(BlockType::Empty),
     );
-    emit_is_pointer(&mut f, cur);
+    emit_if_proxy(f, o, helpers, |f| wasm!(f; I32Const(1), LocalSet(j)));
+    wasm!(f; Block(BlockType::Empty), Loop(BlockType::Empty));
+    if helpers.proxies() {
+        wasm!(f; LocalGet(j), BrIf(1));
+    }
+    emit_is_pointer(f, cur);
     wasm!(f;
         I32Eqz, BrIf(1),
         LocalGet(cur), I32WrapI64, LocalTee(m), I32Load8U(m8(0)), LocalSet(i),
     );
-    emit_is_string_or_array_kind(&mut f, i);
+    if helpers.proxies() {
+        wasm!(f;
+            LocalGet(i), I32Const(TYPE_PROXY), I32Eq,
+            If(BlockType::Empty), I32Const(1), LocalSet(j), Br(2), End,
+        );
+    }
+    emit_is_string_or_array_kind(f, i);
+    if helpers.has_binary() {
+        // A typed array's indices are exotic keys too (DESIGN.md §6.3).
+        wasm!(f; LocalGet(i), I32Const(TYPE_TYPEDARRAY), I32Eq, I32Or);
+    }
     wasm!(f;
         If(BlockType::Empty), I32Const(1), LocalSet(j), Br(2), End,
         LocalGet(m), I32Load(m32(OBJ_PROPS)), LocalTee(n),
@@ -2856,6 +3494,47 @@ pub(super) fn emit_for_in_keys(helpers: Helpers<'_>, leaves: &LeafSet) -> Functi
         LocalGet(m), I64Load(m64(OBJ_PROTO_OFFSET)), LocalSet(cur),
         Br(0),
         End, End,
+    );
+}
+
+/// `__for_in_keys(obj: i64) -> i64`: the `for-in` key snapshot — `obj`'s own
+/// enumerable string keys, then each prototype's enumerable keys not already
+/// seen (a key seen at a nearer level, enumerable or not, shadows it). An
+/// object whose prototypes have no enumerable property (an ordinary object
+/// over `%Object.prototype%`) is just its own keys. A proxy level lists its
+/// keys through its `ownKeys` and `getOwnPropertyDescriptor` traps, and the
+/// next level is its `getPrototypeOf` trap's result (DESIGN.md §6.11; a
+/// throw leaves the exception pending).
+pub(super) fn emit_for_in_keys(helpers: Helpers<'_>, leaves: &LeafSet) -> Function {
+    let mut f = helper_builder(leaves, &[ROOT_JS], &FOR_IN_LOCALS);
+    let obj = 0;
+    let (o, ks, n, i, j, m) = (1, 2, 3, 4, 5, 6);
+    let (out, seen, cur, k) = (7, 8, 9, 10);
+    let cursor = 11;
+    let new_array = helpers.new_array();
+    // A primitive (a symbol or BigInt included) has no enumerable keys of its own or on
+    // its prototype chain.
+    emit_is_pointer(&mut f, obj);
+    wasm!(f;
+        If(BlockType::Result(ValType::I32)),
+        LocalGet(obj), I32WrapI64, LocalTee(o), I32Load8U(m8(0)), LocalTee(i),
+        I32Const(TYPE_SYMBOL), I32Ne,
+    );
+    // Without the `bigints` gate no BigInt exists (DESIGN.md §6.10.9).
+    if helpers.bigints() {
+        wasm!(f; LocalGet(i), I32Const(TYPE_BIGINT), I32Ne, I32And);
+    }
+    wasm!(f;
+        Else, I32Const(0), End,
+        If(BlockType::Empty),
+    );
+    emit_is_string_or_array_kind(&mut f, i);
+    wasm!(f;
+        I32Eqz,
+        If(BlockType::Empty),
+    );
+    emit_for_in_prescan(&mut f, [o, cur, j, m, i, n, cursor], helpers);
+    wasm!(f;
         LocalGet(j),
         If(BlockType::Empty),
         I32Const(0), Call(new_array),
@@ -2872,6 +3551,14 @@ pub(super) fn emit_for_in_keys(helpers: Helpers<'_>, leaves: &LeafSet) -> Functi
     wasm!(f;
         I32Eqz, BrIf(1),
         LocalGet(cur), I32Const(OWN_ALL), Call(helpers.own_keys), I32WrapI64, LocalTee(ks),
+    );
+    if helpers.proxies() {
+        // A trap may throw (§6.11).
+        wasm!(f;
+            GlobalGet(EXC_PENDING_GLOBAL), If(BlockType::Empty), I64Const(UNDEFINED_BITS), Return, End,
+        );
+    }
+    wasm!(f;
         I32Load(m32(ARRAY_LEN_OFFSET)), LocalSet(n),
         I32Const(0), LocalSet(i),
         Block(BlockType::Empty), Loop(BlockType::Empty),
@@ -2889,11 +3576,26 @@ pub(super) fn emit_for_in_keys(helpers: Helpers<'_>, leaves: &LeafSet) -> Functi
         If(BlockType::Empty),
         LocalGet(out), I32WrapI64, LocalGet(k), Call(helpers.array_push), Drop,
         End,
+    );
+    if helpers.proxies() {
+        wasm!(f; GlobalGet(EXC_PENDING_GLOBAL), If(BlockType::Empty), I64Const(UNDEFINED_BITS), Return, End);
+    }
+    wasm!(f;
         End,
         LocalGet(i), I32Const(1), I32Add, LocalSet(i),
         Br(0),
         End, End,
-        LocalGet(cur), I32WrapI64, I64Load(m64(OBJ_PROTO_OFFSET)), LocalSet(cur),
+    );
+    if helpers.proxies() {
+        // The next level is `[[GetPrototypeOf]]` (a proxy's trap, §6.11).
+        wasm!(f;
+            LocalGet(cur), Call(helpers.get_proto()), LocalSet(cur),
+            GlobalGet(EXC_PENDING_GLOBAL), If(BlockType::Empty), I64Const(UNDEFINED_BITS), Return, End,
+        );
+    } else {
+        wasm!(f; LocalGet(cur), I32WrapI64, I64Load(m64(OBJ_PROTO_OFFSET)), LocalSet(cur));
+    }
+    wasm!(f;
         Br(0),
         End, End,
         LocalGet(out), Return,
@@ -2926,6 +3628,7 @@ pub(super) fn emit_copy_data(helpers: Helpers<'_>, leaves: &LeafSet) -> Function
     let (out, src, excl) = (0, 1, 2);
     let (dst, ks, n, i, x, j, m, obj) = (3, 4, 5, 6, 7, 8, 9, 10);
     let k = 11;
+    shake::note_listed_values(helpers);
     wasm!(f; LocalGet(out), I32WrapI64, LocalSet(dst));
     emit_is_object(&mut f, src);
     wasm!(f;
@@ -2943,21 +3646,45 @@ pub(super) fn emit_copy_data(helpers: Helpers<'_>, leaves: &LeafSet) -> Function
     );
     emit_box_heap(&mut f);
     wasm!(f; LocalSet(k));
-    // Push whether the key is (still) own and enumerable.
+    if helpers.proxies() {
+        // A key not excluded that is (still) own and enumerable is copied;
+        // the exclusion test comes first (a proxy source observes the
+        // `[[GetOwnProperty]]`, §6.11).
+        emit_array_contains(&mut f, x, k, j, m);
+        wasm!(f;
+            I32Eqz,
+            If(BlockType::Empty),
+            LocalGet(obj),
+            If(BlockType::Result(ValType::I32)),
+            LocalGet(src), LocalGet(k), I32WrapI64, Call(helpers.own_enum()),
+            Else, I32Const(1), End,
+            If(BlockType::Empty),
+        );
+    } else {
+        // Push whether the key is (still) own and enumerable.
+        wasm!(f;
+            LocalGet(obj),
+            If(BlockType::Result(ValType::I32)),
+            LocalGet(src), LocalGet(j), Call(helpers.own_enum()),
+            Else, I32Const(1), End,
+        );
+        emit_array_contains(&mut f, x, k, j, m);
+        wasm!(f; I32Eqz, I32And, If(BlockType::Empty));
+    }
     wasm!(f;
-        LocalGet(obj),
-        If(BlockType::Result(ValType::I32)),
-        LocalGet(src), LocalGet(j), Call(helpers.own_enum()),
-        Else, I32Const(1), End,
-    );
-    emit_array_contains(&mut f, x, k, j, m);
-    wasm!(f;
-        I32Eqz, I32And,
-        If(BlockType::Empty),
         LocalGet(dst), LocalGet(k), I32WrapI64,
         LocalGet(src), LocalGet(k), I32WrapI64, Call(helpers.get),
         I32Const(ATTRS_DEFAULT), Call(helpers.define),
         End,
+    );
+    if helpers.proxies() {
+        // A trap may throw: stop at once (§6.11).
+        wasm!(f;
+            End,
+            GlobalGet(EXC_PENDING_GLOBAL), If(BlockType::Empty), LocalGet(out), Return, End,
+        );
+    }
+    wasm!(f;
         LocalGet(i), I32Const(1), I32Add, LocalSet(i),
         Br(0),
         End, End,

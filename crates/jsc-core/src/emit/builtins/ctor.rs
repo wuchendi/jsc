@@ -97,27 +97,35 @@ impl Body {
 
     /// The new instance's prototype (`GetPrototypeFromConstructor`):
     /// `new.target.prototype` when constructing and that is an object, else
-    /// `ctor.prototype` (non-writable, so always the realm's). Uses temp 0.
+    /// (after `GetFunctionRealm(new.target)`, which throws for a revoked
+    /// proxy on its chain) `ctor.prototype` (non-writable, so always the
+    /// realm's). Uses temps 0 and 1 (`new.target`, which the `prototype`
+    /// read's user code may replace in `$__new_target`; every caller assigns
+    /// temp 1 only after this).
     fn proto(&self, ctor: BuiltinCtor) -> IrNode {
         let own = IrNode::Intrinsic(GlobalIntrinsic::Ctor(ctor));
         let prototype = |obj: IrNode| IrNode::Index {
             obj: Box::new(obj),
             index: Box::new(IrNode::Str("prototype".into())),
         };
-        let p = self.temp(0);
+        let (p, c) = (self.temp(0), self.temp(1));
         IrNode::Seq(vec![
             IrNode::Assign {
-                local: p,
-                value: Box::new(prototype(ternary(
+                local: c,
+                value: Box::new(ternary(
                     self.constructing(),
                     IrNode::NewTargetGlobal,
                     own.clone(),
-                ))),
+                )),
+            },
+            IrNode::Assign {
+                local: p,
+                value: Box::new(prototype(IrNode::Local(c))),
             },
             ternary(
                 IrNode::IsObject(Box::new(IrNode::Local(p))),
                 IrNode::Local(p),
-                prototype(own),
+                IrNode::Seq(vec![IrNode::FunctionRealm(c), prototype(own)]),
             ),
         ])
     }
@@ -197,7 +205,9 @@ pub(super) fn fragment(ctor: BuiltinCtor, k: u32) -> IrNode {
             [ConvertOp::String, ConvertOp::ToString],
             IrNode::Str("".into()),
         ),
-        BuiltinCtor::Number => conversion(&body, ctor, [ConvertOp::ToNumber; 2], IrNode::Num(0.0)),
+        BuiltinCtor::Number => {
+            conversion(&body, ctor, [ConvertOp::NumberCall; 2], IrNode::Num(0.0))
+        }
         BuiltinCtor::Boolean => {
             conversion(&body, ctor, [ConvertOp::ToBoolean; 2], IrNode::Bool(false))
         }
@@ -243,20 +253,43 @@ pub(super) fn fragment(ctor: BuiltinCtor, k: u32) -> IrNode {
         | BuiltinCtor::WeakSet
         | BuiltinCtor::WeakRef
         | BuiltinCtor::FinalizationRegistry => body.requires_new(ctor, body.proto(ctor)),
+        // The "requires 'new'" check only: `array_buffer::emit_ctor` and
+        // `data_view::emit_ctor` convert the arguments before they read the
+        // prototype, `typed_array::emit_ctor` runs the overloads (DESIGN.md
+        // §7.9).
+        BuiltinCtor::ArrayBuffer | BuiltinCtor::DataView | BuiltinCtor::Typed(_) => {
+            body.requires_new(ctor, IrNode::Undefined)
+        }
+        // Abstract: calling or constructing it always throws.
+        BuiltinCtor::TypedArray => {
+            throw_type_error("Abstract class TypedArray not directly constructable")
+        }
         // Under `K = 0` the executor of a spread construct (a subclass's
         // implicit `super(...args)`, a species construct) is in the spread
-        // argument array, read after the `new.target.prototype` lookup.
+        // argument array, read after the `new.target.prototype` lookup. A
+        // non-callable executor throws before that lookup.
         BuiltinCtor::Promise => {
             let (body, capture) = Body::snapshotted(k, 1);
+            let callable = IrNode::Binary {
+                op: BinOp::Eq,
+                lhs: Box::new(IrNode::TypeOf(Box::new(body.arg(0)))),
+                rhs: Box::new(IrNode::Str("function".into())),
+            };
+            let check = ternary(
+                callable,
+                IrNode::Undefined,
+                throw_type_error("Promise resolver is not a function"),
+            );
             let promise = IrNode::PromiseCtor {
                 executor: Box::new(body.arg(0)),
                 p_local: body.temp(3),
             };
-            body.requires_new(ctor, after(capture, body.with_proto(ctor, promise)))
+            let steps = IrNode::Seq(vec![check, body.with_proto(ctor, promise)]);
+            body.requires_new(ctor, after(capture, steps))
         }
         BuiltinCtor::Date => date(k),
-        // A hand-written body (`symbol::emit_ctor`).
-        BuiltinCtor::Symbol => IrNode::Undefined,
+        // Hand-written bodies (`symbol::emit_ctor`, `bigint::emit_ctor`).
+        BuiltinCtor::Symbol | BuiltinCtor::BigInt => IrNode::Undefined,
         // Abstract: only a subclass `new.target` constructs (the allocated
         // `this`, `proto` from `new.target`, is the instance).
         BuiltinCtor::Iterator => ternary(
@@ -367,13 +400,14 @@ fn array(k: u32) -> IrNode {
     let (body, capture) = Body::snapshotted(k, k + 1);
     let body = &body;
     let arr = body.temp(3);
+    // The store's base is the assignment of the fresh array, so it carries
+    // no primitive-receiver arm.
     let with_length = IrNode::Seq(vec![
-        IrNode::Assign {
-            local: arr,
-            value: Box::new(IrNode::Array(Vec::new())),
-        },
         IrNode::IndexSet {
-            obj: Box::new(IrNode::Local(arr)),
+            obj: Box::new(IrNode::Assign {
+                local: arr,
+                value: Box::new(IrNode::Array(Vec::new())),
+            }),
             index: Box::new(IrNode::Str(INDEX_LENGTH_KEY.into())),
             value: Box::new(body.arg(0)),
         },
@@ -428,7 +462,8 @@ fn conversion(
 
 /// `new Date()` / `new Date(ms)` / `new Date(year, month, ..)`; called,
 /// `Date()` is the current time as `Date.prototype.toString` renders it. The
-/// arguments (up to seven) are read after `GetPrototypeFromConstructor`.
+/// arguments (up to seven) are converted before `GetPrototypeFromConstructor`
+/// (snapshotted all the same: a conversion runs user code).
 fn date(k: u32) -> IrNode {
     let (body, capture) = Body::snapshotted(k, 7);
     let body = &body;
@@ -444,7 +479,13 @@ fn date(k: u32) -> IrNode {
         ),
     );
     let now = body.temp(3);
-    let constructed = body.with_proto(BuiltinCtor::Date, alloc);
+    // The time value is computed (the arguments converted) before
+    // `GetPrototypeFromConstructor`: the Date is allocated first, then its
+    // `proto` replaced.
+    let constructed = IrNode::Seq(vec![
+        assign(now, alloc),
+        body.with_proto(BuiltinCtor::Date, IrNode::Local(now)),
+    ]);
     ternary(
         body.constructing(),
         after(capture, constructed),

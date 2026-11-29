@@ -61,11 +61,15 @@ pub(super) enum Group {
     Gc,
     /// [`Extra`].
     Extra,
+    /// The binary-data helpers ([`binary::TYPES`]).
+    Binary,
+    /// [`Big`].
+    Bigint,
 }
 
 impl Group {
     /// Every group, in function-index order.
-    const ALL: [Group; 13] = [
+    const ALL: [Group; 15] = [
         Self::Core,
         Self::Dtoa,
         Self::Tail,
@@ -79,6 +83,8 @@ impl Group {
         Self::Engine,
         Self::Gc,
         Self::Extra,
+        Self::Binary,
+        Self::Bigint,
     ];
 
     /// The number of functions in the group.
@@ -97,6 +103,8 @@ impl Group {
             Self::Engine => promise_engine::TYPES.len(),
             Self::Gc => gc::TYPES.len(),
             Self::Extra => EXTRA.len(),
+            Self::Binary => binary::TYPES.len(),
+            Self::Bigint => BIGINT.len(),
         }
     }
 
@@ -118,6 +126,8 @@ impl Group {
             Self::Engine => promise_engine::TYPES.to_vec(),
             Self::Gc => gc::TYPES.to_vec(),
             Self::Extra => of(&EXTRA),
+            Self::Binary => binary::TYPES.to_vec(),
+            Self::Bigint => of(&BIGINT),
             Self::Settlers | Self::Builtins => return None,
         })
     }
@@ -164,6 +174,19 @@ impl Group {
             Self::Engine => sink(promise_engine::emit_helpers(strings, helpers, leaves)),
             Self::Gc => sink(gc::emit_helpers(helpers, leaves, gc)),
             Self::Extra => of(&EXTRA, cx, sink),
+            Self::Binary => sink(binary::emit_helpers(strings, helpers, leaves)),
+            // Without the `bigints` gate no BigInt exists, so no kernel can
+            // run: each is an `unreachable` stub that looks up no string
+            // (DESIGN.md §6.10.9).
+            Self::Bigint if !helpers.bigints() => {
+                for _ in BIGINT {
+                    let mut stub = Function::new([]);
+                    stub.instruction(&wasm_encoder::Instruction::Unreachable);
+                    stub.instruction(&wasm_encoder::Instruction::End);
+                    sink(vec![stub]);
+                }
+            }
+            Self::Bigint => of(&BIGINT, cx, sink),
         }
     }
 
@@ -260,6 +283,11 @@ impl Helpers<'_> {
     /// The function index of `helper`.
     pub(super) fn extra(self, helper: Extra) -> u32 {
         self.group(Group::Extra) + helper as u32
+    }
+
+    /// The function index of `helper`.
+    pub(super) fn bigint(self, helper: Big) -> u32 {
+        self.group(Group::Bigint) + helper as u32
     }
 }
 
@@ -395,6 +423,59 @@ pub(super) enum Extra {
     StackOverflow,
     MapHash,
     MapReindex,
+    ProxyTrap,
+    GetProto,
+    OwnProp,
+    DescCompatible,
+    SetBool,
+    ProxyGetProto,
+    ProxySetProto,
+    ProxyIsExtensible,
+    ProxyPreventExt,
+    ProxyOwnProp,
+    ProxyDefineOwn,
+    ProxyHas,
+    ProxyGet,
+    ProxySet,
+    ProxyDelete,
+    ProxyOwnKeys,
+    IsArray,
+}
+
+/// The `BigInt` runtime ([`bigint`]), after the extra helpers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Big {
+    New,
+    Trim,
+    Eq,
+    CmpMag,
+    Cmp,
+    CmpNum,
+    Hash,
+    ToString,
+    FromString,
+    ToF64,
+    FromF64,
+    ToNumeric,
+    ToBigInt,
+    LooseEq,
+    NumberValue,
+    AsN,
+    ToI64,
+    FromI64,
+    Add,
+    Sub,
+    Mul,
+    DivMod,
+    Pow,
+    Neg,
+    MagStep,
+    AddSmall,
+    Not,
+    BitOp,
+    Shift,
+    NumericOp,
+    NumericUnary,
 }
 
 const CORE: [Row<Core>; 59] = [
@@ -455,7 +536,7 @@ const CORE: [Row<Core>; 59] = [
     (Core::Has, (&[I32, I64], &[I32]), |cx| {
         emit_has(cx.strings, cx.helpers, cx.leaves)
     }),
-    (Core::Delete, (&[I64, I32], &[]), |cx| {
+    (Core::Delete, (&[I64, I32, I32], &[I32]), |cx| {
         emit_delete(cx.strings, cx.helpers, cx.leaves)
     }),
     (Core::OwnKeys, (&[I64, I32], &[I64]), |cx| {
@@ -498,7 +579,7 @@ const CORE: [Row<Core>; 59] = [
         emit_sparse_set(cx.helpers, false, cx.leaves)
     }),
     (Core::ProtosIndexless, (&[I32], &[I32]), |cx| {
-        emit_protos_indexless(cx.leaves)
+        emit_protos_indexless(cx.helpers, cx.leaves)
     }),
     (Core::ProtoElem, (&[I32, I32], &[I64]), |cx| {
         emit_proto_elem(cx.helpers, cx.leaves)
@@ -524,7 +605,7 @@ const CORE: [Row<Core>; 59] = [
         )
     }),
     (Core::SameValueZero, (&[I64, I64], &[I32]), |cx| {
-        emit_same_value_zero(cx.helpers.str_eq, cx.leaves)
+        emit_same_value_zero(cx.helpers, cx.leaves)
     }),
     (Core::ArraySearch, (&[I64, I64, I32], &[I64]), |cx| {
         builtins::emit_array_search(cx.helpers, cx.leaves)
@@ -708,7 +789,7 @@ const CONV: [Row<Conv>; 26] = [
         builtins::emit_json_indent(cx.helpers, cx.leaves)
     }),
     (Conv::JsonRevive, (&[I64, I32, I64], &[I64]), |cx| {
-        builtins::emit_json_revive(cx.helpers, cx.leaves)
+        builtins::emit_json_revive(cx.strings, cx.helpers, cx.leaves)
     }),
     (
         Conv::DefineOwn,
@@ -721,11 +802,11 @@ const CONV: [Row<Conv>; 26] = [
     (Conv::OwnDesc, (&[I64, I32], &[I64]), |cx| {
         emit_own_desc(cx.strings, cx.helpers, cx.leaves)
     }),
-    (Conv::SetIntegrity, (&[I64, I32], &[]), |cx| {
-        emit_set_integrity(cx.helpers, cx.leaves)
+    (Conv::SetIntegrity, (&[I64, I32], &[I32]), |cx| {
+        emit_set_integrity(cx.strings, cx.helpers, cx.leaves)
     }),
     (Conv::TestIntegrity, (&[I64, I32], &[I32]), |cx| {
-        emit_test_integrity(cx.leaves)
+        emit_test_integrity(cx.helpers, cx.leaves)
     }),
     (Conv::OwnEnum, (&[I64, I32], &[I32]), |cx| {
         emit_own_enum(cx.strings, cx.helpers, cx.leaves)
@@ -767,7 +848,7 @@ const CONV: [Row<Conv>; 26] = [
     }),
 ];
 
-const EXTRA: [Row<Extra>; 3] = [
+const EXTRA: [Row<Extra>; 20] = [
     (Extra::StackOverflow, (&[], &[]), |cx| {
         emit_stack_overflow(cx.strings, cx.helpers, cx.leaves)
     }),
@@ -776,6 +857,155 @@ const EXTRA: [Row<Extra>; 3] = [
     }),
     (Extra::MapReindex, (&[I32], &[]), |cx| {
         emit_map_reindex(cx.helpers, cx.leaves)
+    }),
+    (Extra::ProxyTrap, (&[I32, I32], &[I64]), |cx| {
+        emit_proxy_trap(cx.helpers, cx.leaves)
+    }),
+    (Extra::GetProto, (&[I64], &[I64]), |cx| {
+        emit_get_proto(cx.helpers, cx.leaves)
+    }),
+    (Extra::OwnProp, (&[I64, I32, I32], &[I32]), |cx| {
+        emit_own_prop(cx.strings, cx.helpers, cx.leaves)
+    }),
+    (Extra::DescCompatible, (&[I32, I32, I32], &[I32]), |cx| {
+        emit_desc_compatible(cx.helpers, cx.leaves)
+    }),
+    (Extra::SetBool, (&[I64, I32, I64, I64], &[I32]), |cx| {
+        emit_set_bool(cx.strings, cx.helpers, cx.leaves)
+    }),
+    (Extra::ProxyGetProto, (&[I32], &[I64]), |cx| {
+        emit_proxy_get_proto(cx.strings, cx.helpers, cx.leaves)
+    }),
+    (Extra::ProxySetProto, (&[I32, I64], &[I32]), |cx| {
+        emit_proxy_set_proto(cx.strings, cx.helpers, cx.leaves)
+    }),
+    (Extra::ProxyIsExtensible, (&[I32], &[I32]), |cx| {
+        emit_proxy_is_extensible(cx.strings, cx.helpers, cx.leaves)
+    }),
+    (Extra::ProxyPreventExt, (&[I32], &[I32]), |cx| {
+        emit_proxy_prevent_ext(cx.strings, cx.helpers, cx.leaves)
+    }),
+    (Extra::ProxyOwnProp, (&[I32, I32, I32], &[I32]), |cx| {
+        emit_proxy_own_prop(cx.strings, cx.helpers, cx.leaves)
+    }),
+    (
+        Extra::ProxyDefineOwn,
+        (&[I32, I32, I32, I64, I64, I64], &[I32]),
+        |cx| emit_proxy_define_own(cx.strings, cx.helpers, cx.leaves),
+    ),
+    (Extra::ProxyHas, (&[I32, I32], &[I32]), |cx| {
+        emit_proxy_has(cx.strings, cx.helpers, cx.leaves)
+    }),
+    (Extra::ProxyGet, (&[I32, I32, I64], &[I64]), |cx| {
+        emit_proxy_get(cx.strings, cx.helpers, cx.leaves)
+    }),
+    (Extra::ProxySet, (&[I32, I32, I64, I64], &[I32]), |cx| {
+        emit_proxy_set(cx.strings, cx.helpers, cx.leaves)
+    }),
+    (Extra::ProxyDelete, (&[I32, I32], &[I32]), |cx| {
+        emit_proxy_delete(cx.strings, cx.helpers, cx.leaves)
+    }),
+    (Extra::ProxyOwnKeys, (&[I32, I32], &[I64]), |cx| {
+        emit_proxy_own_keys(cx.strings, cx.helpers, cx.leaves)
+    }),
+    (Extra::IsArray, (&[I64], &[I32]), |cx| {
+        emit_is_array(cx.strings, cx.helpers, cx.leaves)
+    }),
+];
+
+const BIGINT: [Row<Big>; 31] = [
+    (Big::New, (&[I32, I32], &[I32]), |cx| {
+        bigint::emit_new(cx.strings, cx.helpers, cx.leaves)
+    }),
+    (Big::Trim, (&[I32], &[I64]), |cx| {
+        bigint::emit_trim(cx.leaves)
+    }),
+    (Big::Eq, (&[I64, I64], &[I32]), |cx| {
+        bigint::emit_eq(cx.leaves)
+    }),
+    (Big::CmpMag, (&[I32, I32], &[I32]), |cx| {
+        bigint::emit_cmp_mag(cx.leaves)
+    }),
+    (Big::Cmp, (&[I32, I32], &[I32]), |cx| {
+        bigint::emit_cmp(cx.helpers, cx.leaves)
+    }),
+    (Big::CmpNum, (&[I32, F64], &[I32]), |cx| {
+        bigint::emit_cmp_num(cx.leaves)
+    }),
+    (Big::Hash, (&[I32], &[I32]), |cx| {
+        bigint::emit_hash(cx.leaves)
+    }),
+    (Big::ToString, (&[I64, I32], &[I32]), |cx| {
+        bigint::emit_to_string(cx.strings, cx.helpers, cx.leaves)
+    }),
+    (Big::FromString, (&[I32], &[I64]), |cx| {
+        bigint::emit_from_string(cx.helpers, cx.leaves)
+    }),
+    (Big::ToF64, (&[I32], &[F64]), |cx| {
+        bigint::emit_to_f64(cx.leaves)
+    }),
+    (Big::FromF64, (&[F64], &[I64]), |cx| {
+        bigint::emit_from_f64(cx.helpers, cx.leaves)
+    }),
+    (Big::ToNumeric, (&[I64], &[I64]), |cx| {
+        bigint::emit_to_numeric(cx.helpers, cx.leaves)
+    }),
+    (Big::ToBigInt, (&[I64], &[I64]), |cx| {
+        bigint::emit_to_bigint(cx.strings, cx.helpers, cx.leaves)
+    }),
+    (Big::LooseEq, (&[I64, I64], &[I32]), |cx| {
+        bigint::emit_loose_eq(cx.helpers, cx.leaves)
+    }),
+    (Big::NumberValue, (&[I64], &[I64]), |cx| {
+        bigint::emit_number_value(cx.helpers, cx.leaves)
+    }),
+    (Big::AsN, (&[F64, I64, I32], &[I64]), |cx| {
+        bigint::emit_as_n(cx.helpers, cx.leaves)
+    }),
+    (Big::ToI64, (&[I32], &[I64]), |cx| {
+        bigint::emit_to_i64(cx.leaves)
+    }),
+    (Big::FromI64, (&[I64, I32], &[I64]), |cx| {
+        bigint::emit_from_i64(cx.helpers, cx.leaves)
+    }),
+    (Big::Add, (&[I32, I32], &[I64]), |cx| {
+        bigint::emit_add_sub(false, cx.helpers, cx.leaves)
+    }),
+    (Big::Sub, (&[I32, I32], &[I64]), |cx| {
+        bigint::emit_add_sub(true, cx.helpers, cx.leaves)
+    }),
+    (Big::Mul, (&[I32, I32], &[I64]), |cx| {
+        bigint::emit_mul(cx.helpers, cx.leaves)
+    }),
+    (Big::DivMod, (&[I32, I32, I32], &[I64]), |cx| {
+        bigint::emit_divmod(cx.strings, cx.helpers, cx.leaves)
+    }),
+    (Big::Pow, (&[I32, I32], &[I64]), |cx| {
+        bigint::emit_pow(cx.strings, cx.helpers, cx.leaves)
+    }),
+    (Big::Neg, (&[I32], &[I64]), |cx| {
+        bigint::emit_neg(cx.helpers, cx.leaves)
+    }),
+    (Big::MagStep, (&[I32, I32, I32], &[I64]), |cx| {
+        bigint::emit_mag_step(cx.helpers, cx.leaves)
+    }),
+    (Big::AddSmall, (&[I64, I32], &[I64]), |cx| {
+        bigint::emit_add_small(cx.helpers, cx.leaves)
+    }),
+    (Big::Not, (&[I32], &[I64]), |cx| {
+        bigint::emit_not(cx.helpers, cx.leaves)
+    }),
+    (Big::BitOp, (&[I32, I32, I32], &[I64]), |cx| {
+        bigint::emit_bitop(cx.helpers, cx.leaves)
+    }),
+    (Big::Shift, (&[I32, I32, I32], &[I64]), |cx| {
+        bigint::emit_shift(cx.strings, cx.helpers, cx.leaves)
+    }),
+    (Big::NumericOp, (&[I64, I64, I32], &[I64]), |cx| {
+        bigint::emit_numeric_op(cx.strings, cx.helpers, cx.leaves)
+    }),
+    (Big::NumericUnary, (&[I64, I32], &[I64]), |cx| {
+        bigint::emit_numeric_unary(cx.helpers, cx.leaves)
     }),
 ];
 
@@ -796,5 +1026,6 @@ mod tests {
         check(&CTOR, |member| member as usize);
         check(&CONV, |member| member as usize);
         check(&EXTRA, |member| member as usize);
+        check(&BIGINT, |member| member as usize);
     }
 }

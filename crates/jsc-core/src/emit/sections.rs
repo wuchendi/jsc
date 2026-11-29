@@ -45,6 +45,7 @@ pub(super) fn build_type_and_function_sections<'a>(
     // the helpers follow in [`registry`] order.
     let first = IMPORT_FUNC_COUNT + 1 + u32::try_from(n).unwrap_or(u32::MAX);
     let core = |helper: Core| first + helper as u32;
+    let has_binary = program_has_binary(program);
     let helpers = Helpers {
         unwind,
         stack_guard: Some(abi::CALL_DEPTH_LIMIT),
@@ -105,8 +106,21 @@ pub(super) fn build_type_and_function_sections<'a>(
         fn_type,
         max_args,
         gathers_arguments: program_any(program, |n| matches!(n, IrNode::SpreadArgsGlobal)),
-        has_accessors: program_has_accessors(program),
+        // A proxy trap runs user code at any property access, as a getter
+        // does (DESIGN.md §6.11); a BigInt typed-array element read may run
+        // out of memory, leaving a `RangeError` pending (DESIGN.md §6.3).
+        has_accessors: program_has_accessors(program)
+            || program_has_proxies(program)
+            || (has_binary && program_has_bigint(program)),
         dirty_tracking: program_tests_dirty_bits(program),
+        binary: if has_binary {
+            BinaryData::Reachable
+        } else {
+            BinaryData::Unreachable
+        },
+        proxy_gate: proxy_gate(program),
+        reflect_gate: reflect_gate(program),
+        bigint_gate: bigint_gate(program),
         unicode: layout.unicode,
         fn_info: layout.info,
     };
@@ -278,12 +292,15 @@ pub(super) fn build_globals(
 /// counts code units), its `flags` already `INTERNED`, plus `TWO_BYTE` for
 /// UTF-16 data and `ARRAY_INDEX` for a canonical index spelling, in ascending
 /// offset order for deterministic output, then the intern table's u32 slots,
-/// the function data, the realm image, and the Unicode tables.
+/// the function data, the realm image, and the Unicode tables. The static
+/// `0n` is written only when `bigints` (DESIGN.md §6.10.9): otherwise only
+/// the stubbed kernels would name it.
 pub(super) fn emit_data_section(
     offsets: &StrOffsets,
     intern: &InternTable,
     functions: &[IrFunction],
     layout: FnLayout,
+    bigints: bool,
 ) -> DataSection {
     let mut segments: Vec<(&JsStr, i32)> = offsets.iter().collect();
     segments.sort_by_key(|(_, offset)| *offset);
@@ -312,6 +329,23 @@ pub(super) fn emit_data_section(
     );
     for (text, offset) in segments {
         data.active(0, &ConstExpr::i32_const(offset), str_block(text));
+    }
+    // The static `0n` and the BigInt literal blocks.
+    if bigints {
+        data.active(
+            0,
+            &ConstExpr::i32_const(abi::BIGINT_ZERO.cast_signed()),
+            [abi::TYPE_BIGINT],
+        );
+    }
+    let mut bigints: Vec<(&BigIntKey, i32)> = offsets
+        .bigints
+        .iter()
+        .map(|(key, offset)| (key, *offset))
+        .collect();
+    bigints.sort_by_key(|(_, offset)| *offset);
+    for (key, offset) in bigints {
+        data.active(0, &ConstExpr::i32_const(offset), bigint_block(key));
     }
     let table: Vec<u8> = intern
         .slots
@@ -349,6 +383,20 @@ pub(super) fn str_block(text: &JsStr) -> Vec<u8> {
     let len = u32::try_from(text.len()).unwrap_or(u32::MAX);
     blob.extend_from_slice(&len.to_le_bytes());
     blob.extend_from_slice(&data);
+    blob
+}
+
+/// The static block of the `BigInt` literal `(neg, limbs)` (DESIGN.md
+/// §6.10.1): the `TYPE_BIGINT` header with `BIGINT_FLAG_NEG` for a negative
+/// value, the limb count, then the little-endian limbs.
+fn bigint_block((neg, limbs): &BigIntKey) -> Vec<u8> {
+    let flags = if *neg { abi::BIGINT_FLAG_NEG } else { 0 };
+    let mut blob = vec![abi::TYPE_BIGINT, 0, flags, 0];
+    let len = u32::try_from(limbs.len()).unwrap_or(u32::MAX);
+    blob.extend_from_slice(&len.to_le_bytes());
+    for limb in limbs {
+        blob.extend_from_slice(&limb.to_le_bytes());
+    }
     blob
 }
 
@@ -428,10 +476,18 @@ pub(super) fn fn_flags(kind: FnKind) -> u8 {
 /// deduplicated onto one offset. Returns the offset map plus the first free
 /// offset after all literal data (8-aligned), where the intern table is placed.
 pub(super) fn collect_strings(program: &IrProgram) -> (StrOffsets, i32) {
+    // Without binary data the binary-data builtins are stubs that look up no
+    // strings (DESIGN.md §4.2).
+    let binary = program_has_binary(program);
+    // Without the `bigints` gate (DESIGN.md §6.10.9) the `BigInt` builtins
+    // and kernels are stubs and every BigInt arm of the always-present
+    // helpers is left out, so no BigInt-only string is looked up.
+    let bigints = program_has_bigint(program);
     let fragments: Vec<IrNode> = Builtin::ALL
         .into_iter()
+        .filter(|b| binary || !b.is_binary())
         .filter_map(|b| builtins::fragment(b, program.arity))
-        .chain(builtins::fragments(program.arity))
+        .chain(builtins::fragments(program.arity, binary))
         .collect();
     // `"length"` is always interned: the property helpers compare a key against
     // it to resolve a string's or array's exotic `length`.
@@ -441,12 +497,18 @@ pub(super) fn collect_strings(program: &IrProgram) -> (StrOffsets, i32) {
     // `stack` key, a function object's materialized keys and every function's
     // `name`.
     let realm_strs = realm::strings()
-        .chain(builtins::strings())
+        .chain(builtins::strings(binary, bigints))
         .chain(convert::strings())
+        .chain(bigints.then(bigint::strings).into_iter().flatten())
+        .chain(bigints.then(bigint::op_strings).into_iter().flatten())
         .chain(dtoa::STRINGS)
         .chain(render::STRINGS)
         .chain([STACK_KEY, STACK_OVERFLOW_MSG, STACK_OVERFLOW_STACK])
-        .chain(FN_KEYS);
+        .chain(FN_KEYS)
+        .chain(builtins::gated_strings(
+            program_has_proxies(program),
+            program_has_reflect(program),
+        ));
     for text in realm_strs {
         strs.add(text);
     }
@@ -489,7 +551,17 @@ pub(super) fn collect_strings(program: &IrProgram) -> (StrOffsets, i32) {
         // Each blob is the block header, the 4-byte length, then the data:
         // `len` bytes, or `2 * len` for a two-byte string, padded to 8.
         let blob_len = STR_DATA_OFFSET + i32::try_from(str_data(&text).len()).unwrap_or(i32::MAX);
-        offsets.0.insert(text, next);
+        offsets.strs.insert(text, next);
+        next = next
+            .saturating_add(blob_len)
+            .saturating_add(BLOCK_ALIGN - 1)
+            & -BLOCK_ALIGN;
+    }
+    // The BigInt literals (DESIGN.md §6.10.1) follow, one static
+    // `TYPE_BIGINT` block per distinct value; `0n` is `abi::BIGINT_ZERO`.
+    for key in strs.bigints {
+        let blob_len = i32::try_from(bigint_block(&key).len()).unwrap_or(i32::MAX);
+        offsets.bigints.insert(key, next);
         next = next
             .saturating_add(blob_len)
             .saturating_add(BLOCK_ALIGN - 1)
@@ -498,10 +570,17 @@ pub(super) fn collect_strings(program: &IrProgram) -> (StrOffsets, i32) {
     (offsets, next)
 }
 
+/// The `(neg, limbs)` key of a static `BigInt` block (canonical form).
+pub(crate) type BigIntKey = (bool, Box<[u32]>);
+
 /// The compile-time offset of every static string block ([`collect_strings`]),
-/// keyed on the string's code units.
+/// keyed on the string's code units, and of every static `BigInt` literal block
+/// (the `BigIntOffsets` table of DESIGN.md §6.10.1), keyed on its value.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct StrOffsets(HashMap<JsStr, i32>);
+pub(crate) struct StrOffsets {
+    strs: HashMap<JsStr, i32>,
+    bigints: HashMap<BigIntKey, i32>,
+}
 
 impl StrOffsets {
     /// The block offset of the compiler-built string `text`.
@@ -515,7 +594,7 @@ impl StrOffsets {
 
     /// The block offset of the string `text`.
     pub(crate) fn get_str(&self, text: &JsStr) -> Option<&i32> {
-        let offset = self.0.get(text.as_units());
+        let offset = self.strs.get(text.as_units());
         if let Some(offset) = offset {
             shake::note_string(*offset);
         }
@@ -524,7 +603,21 @@ impl StrOffsets {
 
     fn peek_ref(&self, text: &str) -> Option<&i32> {
         let units: Vec<u16> = text.encode_utf16().collect();
-        self.0.get(units.as_slice())
+        self.strs.get(units.as_slice())
+    }
+
+    /// The jsval bits of the `BigInt` literal `(neg, limbs)`: the static
+    /// [`abi::BIGINT_ZERO`] for `0n`, else its literal block.
+    pub(crate) fn bigint_bits(&self, neg: bool, limbs: &[u32]) -> i64 {
+        let offset = if limbs.is_empty() {
+            abi::BIGINT_ZERO.cast_signed()
+        } else {
+            self.bigints
+                .get(&(neg, Box::from(limbs)))
+                .copied()
+                .unwrap_or(abi::BIGINT_ZERO.cast_signed())
+        };
+        HEAP_BITS | i64::from(offset)
     }
 
     /// [`Self::get`] without recording the lookup for [`shake`].
@@ -534,18 +627,21 @@ impl StrOffsets {
 
     /// The number of static strings.
     pub(crate) fn len(&self) -> usize {
-        self.0.len()
+        self.strs.len()
     }
 
     /// Every `(string, block offset)` pair, in no particular order.
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&JsStr, i32)> {
-        self.0.iter().map(|(text, offset)| (text, *offset))
+        self.strs.iter().map(|(text, offset)| (text, *offset))
     }
 }
 
 impl FromIterator<(JsStr, i32)> for StrOffsets {
     fn from_iter<I: IntoIterator<Item = (JsStr, i32)>>(entries: I) -> Self {
-        Self(entries.into_iter().collect())
+        Self {
+            strs: entries.into_iter().collect(),
+            bigints: HashMap::new(),
+        }
     }
 }
 
@@ -556,6 +652,8 @@ pub(super) struct Strs<'a> {
     seen: HashSet<JsStr>,
     /// The compiler-built strings already added, to skip re-encoding them.
     seen_str: HashSet<&'a str>,
+    /// The distinct nonzero `BigInt` literals, in first-appearance order.
+    bigints: Vec<BigIntKey>,
 }
 
 impl<'a> Strs<'a> {
@@ -563,6 +661,13 @@ impl<'a> Strs<'a> {
     fn add(&mut self, text: &'a str) {
         if self.seen_str.insert(text) {
             self.add_units(&JsStr::from(text));
+        }
+    }
+
+    /// Record the nonzero `BigInt` literal `(neg, limbs)` unless already seen.
+    fn add_bigint(&mut self, neg: bool, limbs: &[u32]) {
+        if !limbs.is_empty() && !self.bigints.iter().any(|(n, l)| *n == neg && **l == *limbs) {
+            self.bigints.push((neg, Box::from(limbs)));
         }
     }
 
@@ -659,6 +764,7 @@ pub(super) fn collect_node<'a>(node: &'a IrNode, strs: &mut Strs<'a>) {
         IrNode::Str(text) => {
             strs.add_units(text);
         }
+        IrNode::BigInt { neg, limbs } => strs.add_bigint(*neg, limbs),
         IrNode::Binary { lhs, rhs, .. } | IrNode::Logical { lhs, rhs, .. } => {
             collect_node(lhs, strs);
             collect_node(rhs, strs);
@@ -714,6 +820,9 @@ pub(super) fn collect_node<'a>(node: &'a IrNode, strs: &mut Strs<'a>) {
         }
         IrNode::StrLen(operand)
         | IrNode::Not(operand)
+        | IrNode::Negate(operand)
+        | IrNode::BitNot(operand)
+        | IrNode::NumericStep { arg: operand, .. }
         | IrNode::IsHole(operand)
         | IrNode::IsObject(operand)
         | IrNode::IsArray(operand)
@@ -1221,6 +1330,7 @@ pub(super) fn collect_node<'a>(node: &'a IrNode, strs: &mut Strs<'a>) {
         | IrNode::ExcValue
         | IrNode::ThisGlobal
         | IrNode::NewTargetGlobal
+        | IrNode::FunctionRealm(_)
         | IrNode::IsConstructCall(_)
         | IrNode::ArgCount(_)
         | IrNode::Hole
@@ -1301,7 +1411,9 @@ fn collect_entries<'a>(entries: &'a [(PropKey, IrNode)], strs: &mut Strs<'a>) {
 /// `Object.prototype.__proto__` pair, the `constructor` / `@@toStringTag`
 /// pairs of `%Iterator.prototype%`, which a program reaches only through
 /// `Iterator`, a prototype read or write, or `constructor`, the
-/// `Symbol.prototype.description` getter): it names them,
+/// `Symbol.prototype.description` getter, the `%ArrayBuffer.prototype%` and
+/// `%DataView.prototype%` and `%TypedArray.prototype%` getters, which a
+/// program reaches only through a binary-data constructor): it names them,
 /// or reads or writes a member under a key computed at run time. Then `__get` / `__set` must
 /// dispatch to getters and setters. (The builtins only read fixed keys:
 /// `length`, indices, `prototype`, `name`, `message`; `Object.assign` writes
@@ -1309,14 +1421,84 @@ fn collect_entries<'a>(entries: &'a [(PropKey, IrNode)], strs: &mut Strs<'a>) {
 /// well-known symbol reads go through `__symbol_get`, which calls a getter
 /// regardless — the realm's `get [@@species]` and `%Iterator.prototype%`'s
 /// `get [@@toStringTag]` are reached that way.)
+/// Whether `node` makes the global object a value of the program, which can
+/// then find any global by a run-time key (DESIGN.md §4.2): a top-level
+/// `this` or a `globalThis` read while `globalThis` is sealed (the intrinsic
+/// [`GlobalIntrinsic::Global`]), or a `globalThis` read once the global object
+/// is open (`globalThis[k]`, `const g = globalThis`, a top-level `this`
+/// anywhere: a global-object lookup, [`IrNode::GlobalGet`]). Strict code has
+/// no other path to the global object and no read of a global by a run-time
+/// name. Every compile-time gate that stubs a family whose constructor is a
+/// global must open on it.
+pub(super) fn holds_global(node: &IrNode) -> bool {
+    match node {
+        IrNode::Intrinsic(GlobalIntrinsic::Global) => true,
+        IrNode::GlobalGet { global, .. } => global.name == "globalThis",
+        _ => false,
+    }
+}
+
+/// Whether the program can create a proxy (DESIGN.md §6.11): it names
+/// `Proxy` as a global, a member or property key or a string literal, or it
+/// [`holds_global`] (which can find `Proxy` by a run-time key).
+fn program_has_proxies(program: &IrProgram) -> bool {
+    program_any(program, |n| match n {
+        IrNode::Str(s) => s == "Proxy",
+        IrNode::GlobalGet { global, .. } | IrNode::GlobalSet { global, .. }
+            if global.name == "Proxy" =>
+        {
+            true
+        }
+        n => holds_global(n),
+    })
+}
+
+/// The [`ProxyGate`] of `program` ([`program_has_proxies`]).
+fn proxy_gate(program: &IrProgram) -> ProxyGate {
+    if program_has_proxies(program) {
+        ProxyGate::Open
+    } else {
+        ProxyGate::Closed
+    }
+}
+
+/// The [`ReflectGate`] of `program` ([`program_has_reflect`]).
+fn reflect_gate(program: &IrProgram) -> ReflectGate {
+    if program_has_reflect(program) {
+        ReflectGate::Open
+    } else {
+        ReflectGate::Closed
+    }
+}
+
+/// Whether the program can hold `%Reflect%` (DESIGN.md §6.11): it names
+/// `Reflect` as a global, a member or property key or a string literal, or
+/// it [`holds_global`] (which can find `Reflect` by a run-time key).
+fn program_has_reflect(program: &IrProgram) -> bool {
+    program_any(program, |n| match n {
+        IrNode::Str(s) => s == "Reflect",
+        IrNode::GlobalGet { global, .. } | IrNode::GlobalSet { global, .. }
+            if global.name == "Reflect" =>
+        {
+            true
+        }
+        n => holds_global(n),
+    })
+}
+
 fn program_has_accessors(program: &IrProgram) -> bool {
     let computed = |key: &IrNode| !matches!(key, IrNode::Str(_) | IrNode::Num(_));
     program_any(program, |n| match n {
         IrNode::MakeAccessor { .. }
         | IrNode::SizeRead { .. }
-        | IrNode::Intrinsic(GlobalIntrinsic::Ctor(BuiltinCtor::Iterator)) => true,
+        | IrNode::Intrinsic(GlobalIntrinsic::Ctor(
+            BuiltinCtor::Iterator
+            | BuiltinCtor::ArrayBuffer
+            | BuiltinCtor::DataView
+            | BuiltinCtor::Typed(_),
+        )) => true,
         IrNode::GlobalGet { global, .. } | IrNode::GlobalSet { global, .. } => {
-            global.name == "Iterator"
+            global.name == "Iterator" || BINARY_NAMES.contains(&global.name.as_str())
         }
         IrNode::Str(s) => [
             "caller",
@@ -1336,6 +1518,7 @@ fn program_has_accessors(program: &IrProgram) -> bool {
             "description",
         ]
         .iter()
+        .chain(&BINARY_NAMES)
         .any(|name| s == name),
         IrNode::Index { index: key, .. }
         | IrNode::IndexSet { index: key, .. }
@@ -1344,6 +1527,89 @@ fn program_has_accessors(program: &IrProgram) -> bool {
         | IrNode::SuperSet { key, .. }
         | IrNode::MethodCallUser { key, .. } => computed(key),
         _ => false,
+    })
+}
+
+/// The globals of the binary-data constructors (DESIGN.md §6.4).
+const BINARY_NAMES: [&str; 14] = [
+    "ArrayBuffer",
+    "DataView",
+    "Int8Array",
+    "Uint8Array",
+    "Uint8ClampedArray",
+    "Int16Array",
+    "Uint16Array",
+    "Int32Array",
+    "Uint32Array",
+    "Float16Array",
+    "Float32Array",
+    "Float64Array",
+    "BigInt64Array",
+    "BigUint64Array",
+];
+
+/// Whether `program` can reach binary data (DESIGN.md §6.4): it names a
+/// binary-data constructor (the intrinsic, a global reference, or a string
+/// such as a static `globalThis.ArrayBuffer` key), or holds the global
+/// object ([`holds_global`]), which could reach one by a computed
+/// name. Then the collector and the renderer carry their binary-data arms.
+pub(super) fn program_has_binary(program: &IrProgram) -> bool {
+    program_any(program, |n| match n {
+        _ if holds_global(n) => true,
+        IrNode::Intrinsic(GlobalIntrinsic::Ctor(
+            BuiltinCtor::ArrayBuffer | BuiltinCtor::DataView | BuiltinCtor::Typed(_),
+        )) => true,
+        IrNode::GlobalGet { global, .. } | IrNode::GlobalSet { global, .. } => {
+            BINARY_NAMES.contains(&global.name.as_str())
+        }
+        IrNode::Str(s) => BINARY_NAMES.iter().any(|name| s == name),
+        _ => false,
+    })
+}
+
+/// The names through which a program can obtain a `BigInt` without a
+/// literal (DESIGN.md §6.10.9): the `BigInt` global, the `BigInt` typed
+/// arrays and the `DataView` `BigInt` accessors, and `DataView` itself (its
+/// prototype, reached by reflection, holds those accessors).
+const BIGINT_NAMES: [&str; 8] = [
+    "BigInt",
+    "BigInt64Array",
+    "BigUint64Array",
+    "getBigInt64",
+    "getBigUint64",
+    "setBigInt64",
+    "setBigUint64",
+    "DataView",
+];
+
+/// The [`BigIntGate`] of `program` ([`program_has_bigint`]).
+fn bigint_gate(program: &IrProgram) -> BigIntGate {
+    if program_has_bigint(program) {
+        BigIntGate::Open
+    } else {
+        BigIntGate::Closed
+    }
+}
+
+/// Whether `program` can produce a `BigInt` (DESIGN.md §6.10.9): it has a
+/// `BigInt` literal, names a [`BIGINT_NAMES`] source (the intrinsic, a global
+/// reference, or a string such as a static member key), or it
+/// [`holds_global`] (which can find `BigInt` by a run-time key). When not,
+/// the numeric operators emit their Number-only code.
+pub(super) fn program_has_bigint(program: &IrProgram) -> bool {
+    program_any(program, |n| match n {
+        IrNode::BigInt { .. }
+        | IrNode::Intrinsic(GlobalIntrinsic::Ctor(BuiltinCtor::BigInt | BuiltinCtor::DataView)) => {
+            true
+        }
+        IrNode::Intrinsic(GlobalIntrinsic::Ctor(BuiltinCtor::Typed(kind))) => kind.is_bigint(),
+        IrNode::GlobalGet { global, .. } | IrNode::GlobalSet { global, .. }
+            if BIGINT_NAMES.contains(&global.name.as_str()) =>
+        {
+            true
+        }
+        IrNode::Str(s) => BIGINT_NAMES.iter().any(|name| s == name),
+        n => holds_global(n),
     })
 }
 

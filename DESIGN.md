@@ -256,15 +256,16 @@ reinterpret directly. Consequently NaN tests compare bits directly, and a
 computed NaN can never alias a boolean, `null`, `undefined`, or pointer.
 
 **`typeof`.** `typeof` yields an interned heap string: the type index
-(`number`, `boolean`, `undefined`, `object`, `string`, `function`, `symbol`
-— `abi::TYPEOF_STRINGS`) selects the data-segment offset of the matching word,
+(`number`, `boolean`, `undefined`, `object`, `string`, `function`, `symbol`,
+`bigint` — `abi::TYPEOF_STRINGS`) selects the data-segment offset of the matching word,
 so `typeof x === "number"`, concatenation, and `.length` all go through
 ordinary string machinery. `TYPE_FUNCTION` blocks report `"function"`, strings
-`"string"`, `TYPE_SYMBOL` blocks `"symbol"`, every other heap kind `"object"`. `typeof` of an unresolvable
+`"string"`, `TYPE_SYMBOL` blocks `"symbol"`, `TYPE_BIGINT` blocks `"bigint"`
+(§6.10), every other heap kind `"object"`. `typeof` of an unresolvable
 global name is `"undefined"` and never throws.
 
-**Truthiness.** Falsy is exactly `false`, `null`, `undefined`, `±0`, `NaN`, and
-the empty string; every other value — including `[]`, `{}`, wrapper objects, and
+**Truthiness.** Falsy is exactly `false`, `null`, `undefined`, `±0`, `NaN`,
+`0n`, and the empty string; every other value — including `[]`, `{}`, wrapper objects, and
 every function — is truthy.
 
 ### 4.2 Module layout
@@ -316,15 +317,69 @@ conversion of a run-time value to a property key. Kept, to a fixpoint: `main`,
 the user functions, the settlers and `_start`; every function a kept body
 calls; every builtin or callable intrinsic a kept body names; every builtin
 installed in the realm (§6.4) under a string key a kept body looks up, under
-a symbol key, as an accessor half, or under no key at all; and the prototype
-chain of every kept intrinsic. The module is left whole when user code
+a symbol key, as an accessor half, or under no key at all (none of which
+counts for a binary-data builtin or entry in a program that cannot reach
+binary data, §6.4); and the prototype chain of every kept intrinsic. The module is left whole when user code
 converts a value that is not a literal or a plain numeric expression to a
 property key (`o[k]`, a computed key, `k in o`, `delete o[k]`), or when a
-kept runtime body returns or redefines a property its caller picks by a
-run-time key (`shake::note_runtime_key`: `Object.getOwnPropertyDescriptor(s)`,
+kept body returns or redefines a property its caller picks by a run-time
+key (`shake::note_runtime_key`: `Object.getOwnPropertyDescriptor(s)`,
 `__lookupGetter__` / `__lookupSetter__`, `Object.defineProperty`,
-`defineProperties` and `create`, and `JSON.stringify` for its property
-list): either can reach a builtin by a name no body mentions. `console.log('hi')` is 432 KB shaken and 890 KB whole. The data
+`defineProperties` and `create`, `JSON.stringify` for its property list,
+and the `Reflect` functions of §6.11), or, while the program can hold a
+proxy, reads the values under the own-key list of an object that may be one
+and hands them to user code (`shake::note_listed_values`: `Object.values` /
+`entries`, `Object.assign`, `CopyDataProperties`, `JSON.parse`'s reviver
+walk): either can reach a builtin by a name no body mentions. (An ordinary
+object lists only enumerable keys and no builtin is enumerable unless a
+`defineProperty` above made it so; a proxy's `ownKeys` and
+`getOwnPropertyDescriptor` traps can list any key of its target as
+enumerable, and the `[[Get]]` then forwards to the target. The proxy
+helpers themselves — `__own_prop`, `__proxy_own_keys`, the invariant
+checks — hand descriptors and key lists only to these bodies, to
+attribute-only checks, or to `__own_desc`, whose callers record their own
+use.) The realm match
+is by key text alone, whatever object the key is looked up on: the
+renderer's `"constructor"` lookup (always kept with `_start`) keeps every
+constructor, the `Map` constructor's `"set"` keeps every builtin named `set`,
+a proxy helper's trap-name lookup keeps `Object.getOwnPropertyDescriptor`
+and `Object.defineProperty`. So such a use counts only when the program can
+call the builtin with a key of its choosing (`shake::unnamed`): a builtin
+installed under a string key (not a callable intrinsic) counts only when a
+kept body references it (method block, table slot, call) or the program's
+own code looks up one of its keys — except as the callee `o.m` of a call
+`o.m(a, key, ..)` with `m` one of `get`, `getOwnPropertyDescriptor`,
+`defineProperty` and a constant `key` (a literal, a plain numeric
+expression: `shake::constant_key_callee`), so `Reflect.get(o, 'x')` and
+`Object.getOwnPropertyDescriptor(o, 'x')` shake like `o.x`. The exemption
+covers every lookup of `m` the call makes, whatever its lowering: the
+ordinary method call's callee read and nullish guard, and, since `get` has
+a `Map` fast path, the guarded builtin call's interned key and its early
+callee read (`ProtoMethod::constant_key`: codegen then leaves the receiver
+for that read to nullish-guard, with a literal key only). Otherwise the
+builtin runs only if a runtime body reads it off its home object handed over
+by the program (`new Proxy(t, Reflect)`, `new Proxy(t, Object)`) and calls
+it with keys that body chose: the program's own recorded keys, or the keys
+of an own-key list, whose values reach user code only through a
+`note_listed_values` body; a descriptor it returns reaches only
+attribute checks or `__own_desc`. A compile-time gate that stubs a family
+reachable through a global must open whenever the program holds the global
+object (`sections.rs::holds_global`: the `Global` intrinsic, or a `GlobalGet`
+of `globalThis`, the form an open global object lowers it to), since a
+computed key on it reaches any global; strict code has no other path to the
+global object and no read of a global by a run-time name. A family the
+program cannot reach still emits `unreachable` stubs that record no use
+(`builtins::gated_off`: `Proxy` under the proxy gate, `Reflect` under the `Reflect` gate, the
+binary-data builtins and `__render_binary` / `__ta_canonical` under
+`has_binary`, §6.4, the `BigInt` builtins and every `Big` kernel under
+`bigints`, §6.10.9), and the static strings only such stubs would look up
+are not interned (`builtins::gated_strings`, `builtins::strings(binary,
+bigints)`). Breaking
+the rule is what made every program the full runtime after the `Reflect`
+merge (`Reflect.set` reached via `"constructor"` → `Map` → `"set"`), and
+every proxy program after it (`__own_prop`, `__proxy_own_keys`).
+`console.log('hi')` was 432 KB shaken and 890 KB whole
+at the phase-4 close. The data
 segments are not shaken. `CompileOptions::full_runtime` turns the shake off.
 
 **Table.** A funcref table of exactly `n + 2 + 366` entries (min = max), filled
@@ -389,8 +444,11 @@ None is exported.
 unhandled rejection (`__first_unhandled()`, the oldest by creation `seq`)
 is reported as `Uncaught (in promise) <value>` the same way. On a clean finish, a module compiled with `CompileOptions::print_completion`
 renders the completion value as one line on fd 1 (`jsc -p`, §9); the default
-emit discards it. Finally `_start` flushes a line left unfinished on fd 1 by a
-throwing `console.log` argument, and returns (exit code `0`).
+emit discards it. Finally `_start` flushes a line left unfinished on fd 1 and
+returns (exit code `0`). Every `console.log` argument is evaluated before
+anything is printed, so a throwing argument never leaves a partial line; the
+flush is for a line the renderer itself cut short (the out-of-memory
+`RangeError`, or the depth `RangeError` while streaming the arguments).
 
 **Shadow stack.** `[0, abi::SHADOW_STACK_SIZE)` (1 MiB, 16 pages) holds the
 shadow stack, growing down from its end (§5.7). Its body is `[8, SS_SIZE)`:
@@ -508,7 +566,8 @@ slots at block offsets ≡ 0 (mod 8) are naturally aligned. Multi-byte fields ar
 
 The **object family** — `TYPE_ARRAY`, `TYPE_OBJECT`, `TYPE_FUNCTION`,
 `TYPE_MAP`, `TYPE_SET`, `TYPE_PROMISE`, `TYPE_GENERATOR`, `TYPE_DATE`,
-`TYPE_WEAKMAP`, `TYPE_WEAKSET`, `TYPE_WEAKREF`, `TYPE_FINREG` — shares
+`TYPE_WEAKMAP`, `TYPE_WEAKSET`, `TYPE_WEAKREF`, `TYPE_FINREG`,
+`TYPE_ARRAYBUFFER`, `TYPE_TYPEDARRAY`, `TYPE_DATAVIEW` — shares
 a 16-byte prefix (`OBJ_PREFIX_SIZE = 16`):
 
 | offset | size | field |
@@ -530,7 +589,18 @@ cleared; only on a `DICTIONARY` array). Functions additionally: `2` `ASYNC`,
 Arrays additionally: `4` `SPARSE`, `8` `JOINING` (set while `join` runs, so a
 cyclic element joins as `""`), `16` `LENGTH_READONLY` (`length` is
 non-writable; only on a `DICTIONARY` array), `32` `DICTIONARY` (§5.4). None of
-the array bits is ever cleared (except `JOINING`).
+the array bits is ever cleared (except `JOINING`, and `SPARSE` on a
+non-dictionary array whose store covers `length` again).
+Binary data (§5.2): an `ArrayBuffer` additionally `2` `AB_FLAG_RESIZABLE`,
+`4` `AB_FLAG_DETACHED` (bit `8` is kept free for an immutable buffer, which
+is not implemented); a typed array `2` `TA_FLAG_LENGTH_TRACKING`
+(`[[ArrayLength]]` is `auto`), `4` `TA_FLAG_RESIZABLE_BUFFER` (the buffer was
+resizable at construction, so `IsTypedArrayFixedLength` is false; never
+cleared, as a buffer's resizability never changes); a `DataView` `2`
+`DV_FLAG_LENGTH_TRACKING`, `4` `DV_FLAG_RESIZABLE_BUFFER`.
+Proxies (`TYPE_PROXY`, phase 5b, §6.11) keep the prefix shape but
+are not in the object family; their flags reuse `CONSTRUCTOR` (`8`) and
+`SELF_ALLOC` (`32`), and header byte 3 holds `1` `PROXY_CLASS_CALLABLE`.
 
 ### 5.2 Block layouts
 
@@ -554,8 +624,13 @@ the array bits is ever cleared (except `JOINING`).
 | `16` `TYPE_WEAKSET` | `WeakSet` | same as `TYPE_WEAKMAP`; the store holds keys alone | 32 | `object` |
 | `17` `TYPE_WEAKREF` | `WeakRef` | prefix, `weak_next: u32 @16`, pad, `target: i64 @24` (weak; `undefined` once collected) | 32 | `object` |
 | `18` `TYPE_FINREG` | `FinalizationRegistry` | prefix, `weak_next: u32 @16`, `cells: u32 @20` → weak `TYPE_ELEMS` of `(target, held, token)` triples, `cleanup: i64 @24`, `flags: u32 @32` (`1` `FINREG_FLAG_JOB_QUEUED`), `job_next: u32 @36` (the `$__fin_jobs` link) | 40 | `object` |
-| `19` `TYPE_RAW` | internal raw buffer | header, `len: u32 @4`, `len` bytes from `@8`, no references (the grown intern table, `Math.sumPrecise` accumulator) | 8 + `len` | — |
+| `19` `TYPE_RAW` | internal raw buffer | header, `len: u32 @4`, `len` bytes from `@8`, no references (the grown intern table, `Math.sumPrecise` accumulator, an `ArrayBuffer`'s bytes) | 8 + `len` | — |
+| `20` `TYPE_PROXY` | Proxy exotic object (phase 5b, §6.11) | header (flags `8` `CONSTRUCTOR`, `32` `SELF_ALLOC`; byte 3 `1` `PROXY_CLASS_CALLABLE`), `props: u32 @4` (private entries only), `proto: i64 @8` (always `null`), `func_idx: u32 @16` (the `ProxyCall` slot when callable), reserved `u32 @20`, `env: i64 @24` (itself when callable), `target: i64 @32`, `handler: i64 @40` (both `null` once revoked) | 48 | `function` when callable, else `object` |
 | `14` `TYPE_SYMBOL` | Symbol primitive | header (flags: `4` `SYMBOL_FLAG_REGISTERED`, `8` `SYMBOL_FLAG_PRIVATE` (a private name, §7.6, phase 5a); bits `1`/`2` always clear), reserved `u32 @4` = 0, `description: i64 @8` (string or `undefined`) | 16 | `symbol` |
+| `21` `TYPE_BIGINT` | BigInt primitive (§6.10) | header (flags: `1` `BIGINT_FLAG_NEG`), `len: u32 @4` (limb count), `u32` limbs × `len` @8, little-endian, canonical | `8 + 4·len`, rounded | `bigint` |
+| `24` `TYPE_ARRAYBUFFER` | `ArrayBuffer` (`abi::AB_*`) | prefix, `data: u32 @16` → the `TYPE_RAW` byte block (`0` when detached or when no byte was ever needed), `byte_length: u32 @20` (`0` when detached), `max_byte_length: u32 @24` (equals `byte_length` for a fixed-length buffer, `0` when detached), reserved `u32 @28` | 32 | `object` |
+| `25` `TYPE_TYPEDARRAY` | typed array of any concrete kind (`abi::TA_*`) | prefix, `buffer: u32 @16` → the `TYPE_ARRAYBUFFER` block (never `0`), `kind: u8 @20` (the element kind, §6.2), `shift: u8 @21` (`log2` of the element size, cached from `kind`), reserved `u16 @22`, `byte_offset: u32 @24`, `array_length: u32 @28` (kept `0` when length-tracking) | 32 | `object` |
+| `26` `TYPE_DATAVIEW` | `DataView` (`abi::DV_*`) | prefix, `buffer: u32 @16` → the `TYPE_ARRAYBUFFER` block, `byte_offset: u32 @20`, `byte_length: u32 @24` (ignored when length-tracking), reserved `u32 @28` | 32 | `object` |
 
 **`TYPE_OBJECT` classes** (header byte 3): `0` `CLASS_ORDINARY`, `1`
 `CLASS_ERROR` (an Error instance: its kind is its prototype, §7.7), `2`
@@ -578,7 +653,9 @@ holds the generator state `0` suspended-start, `1` suspended-yield, `2`
 running, `3` completed; the underlying iterator at `32`, its `next` at
 `40`, the counter or remaining limit (`f64`) at `48`, the callback at `56`,
 a `flatMap`'s inner iterator at `64` (`undefined` while none is open) and
-its `next` at `72`); no host reads the payload).
+its `next` at `72`); no host reads the payload), `9` `CLASS_BIGINT` (a BigInt
+wrapper, created only by `ToObject`, `[[BigIntData]]` at
+`WRAPPER_VALUE_OFFSET`).
 
 Notes per kind:
 
@@ -647,13 +724,39 @@ Notes per kind:
 - **Accessor** blocks are the value of an `ACCESSOR` property-table entry; they
   are consumed by `__get`/`__set` and never observed as values (the renderer
   prints `[Getter]`, `[Setter]`, `[Getter/Setter]`).
+- **Binary data.** Type bytes `22` / `23` are spare. An `ArrayBuffer`'s bytes
+  live in a `TYPE_RAW` block (no dedicated leaf kind, so no new collector or
+  renderer arm) whose `len` is the block's byte capacity, exactly the size
+  requested from `__ab_alloc` (§6.2). The data at `block + 8` is 8-byte
+  aligned, and a typed array's `byteOffset` is a multiple of its element
+  size, so every typed-array element access is naturally aligned; a
+  `DataView` takes any byte offset, and the shared element accessors use
+  `align = 0` throughout (a hint in wasm, correct on every host). Every
+  allocator block comes back zeroed (§5.6), so a fresh buffer needs no
+  `memory.fill`; bytes that leave the live range (a shrinking `resize` or
+  `transfer`) are zeroed at once, so a later growth inside the same capacity
+  reads zeros. `abi::BYTE_LENGTH_MAX = 2^29` (512 MiB, the whole memory cap
+  `MEMORY_MAX_PAGES`, §5.6) bounds every byte length and offset, so they fit
+  a `u32` with room for `offset + length`, and every valid typed-array index
+  is below `2^29` (always a canonical array index, §6.3). A resizable buffer
+  is not allocated at `maxByteLength`: its block holds the current length
+  and growth reallocates (§7.9). Views never cache a data address (they
+  always load `buffer.data`), so a moved block is invisible to them. A typed
+  array's `[[ByteLength]]` is not stored: it is `array_length << shift`, or
+  derived from the buffer when length-tracking. `[[ContentType]]` is
+  `BigInt` exactly for kinds `10` / `11`.
 
 **Initial prototypes.** Ordinary objects are created with
 `%Object.prototype%`, functions with `%Function.prototype%`, arrays, Map, Set,
 promises and dates with their realm prototype, generator and async generator
 objects with their function's `prototype` (`%GeneratorPrototype%` /
 `%AsyncGeneratorPrototype%` when that is not an object), class instances with
-`C.prototype`, wrappers with `%Boolean/Number/String.prototype%`.
+`C.prototype`, wrappers with `%Boolean/Number/String.prototype%`;
+`ArrayBuffer`s, typed arrays and `DataView`s with `%ArrayBuffer.prototype%`,
+their kind's `%Int8Array.prototype%` .. `%BigUint64Array.prototype%`
+(each inheriting `%TypedArray.prototype%`) and `%DataView.prototype%`, or
+`GetPrototypeFromConstructor`'s result for a subclass or any other
+`new.target` (the constructors are `SELF_ALLOC`, §5.5).
 
 ### 5.3 Property tables and interning
 
@@ -763,8 +866,8 @@ aliases, captured bindings, and member receivers all observe `push`.
   a default-attribute element, store through `__array_define` /
   `__sparse_define` (the same element paths without `__proto_set`).
 - **Growth.** `__array_reserve(base, need)` (behind `push` and every bulk
-  append) grows the store to `max(need, 4, 2·cap)` slots and copies the `len`
-  live ones. A store
+  append) grows the store to `max(need, 4, 2·cap)` slots and copies the
+  `min(len, cap)` live ones. A store
   `a[i] = v` with `i ≥ len` stays dense while `i < len + 1024` (`DENSE_GAP`;
   store capacity `max(4, 2·cap, i + 1)`, gap filled with holes,
   `len = i + 1`). The bound is a gap, not a multiple of the capacity: each
@@ -772,11 +875,24 @@ aliases, captured bindings, and member receivers all observe `push`.
   (`x[2^k - 2]`) go sparse instead of doubling the store until memory runs
   out.
 - **Sparse arrays.** A larger gap (a store or a `length` growth to
-  `i ≥ len + 1024`) sets `SPARSE` (never cleared): the store is
-  kept for indices `< cap`, and every element at or past `cap` is an
-  array-index key in the handle's own property table. `length` may then exceed
-  the store; every element operation on a sparse array goes through
-  `__sparse_get` / `__sparse_set`.
+  `i ≥ len + 1024`) sets `SPARSE`: the store is
+  kept for indices `< cap` (holes past `length`), and every element at or past
+  `cap` is an array-index key in the handle's own property table. `length` may
+  then exceed the store — a pure `length` growth leaves the written prefix in
+  the store and the tail as implicit holes, with no table key; every element
+  operation on a sparse array goes through `__sparse_get` / `__sparse_set`.
+- **Re-densify.** Outside dictionary mode a sparse store at `i == cap` (the
+  first index past the store, `0` without one; `__sparse_set` /
+  `__sparse_define`, so also `push`) grows the store instead of adding a table
+  key: `__array_reserve(o, i + 1)`, the new slots become holes, every
+  array-index table key in `cap..cap'` moves into its slot (outside dictionary
+  mode an index key is a default data property), then element `i` is stored
+  (an absent one first offered to `__proto_set`). Once the store covers
+  `length` (`cap' ≥ length`) no index key is left in the table and `SPARSE` is
+  cleared, as it is when a `length` shrink leaves `length ≤ cap`. So
+  `a.length = 10000; a.fill(7)` and a push loop after a far write stay linear
+  (the store doubles), while a store elsewhere past `cap` (a fill from the
+  end) still adds table keys.
 - **Dictionary mode.** Before an element takes non-default attributes
   (`defineProperty` with `writable`/`enumerable`/`configurable` false or an
   accessor), before the array becomes non-extensible (`preventExtensions` /
@@ -798,11 +914,14 @@ aliases, captured bindings, and member receivers all observe `push`.
 - **`length`** is an own, non-enumerable, non-configurable exotic property,
   writable unless `LENGTH_READONLY`. Writes go through `__array_set_length`
   (`ArraySetLength`): a read-only `length` throws `Cannot assign to read only
-  property 'length'`; `ToUint32(v)` must equal `ToNumber(v)`, else
-  `RangeError: Invalid array length`; shrinking turns `n..len` into holes
+  property 'length'` before any conversion; `ToUint32(v)` must equal
+  `ToNumber(v)` (two conversions of a non-number), else
+  `RangeError: Invalid array length`; a `length` a conversion made read-only
+  then throws the same `TypeError`; shrinking turns `n..len` into holes
   (keeping the store) and drops a sparse array's index keys `≥ n`, stopping at
   the highest non-configurable element `k ≥ n` (then `length = k + 1` and
-  `Cannot delete property 'k'` is thrown); growing fills holes densely within
+  `Cannot delete property 'k'` is thrown; a non-dictionary sparse array whose
+  new `length ≤ cap` is dense again); growing fills holes densely within
   the dense bound, else makes the array sparse without allocating the gap.
   `defineProperty(a, "length", d)` first converts a `value` (`ToUint32` and
   `ToNumber`, two conversions; an abrupt one propagates and a mismatch is the
@@ -842,7 +961,8 @@ in the data segment (§4.2), so it has one identity for the whole run.
   (callable only with the construct marker; its `prototype` is installed by
   the class definition). `SELF_ALLOC` marks a derived class and the builtin
   constructors that allocate their own object from `new.target` (Array, the
-  Error family, Map, Set, Promise, Date).
+  Error family, Map, Set, Promise, Date, the weak collections, the binary-data
+  constructors, and the `String` / `Number` / `Boolean` wrappers).
 - **No own `caller` / `arguments`.** Every function is strict; both names
   resolve to the `%ThrowTypeError%` accessors on `%Function.prototype%`.
 - **Bound functions.** `Function.prototype.bind` allocates a `BOUND`
@@ -1034,11 +1154,11 @@ and never nests (`$__gc_busy`).
 
   | type | references traced (offsets from the base) |
   |---|---|
-  | `0` `TYPE_STRING`, `19` `TYPE_RAW`, `0xFF` `TYPE_FREE` | none (leaves) |
-  | object family (`1`–`3`, `6`–`10`, `15`–`18`) | prefix: raw `props @4`, jsval `proto @8`; then per kind below |
+  | `0` `TYPE_STRING`, `19` `TYPE_RAW`, `21` `TYPE_BIGINT`, `0xFF` `TYPE_FREE` | none (leaves) |
+  | object family (`1`–`3`, `6`–`10`, `15`–`18`, `24`–`26`) | prefix: raw `props @4`, jsval `proto @8`; then per kind below |
   | `1` `TYPE_ARRAY` | raw `elems @20` |
   | `2` `TYPE_OBJECT` classes `0` ordinary, `1` error, `2` arguments, `6` global | prefix only (an inline table is reached through `props`) |
-  | `2` classes `3` / `4` / `5` / `7` wrappers | jsval `@16` |
+  | `2` classes `3` / `4` / `5` / `7` / `9` wrappers | jsval `@16` |
   | `2` class `8` iterators | jsval `@16`; kinds `>= 16` (the `Iterator.from` wrapper `16`, the lazy helpers `17..=21`, the async-from-sync iterator `32`) also jsvals `@32`, `@40`; helpers also `@56`, `@64`, `@72` (`@24`, `@28` and a helper's `f64 @48` are not references) |
   | `3` `TYPE_FUNCTION` | jsval `env @24` (a bound function's `[target, boundThis, ...args]` array, a settler's resolving record) |
   | `4` `TYPE_ENV` | jsval slots `@8 + 8k`, `k < count @4`: closure envs, generator frames, async-generator request records, promise reaction / job / thenable-job records, resolving-function records, `Array.fromAsync` state |
@@ -1051,10 +1171,16 @@ and never nests (`$__gc_busy`).
   | `12` `TYPE_PROPS` | entries `k < count @4` at `16 + 16k`: raw key `@+0` (`0` = tombstone), jsval value `@+8` |
   | `13` `TYPE_ELEMS` | jsval slots `@8 + 8i` for every `i < cap @4` (not `len`, so a stale slot can only retain); a store flagged `ELEMS_FLAG_WEAK` is marked but none of its slots is traced |
   | `14` `TYPE_SYMBOL` | jsval `description @8` |
+  | `20` `TYPE_PROXY` (phase 5b, §6.11) | raw `props @4`, jsvals `proto @8`, `env @24`, `target @32`, `handler @40` |
   | `15` `TYPE_WEAKMAP`, `16` `TYPE_WEAKSET` | raw `entries @20` (the weak store: marked, not traced); the handle is linked into `$__gc_weak` through `weak_next` unless already linked this cycle |
   | `17` `TYPE_WEAKREF` | nothing past the prefix (`target @24` is weak); linked into `$__gc_weak_refs` |
   | `18` `TYPE_FINREG` | jsval `cleanup @24`, raw `cells @20` (the weak store: marked, not traced) and each cell's `held` value (slot `3i + 1`; targets and tokens are weak); linked into `$__gc_weak_regs` |
+  | `24` `TYPE_ARRAYBUFFER` | raw `data @16` (a `TYPE_RAW` leaf: marked, nothing inside traced) |
+  | `25` `TYPE_TYPEDARRAY`, `26` `TYPE_DATAVIEW` | raw `buffer @16` |
 
+  A view keeps its buffer alive and a buffer its byte block; nothing points
+  back, and binary data has no weak edges and no finalization. The binary
+  arms are emitted only in a program that can reach binary data (§6.4).
   Partially initialized blocks are safe to trace: every unwritten field is
   `0`.
 - **Mark stack.** `u32` bases, starting on the static 4 KiB stack at
@@ -1128,6 +1254,7 @@ function-index order:
 | number to string (§6.5) | `__umul128`, `__ryu_pow5`, `__ryu_mul_shift`, `__ryu_mp5`, `__ryu_d2d(bits)` (Ryu shortest digits), `__scratch_str(ptr, len)`, `__num_to_str(bits)` (`Number::toString`), `__prim_str(v)` (`ToString` of a primitive), `__msg_str(v)` (the text of any value in an error message), `__dec_expand(bits)` (the exact decimal expansion), `__num_format(bits, mode, f)` (`toFixed` / `toExponential` / `toPrecision`), `__num_radix(bits, radix)` |
 | string to number (§6.5) | `__num_unit`, `__str_ws`, `__dec_parse(data, start, end)`, `__dec_slow`, `__dec_round`, `__dec_left`, `__dec_right`, `__digit_span`, `__radix_pow2`, `__radix_fold`, `__string_to_number(s)`, `__to_number_prim(v)`, `__parse_float(v)`, `__parse_int(v, radix)` |
 | clock, random | `__now()`, `__random()` (§6.5) |
+| BigInt (§6.10) | `__bigint_new(len, neg)`, `__bigint_trim(p)`, `__bigint_eq(a, b)`, `__bigint_cmp_mag(a, b)`, `__bigint_cmp(a, b)`, `__bigint_cmp_num(a, x)`, `__bigint_hash(p)`, `__bigint_to_string(v, radix)`, `__string_to_bigint(s)`, `__bigint_to_f64(p)`, `__bigint_from_f64(x)`, `__to_numeric(v)`, `__to_bigint(v)`, `__bigint_loose_eq(a, b)`, `__number_value(v)`, `__bigint_as_n(bits, v, signed)`, `__bigint_to_i64(p)`, `__bigint_from_i64(v, signed)`, `__bigint_add(a, b)`, `__bigint_sub(a, b)`, `__bigint_mul(a, b)`, `__bigint_divmod(a, b, want_rem)`, `__bigint_pow(a, b)`, `__bigint_neg(a)`, `__bigint_mag_step(p, inc, neg)`, `__bigint_add_small(v, d)`, `__bigint_not(a)`, `__bigint_bitop(a, b, op)`, `__bigint_shift(a, n, right)`, `__numeric_op(a, b, op)`, `__numeric_unary(v, op)` (the last group, after the binary-data helpers) |
 | misc | `__gen_to_array(gen)`, `__nullish_throw(recv, key, set)`, `__prop_throw(recv, key, mode)`, `__box_f64(x)`, `__to_number(v)` |
 | trampolines | `__invoke1(fn, arg)` (the promise jobs' callback trampoline), `__async_step(gen, sent)` (the `async` driver's step trampoline), the two `new Promise` settlers |
 | constructors | `new_string(len, two_byte)`, `__new_array(len)` |
@@ -1138,12 +1265,14 @@ function-index order:
 | promises (§6.7) | the self-resolution `TypeError` constructor `() -> i64` that `__promise_settle` rejects with |
 | well-known symbols | `__symbol_get(v, sym)` — `Get(v, sym)`, looking only in the tables on `v`'s chain that have `HAS_SYMBOL_KEYS` (`undefined` when none does; the well-known symbol consult sites, §6.4); an accessor hit always calls its getter, even in a program compiled without the accessor dispatch of `__get`, since builtins alone read the realm's `get [@@species]` and `%Iterator.prototype%`'s `get [@@toStringTag]` |
 | `super` references (§6.3) | `__super_get(home, key, recv)`, `__super_set(home, key, v, recv)` |
+| proxies (§6.11, phase 5b), appended after the collector's | `__proxy_trap(p, name)`, `__proxy_get_proto`, `__proxy_set_proto`, `__proxy_is_extensible`, `__proxy_prevent_ext`, `__proxy_own_prop`, `__proxy_define_own`, `__proxy_has`, `__proxy_get`, `__proxy_set`, `__proxy_delete`, `__proxy_own_keys`; the generic `__get_proto(v)`, `__own_prop(obj, key, list)`, `__desc_compatible(ext, d, cur)`, `__is_array(v)`, `__set_bool(target, key, v, recv)` |
 | private names (§7.6) | `__private_find(o, key)`, `__private_add(o, key, v, attrs, name)`, `__private_get(o, key, name)`, `__private_set(o, key, v, name)`, `__private_brand(o, v, brand, name, mode)`, `__private_in(o, brand, name)` |
 | output (§6.9) | `__out_reserve(need)`, `__path_reserve(need)`, `__refs_reserve(need)`, `__out_byte(b)`, `__out_cp(cp)`, `__out_str(s)`, `__out_uint(n)`, `__out_flush(fd)`, `__report(fd, prefix, v)` |
 | renderer (§6.9) | `__render_top(v)`, `__render(v, depth)`, `__render_heap(p, depth)`, `__render_array(p, depth)`, `__render_object(p, depth)`, `__render_function(p, depth)`, `__render_props(..)`, `__render_entry(e, quote, first, open, depth)`, `__render_key(key, quote)`, `__render_lookup(o, key)`, `__heap_object(v)`, `__str_of(v)`, `__fn_name(v)`, `__date_text(v)` |
 | entry | `_start` (§4.2) |
 | promise engine (§6.7), after the Unicode and libm helpers | `__promise_new(proto)`, `__promise_enqueue(rec)`, `__promise_react(p, on_f, on_r, result, kind)`, `__promise_settle(p, state, v)`, `__promise_then(p, on_f, on_r)`, `__promise_resolve(v)`, `__promise_reject(v)`, `__promise_finally(p, on_finally)`, `__run_job(rec)`, `__drain()`, `__first_unhandled()`, `__promise_await(v)`, `__promise_resolving(p)`, `__async_spawn(gen)`, `__async_drive(gen, result, sent)` |
 | allocator and collector (§5.6, §5.7), after the promise engine | `__alloc_small(class)`, `__gc_take_pages(k)`, `__gc_release_pages(base, k)`, `__gc_sweep()`, `__gc_collect()`, `__gc_visit(ref)`, `__gc_trace(block)`, `__gc_drain()`, `__alloc_fixed(size)` |
+| binary data (`emit/binary.rs`, `Group::Binary`, below), after the extra helpers | `__ab_alloc(size)`, `__render_binary(p, depth)` (§6.9), `__dv_length(view)`, `__ta_length(o)`, `__ta_oob(o)`, `__ta_validate(o, name)`, `__ta_canonical(key)` (§6.3), `__ta_get(o, i)`, `__ta_set(o, i, n)`, `__ta_set_value(o, i, v)`, `__ta_index_get(o, k)`, `__ta_index_set(o, k, v)` (§6.3), `__raw_load(addr, kind, swap)`, `__raw_store(addr, kind, n, swap)`, `__f16_encode(x)`, `__f16_decode(h)` |
 
 The string helpers work on code units at either width: `__concat` makes a
 two-byte result iff either operand is two-byte (widening the one-byte side)
@@ -1168,12 +1297,140 @@ is a number; a symbol throws `TypeError`. `__to_object(v)` wraps a string,
 symbol, number, or boolean in a fresh wrapper object (§5.2) and returns any
 object unchanged.
 
+**Binary data** (`emit/binary.rs`; the builtin bodies are
+`emit/builtins/{array_buffer,typed_array,typed_array_methods,data_view,base64}.rs`).
+
+- **Allocation.** `__ab_alloc(size) -> block | 0` allocates a `TYPE_RAW` of
+  `8 + size` bytes through the variable-size `__alloc` (§5.6) and writes the
+  header and `len = size`; a `size` of `0` allocates nothing and returns `0`.
+  When `__alloc` returns `0` the `RangeError` is already pending and the
+  caller returns at once (a builtin returns `undefined` with the exception
+  pending), which is the spec's `RangeError` for an impossible data block. A
+  requested `byteLength` or `maxByteLength` past `BYTE_LENGTH_MAX` throws
+  `RangeError: Array buffer allocation failed` at the spec's
+  `CreateByteDataBlock` step without allocating.
+- **Buffer witness.** `__ta_length(o) -> i32` is
+  `TypedArrayLength(MakeTypedArrayWithBufferWitnessRecord(o, seq-cst))` with
+  out-of-bounds folded to `0`: a detached buffer is out of bounds; else with
+  `L = buffer.byte_length` and `off = byte_offset`, a length-tracking view is
+  out of bounds iff `off > L` and has length `(L - off) >> shift`, a fixed
+  view is out of bounds iff `off + (array_length << shift) > L` and has
+  length `array_length`. `__ta_oob(o) -> i32` is `IsTypedArrayOutOfBounds`
+  (detached included). `__dv_length(view) -> i32` is `GetViewByteLength`,
+  `-1` for `IsViewOutOfBounds` (the same rule over bytes). All three are
+  non-allocating leaves; every view reads its buffer's state on every
+  access, nothing is cached across a user-observable step.
+- **Validation.** `__ta_validate(o, name) -> i32` is `ValidateTypedArray`: a
+  receiver that is not `TYPE_TYPEDARRAY` throws `TypeError: Method <name>
+  called on incompatible receiver`, an out-of-bounds or detached one
+  `TypeError: Cannot perform <name> on a detached or out-of-bounds
+  TypedArray` (`name` is the builtin's static name, spliced in by
+  `__prop_throw` modes `44` / `45`); else it returns the length. Modes `46`
+  (`[[PreventExtensions]]` of a variable-length view) and `47` / `48`
+  (`seal` / `freeze` with elements) are the integrity texts of §6.3.
+- **Re-validation rule.** Every binary builtin follows its spec step order
+  exactly. After any step that can run user code — `ToNumber` /
+  `ToIntegerOrInfinity` / `ToIndex` of an argument, a callback, a
+  comparator, `SpeciesConstructor`, an iterator step — the spec's explicit
+  re-validations (`If IsTypedArrayOutOfBounds(taRecord) is true, throw a
+  TypeError`, a re-taken `TypedArrayLength`) are emitted as written (mode
+  `45` with the method's name), and every element read or write in between
+  goes through `__ta_get` / `__ta_set`, which check `IsValidIntegerIndex` on
+  each access (an invalid read is `undefined`, an invalid write is ignored),
+  so a buffer detached or shrunk by user code is never read or written
+  outside its live bytes. Bulk copies (`set`, `slice`, `copyWithin`,
+  `fill`, the constructor's typed-array overload) re-derive their byte range
+  from the witness taken after the last user-code step and `memory.copy` /
+  `memory.fill` only within it.
+- **Element helpers.** `__ta_get(o, i) -> i64` and `__ta_set(o, i, n)` (`n`
+  an already converted number, or a BigInt for kinds `10` / `11`) check
+  `IsValidIntegerIndex`, compute `addr = buffer.data + 8 + byte_offset + (i
+  << shift)` and call `__raw_load(addr, kind, 0)` / `__raw_store(addr, kind,
+  n, 0)`. `__ta_set_value(o, i, v)` is `TypedArraySetElement` (the
+  conversion, then `__ta_set`), the only one that can run user code.
+  `__ta_index_get` / `__ta_index_set` are the inline `ta[k]` halves for a
+  number key (§6.3).
+- **Element kinds.** Typed-array storage is little-endian (the spec's
+  platform endianness is chosen little), and so is a `DataView` access with
+  a truthy `littleEndian`; a big-endian `DataView` access byte-swaps the
+  integer bits after the load / before the store. The kind order is the
+  spec's Table 71 order (`ir::ElementKind`), so `kind` indexes the static
+  per-kind tables (name, size, prototype intrinsic):
+
+  | kind | constructor | size | conversion on write | load (bits) | read as |
+  |---|---|---|---|---|---|
+  | `0` | `Int8Array` | 1 | `ToInt8` | `i32.load8_s` | `f64.convert_i32_s` |
+  | `1` | `Uint8Array` | 1 | `ToUint8` | `i32.load8_u` | `f64.convert_i32_u` |
+  | `2` | `Uint8ClampedArray` | 1 | `ToUint8Clamp` | `i32.load8_u` | `f64.convert_i32_u` |
+  | `3` | `Int16Array` | 2 | `ToInt16` | `i32.load16_u`, `i32.extend16_s` | `f64.convert_i32_s` |
+  | `4` | `Uint16Array` | 2 | `ToUint16` | `i32.load16_u` | `f64.convert_i32_u` |
+  | `5` | `Int32Array` | 4 | `ToInt32` | `i32.load` | `f64.convert_i32_s` |
+  | `6` | `Uint32Array` | 4 | `ToUint32` | `i32.load` | `f64.convert_i32_u` |
+  | `7` | `Float16Array` | 2 | `__f16_encode` | `i32.load16_u` | `__f16_decode` |
+  | `8` | `Float32Array` | 4 | `f32.demote_f64` | `i32.load` | `f64.promote_f32(f32.reinterpret_i32)` → `__box_f64` |
+  | `9` | `Float64Array` | 8 | none | `i64.load` | `__box_f64(f64.reinterpret_i64)` |
+  | `10` | `BigInt64Array` | 8 | `ToBigInt64` | `i64.load` | `__bigint_from_i64(bits, 1)` |
+  | `11` | `BigUint64Array` | 8 | `ToBigUint64` | `i64.load` | `__bigint_from_i64(bits, 0)` |
+
+  `shift` is `0, 0, 0, 1, 1, 2, 2, 1, 2, 3, 3, 3`.
+- **Shared accessors.** `__raw_load(addr, kind, swap) -> i64` loads the
+  kind's width as integer bits (one `br_table` over `kind`), swaps them when
+  `swap`, and converts them by the "read as" column; `__raw_store(addr,
+  kind, n, swap)` converts `n` to the kind's bits, swaps when `swap`, and
+  stores the width. Typed arrays pass `swap = 0`, `DataView` `swap =
+  !littleEndian`. Swaps: 16-bit `((x & 0xFF) << 8) | (x >> 8 & 0xFF)`
+  (then `i32.extend16_s` for `Int16`), 32-bit and 64-bit by shift and mask.
+  Both are non-allocating leaves for the Number kinds.
+- **Conversions.** `ToInt8` .. `ToUint32` are the `ToInt32` bit pattern of
+  the bitwise operators (`emit/numeric.rs::emit_to_int32`, §7.2) stored at
+  the kind's width (a narrowing store keeps the low bits, the spec's modulo
+  reduction for both signednesses). `ToUint8Clamp` is
+  `i32.trunc_sat_f64_u(f64.nearest(f64.min(f64.max(n, 0), 255)))`
+  (`f64.nearest` rounds half to even; a `NaN` saturates to `0`). `Float32`
+  writes use `f32.demote_f64`. A stored float may carry any NaN payload
+  (raw `DataView` bits, a `Float32` demotion, a `Uint8Array` alias); reads go
+  through `__box_f64` (§4.1), so a NaN read from a buffer is always exactly
+  `QNAN`; writes store the number's own bits. `__f16_encode(x: f64) -> i32`
+  rounds directly from the `f64` bits (never through `f32`, which would
+  double-round): `NaN` → `0x7E00`; `|x| >= 65520` → `±Infinity`; a normal
+  result (`|x| >= 2^-14`) keeps 10 mantissa bits rounded half to even (a
+  carry into the exponent is the correct next binade); below `2^-14` it is
+  `sign | trunc(f64.nearest(|x| · 2^24))`. `__f16_decode(h: i32) -> i64`
+  is exact in `f64`: exponent `0` → `±m · 2^-24`, `31` → `±Infinity` or
+  `QNAN`, else `±(1024 + m) · 2^(e - 25)`. Both are non-allocating leaves;
+  `Math.f16round(x)` is `__f16_decode(__f16_encode(ToNumber(x)))`.
+- **BigInt kinds.** `TypedArraySetElement` (`__ta_set_value`,
+  `__ta_index_set`), `fill`, `with`, `from` / `of`, the constructor's
+  array-like and iterable overloads and `DataView`'s `setBigInt64` /
+  `setBigUint64` convert with `ToBigInt` (§6.10.3) instead of `ToNumber`;
+  `__raw_store` keeps the low 64 bits (`__bigint_to_i64`, a leaf), and
+  `__raw_load` returns `__bigint_from_i64(bits, kind == 10)`, so
+  `__raw_load`, `__ta_get` and `__ta_index_get` allocate (safepoints) in a
+  program whose BigInt gate (§6.10.9) is open; with it closed no BigInt
+  typed array can exist, the arms read `undefined` / store nothing and the
+  helpers stay leaves. Out of memory in `__bigint_from_i64` leaves the
+  `RangeError` pending and returns a placeholder, so every reader checks
+  the pending flag before the value is stored, compared, passed to user code
+  or returned to a caller that does not check: the builtin bodies and the
+  constructor's typed-array overload return, the iterator step exhausts the
+  iterator and returns, `__own_keys` returns its list, `__own_desc` /
+  `__own_prop` answer absent, the inline `ta[k]` and `Object.values` /
+  `entries` sites propagate (§6.3), and `__get` returns the value with the
+  exception pending as a throwing getter does. The checks are emitted only
+  with the BigInt gate open. The renderer prints a BigInt element from its
+  bits without allocating (§6.9). Element comparisons are by value
+  (`includes` `__same_value_zero`, `indexOf` / `lastIndexOf` `__bigint_eq`,
+  the default `sort` order `__bigint_cmp`); NaN canonicalization does not
+  apply.
+
 ### 6.3 Property algorithms
 
 `__get`, `__set`, `__has`, `__delete`, `__define`, `__own_keys`,
 `__for_in_keys`, `__copy_data`, and the descriptor helpers (`emit/props.rs`,
 `emit/props/descriptor.rs`) are the only code that reads or writes property
-tables. Keys are interned `u32`s.
+tables. Keys are interned `u32`s. Each of them has a proxy arm
+(§6.11, phase 5b): a proxy as the object or anywhere on a prototype chain
+hands the operation to its traps.
 
 - **`__get(recv, key)`** — `OrdinaryGet`. Each object on the chain (`recv`,
   then each `proto`) answers from its exotic own keys first when it is a
@@ -1194,9 +1451,17 @@ tables. Keys are interned `u32`s.
   a non-writable data property throws, an own writable one is overwritten;
   otherwise a `0b0111` own data property is added (a non-extensible object
   throws). An array element the array does not own consults the chain
-  through `__proto_set` first (§5.4). Member stores on a primitive (a symbol included) throw (`Cannot create
-  property 'k' on string 'abc'`); on `null`/`undefined` they throw `Cannot set properties of
-  undefined (setting 'k')`.
+  through `__proto_set` first (§5.4). A member store on a primitive (a symbol included) is
+  `ToObject(base).[[Set]](k, v, base)` through `__set_bool`: an inherited setter
+  runs with `this` = the primitive and a proxy on the chain runs its `set`
+  trap; any refusal (no setter, a non-writable property, or the primitive
+  receiver itself) throws `Cannot create property 'k' on string 'abc'`. The
+  arm is emitted only where the base may be a primitive: not on a fresh
+  literal or instance, an assignment of one, a base class constructor's
+  `this`, or a runtime body's `Set(O, ..)` target (an Object by the spec's
+  typing; `object::with_object_local`), so a program without such a user
+  store keeps no `__set_bool`. On
+  `null`/`undefined` they throw `Cannot set properties of undefined (setting 'k')`.
 - **`__super_get(home, key, recv)` / `__super_set(home, key, v, recv)`** —
   `home.[[Get]](key, recv)` / `home.[[Set]](key, v, recv)` for a `super`
   reference (§7.6): the walk of `__get` / `__set` starts at the super base
@@ -1296,6 +1561,88 @@ tables. Keys are interned `u32`s.
   when visited) whose key is not in the exclusion list, the value read with
   `[[Get]]` (a getter runs). A nullish or non-string primitive source copies
   nothing; a string copies its indices.
+- **Integer-indexed exotic objects** (typed arrays, ECMA-262 §10.4.5): every
+  helper above has one arm for a `TYPE_TYPEDARRAY` object (the receiver or a
+  chain object), next to the string / array / String-wrapper exotic arms,
+  emitted only in a program that can reach binary data (§6.4):
+  - *Numeric keys.* A key flagged `ARRAY_INDEX` is an integer index `i`. Any
+    other key goes to `__ta_canonical(key) -> i32` (`1` iff
+    `CanonicalNumericIndexString(key)` is not `undefined`): a symbol or a
+    key whose first code unit is not a digit, `-`, `I` or `N` is `0` at once;
+    `"-0"`, `"NaN"`, `"Infinity"`, `"-Infinity"` are `1`; otherwise
+    `ToString(ToNumber(key)) === key` (so `"1.0"`, `"01"`, `"+1"`, `"1e3"` stay
+    ordinary keys, while `"1.5"`, `"-1"`, `"4294967295"`, `"1e+21"` are
+    numeric). As a valid index is below `2^29` (§5.2), every canonical
+    numeric key that is not an `ARRAY_INDEX` key (`-0` included) is an
+    invalid integer index. `__ta_canonical` allocates (`__num_to_str`); it
+    runs only for a typed array and a non-index key starting with one of
+    those units. `IsValidIntegerIndex(o, i)` is `i < __ta_length(o)`; a
+    never-interned computed key reaches the helpers as `0`, absent
+    everywhere, which is also right for an invalid numeric key.
+  - *`[[GetOwnProperty]]`* (`__own_desc`, `__own_prop`, `__own_enum`,
+    `__has_own`): a valid index is `{value, writable: true, enumerable: true,
+    configurable: true}`; an invalid numeric key is absent and never reaches
+    the table.
+  - *`[[HasProperty]]`* (`__has`): a numeric key answers
+    `IsValidIntegerIndex` and stops.
+  - *`[[Get]]`* (`__get`, `__super_get`, `__proto_elem`): a numeric key
+    returns `__ta_get(o, i)` (`undefined` when invalid) and stops, on the
+    receiver or any chain object (a typed array used as a prototype answers
+    its own indices).
+  - *`[[Set]]`* (`__set`, `__super_set`, `__proto_set`), the ES2024 rule: at
+    the first chain object `o` that is a typed array, a numeric key decides.
+    If `o` is the receiver, `TypedArraySetElement`: `ToNumber(v)`
+    (`ToBigInt` for the BigInt kinds) first, even for an invalid index, then
+    `__ta_set` stores when the index is (still) valid; success either way. If
+    `o` is not the receiver, an invalid index is a silent success (nothing
+    is created) and a valid one behaves as an own writable data property
+    found on the chain (`OrdinarySetWithOwnDescriptor` creates the property
+    on the receiver). `__protos_indexless(o)` (§5.4) answers `0` when a
+    prototype is a typed array, so an array's hole or out-of-range store
+    consults it through `__proto_set`.
+  - *`[[DefineOwnProperty]]`* (`__define_own`, `__define`): a numeric key
+    rejects when invalid, or when the descriptor has `configurable: false`,
+    `enumerable: false`, an accessor field or `writable: false`; otherwise a
+    present `value` is written by `TypedArraySetElement`.
+    `Object.defineProperty` turns a rejection into `TypeError: Cannot
+    redefine property: k`.
+  - *`[[Delete]]`* (`__delete`): a numeric key succeeds iff the index is
+    invalid; deleting a valid index throws the strict-mode `TypeError` of a
+    non-configurable property.
+  - *`[[OwnPropertyKeys]]`* (`__own_keys`, `__for_in_keys`, `__copy_data`):
+    the indices `0 .. __ta_length(o) - 1` ascending (from `__index_string`),
+    then the table's string keys, then its symbol keys. Values and entries
+    read the elements through `__ta_get`, the per-key re-check above
+    unchanged (a getter that detaches the buffer makes later indices absent).
+  - *Extensibility and integrity* (`__set_integrity`, `__test_integrity`):
+    `[[PreventExtensions]]` fails (`TypeError: Cannot prevent extensions on
+    a variable-length TypedArray`, `__prop_throw` mode `46`, raised by
+    `Object.preventExtensions` / `seal` / `freeze`; `__set_integrity` itself
+    returns status `0`) when the view is length-tracking or flagged
+    `TA_FLAG_RESIZABLE_BUFFER`; `seal` / `freeze` of a typed array with
+    length `> 0` throw `TypeError: Cannot seal array buffer views with
+    elements` / `Cannot freeze array buffer views with elements` (modes `47`
+    / `48`, left pending by `__set_integrity`); `isSealed` / `isFrozen` are
+    `false` while the length is `> 0`. Typed arrays never enter dictionary
+    mode.
+  - *Everything else is ordinary.* `length`, `byteLength`, `byteOffset`,
+    `buffer` are prototype getters, not own properties. `ArrayBuffer` and
+    `DataView` objects are ordinary objects with internal slots.
+
+  **Inline `ta[k]`.** `emit/object.rs::emit_index_dynamic` has a second arm
+  after the `TYPE_ARRAY` arm — type byte `25` and a number key — calling
+  `__ta_index_get(o, k)`, and `emit_index_set_node` the same arm calling
+  `__ta_index_set(o, k, v)`. `ToPropertyKey` of a number is always a
+  canonical numeric string, so an integral `0 <= k < 2^32 - 1` (`-0` is
+  `0`) is index `k` (the element or `undefined`) and any other number
+  (`1.5`, `-1`, `NaN`, `Infinity`, `2^32`) is an invalid index (`undefined`;
+  a store still converts `v` and is then ignored); the chain is never
+  consulted. Every other key or receiver takes the generic `__get` /
+  `__set` / `__array_set`. A computed read is followed by the pending check
+  when the program has accessors, or binary data with the BigInt gate open
+  (a BigInt element read may run out of memory, §6.2), as is
+  `Object.values` / `entries`. There is no `.length` fast path for typed
+  arrays.
 
 ### 6.4 Realm, global object, and fast paths
 
@@ -1339,17 +1686,59 @@ object; its table maps interned keys to the registered symbols),
 `%WrapForValidIteratorPrototype%` and `%IteratorHelperPrototype%` (each a
 `next` / `return`, inheriting `%IteratorPrototype%`; the latter's
 `@@toStringTag` is `"Iterator Helper"`), and the hidden `%OutOfMemoryError%`
-(§5.6). Each
+(§5.6). The binary-data intrinsics are `%ArrayBuffer%`, `%DataView%`,
+`%TypedArray%` (not a global, `name` `"TypedArray"`), the twelve concrete
+typed-array constructors (each with `[[Prototype]]` `%TypedArray%`) and
+their prototypes (each inheriting `%TypedArray.prototype%`), in
+`BuiltinCtor::ALL` order; every binary constructor is a `TYPE_FUNCTION`
+with `CONSTRUCTOR | SELF_ALLOC` (§5.5) that throws `TypeError: Constructor
+<Name> requires 'new'` when called, and no binary intrinsic has a dirty bit
+(no binary builtin has a guarded fast path). Each
 constructor owns `length`, `name`, a
-non-writable `prototype`, and its statics (`%Array%`, `%Map%`, `%Set%` and
-`%Promise%` also `get [@@species]`); each prototype owns a
+non-writable `prototype`, and its statics (`%Array%`, `%Map%`, `%Set%`,
+`%Promise%`, `%ArrayBuffer%` and `%TypedArray%` also `get [@@species]`);
+each prototype owns a
 `constructor` back-link. Builtin methods are writable, configurable, and not
-enumerable.
+enumerable; builtin getters are accessor entries with no setter,
+configurable, not enumerable.
 
 **Global object.** Own properties: `globalThis`, `Infinity`, `NaN`,
 `undefined` (non-writable, non-enumerable, non-configurable), `Math`, `JSON`,
-`console`, every constructor above, `isNaN`, `isFinite`. Top-level `this` is
-the global object.
+`console`, every constructor above but `%TypedArray%`, `isNaN`, `isFinite`.
+Top-level `this` is the global object.
+
+**Binary-data gate.** A program that never touches binary data emits and
+executes exactly what it would without it (every `tests/opcount` row is
+unchanged). A whole-program scan, `sections.rs::program_has_binary`, sets
+`Helpers::has_binary` (`emit/mod.rs`): it is `true` iff the IR names a
+binary global — `IrNode::Intrinsic(GlobalIntrinsic::Ctor(c))` / `GlobalGet`
+/ `GlobalSet` of `ArrayBuffer`, `DataView` or a typed-array constructor
+(`BINARY_NAMES`), or an `IrNode::Str` equal to one of those names (a static
+`globalThis.Uint8Array` or `o["DataView"]`) — or holds the global object
+(`sections.rs::holds_global`: the `Global` intrinsic or a `GlobalGet` of
+`globalThis`, which could reach a constructor by a computed name). `Math.f16round` is not a binary name: its body calls the
+`Group::Binary` leaves `__f16_encode` / `__f16_decode` directly, which need
+no gated arm. Every typed-array arm of §6.3, the inline `ta[k]` arms, the
+collector arms (§5.7), the renderer arm (§6.9) and the typed-array arm of
+the Array Iterator's `next` are emitted only when it is `true`. A binary
+program also needs the accessor dispatch of `__get` (the `length` /
+`buffer` / `byteLength` / `byteOffset` getters), so the same names are in
+`program_has_accessors`. A name of a BigInt typed array also opens the
+BigInt gate (`BIGINT_NAMES`, §6.10.9); the BigInt arms of the element
+helpers are emitted only with both gates open. Runtime shaking (§4.2)
+applies the gate to the realm: with `has_binary` false no binary-data
+builtin (`Builtin::is_binary`: the `ArrayBuffer`, `DataView` and
+`TypedArray` builtin families, the binary constructors and their `get
+[@@species]`, the `Uint8Array` base64 / hex builtins) and no realm entry
+owned by or naming a binary intrinsic (`Entry::is_binary`) is a shaking
+root — not as an internal builtin, a symbol-keyed entry, an accessor half,
+or under a string key a kept body looks up. As no shared helper calls a
+`Group::Binary` helper without the gate, the binary builtin bodies and the
+`Group::Binary` helpers are stubbed (the bodies and the two string-reading
+helpers even unshaken), and their static strings are not interned; only the
+realm image's binary intrinsic blocks, with their key and method-name
+strings, remain, as the data segments are not shaken. With the gate open
+shaking is unchanged.
 
 **Global declarations.** Top-level `var`s and function declarations are
 global-object properties. A program that never observes the global object —
@@ -1451,6 +1840,9 @@ then a call with `this = recv`; it also throws for a nullish receiver. Its
 `call_indirect`. Array fast paths keep the `props == 0` and `proto` checks
 even when the program is intrinsics-sealed: the sealed analysis does not cover
 an own property shadowing a builtin (`a.push = f` is honoured).
+§6.11 (phase 5b) lists which guards stay correct when a proxy is a
+receiver or sits on a prototype chain, and the two (`__protos_indexless`,
+`__symbol_get`) plus the `instanceof` walk that need a proxy test.
 
 **Opcount gate.** `crates/jsc-core/tests/opcount.rs` compiles every program in
 `tests/opcount/*.js` and compares, per program, the static operator count of
@@ -1603,8 +1995,10 @@ promise operation calls the host.
   `__promise_then` that settle the capability, and `finally` (also on any
   non-promise object) calls `this.then(thenFinally, catchFinally)`. Both
   paths use the spec's closures (`PromiseResolve(C, onFinally())` then a
-  value / thrower thunk); for `%Promise%`, `__promise_finally` registers them
-  through `__promise_then`. `Promise.resolve` / `Promise.reject` construct
+  value / thrower thunk); for `%Promise%` and a promise whose `then` is
+  provably the builtin one (no own properties, `proto` a clean
+  `%Promise.prototype%`; never without dirty tracking), `__promise_finally`
+  registers them through `__promise_then`. `Promise.resolve` / `Promise.reject` construct
   from `this`: `PromiseResolve(C, x)` (a promise whose `constructor` is `C`
   is returned as is) / `NewPromiseCapability(C)`; `C === %Promise%` takes
   `__promise_resolve` / `__promise_reject`, and so does the inline
@@ -1620,7 +2014,8 @@ promise operation calls the host.
   %Promise%` with its builtin `resolve`, its and `%Promise.prototype%`'s
   dirty bits clear and a `%Promise%` instance without own properties skips
   the `resolve` call and registers the reactions through `__promise_then`.
-- **`new Promise(executor)`** allocates a pending promise `P`
+- **`new Promise(executor)`** throws a `TypeError` for a non-callable
+  executor (before `GetPrototypeFromConstructor`), then allocates a pending promise `P`
   (`__promise_new`) and its resolving `env` (`__promise_resolving`), then
   passes the executor the two settler function values over that `env`. A
   throwing executor calls `reject` with the thrown value (a no-op once
@@ -1694,7 +2089,12 @@ jsvals. Layout knowledge lives in the emitter and `abi.rs` alone.
 
 The guest renderer (`emit/render.rs`) appends the Node-console form of a value
 to the output buffer (`$__out_buf`) as UTF-8. It runs no user code and never
-throws. `console.log` joins its arguments with one space and ends the line with
+throws. `console.log` evaluates every argument before printing anything (a
+throwing argument prints nothing; each value renders in its state after the
+last argument ran): with every argument past the first a literal, static block
+or plain local read, they stream straight into the buffer; otherwise they are
+first collected into an array literal and printed like the spread form. It
+joins its arguments with one space and ends the line with
 one `fd_write` to fd 1; `__report` writes one
 `prefix + value + "\n"` line to its fd (the `Uncaught …` reports and the `-p`
 completion, §4.2). A failed or stalled write ends the program with
@@ -1707,6 +2107,7 @@ call site's check (§5.6). The rules:
   (shortest round-trip digits, exponential form at `>= 1e21` and `< 1e-6`,
   `-0` prints `0`); strings unquoted, also inside containers, with a lone
   surrogate written as U+FFFD (what Node writes); symbols `Symbol(a)` / `Symbol()`;
+  BigInts as their decimal digits and `n` (`-12n`, §6.10.2);
 - arrays `[ 1, <1 empty item>, 3, foo: 1 ]` (holes as runs, then own named
   properties); objects `{ a: 1, b: 2 }` from their own enumerable properties
   in own-key order (enumerable symbol keys last, as `[Symbol(a)]: 1`),
@@ -1718,7 +2119,7 @@ call site's check (§5.6). The rules:
 - `CLASS_ERROR` objects as `Name: message` (name and message looked up along the
   prototype chain without running getters);
 - wrappers as `[Number: 1]` / `[String: 'ab']` / `[Boolean: true]` /
-  `[Symbol: Symbol(a)]`, from their `[[PrimitiveValue]]` (a String wrapper's
+  `[Symbol: Symbol(a)]` / `[BigInt: 1n]`, from their `[[PrimitiveValue]]` (a String wrapper's
   virtual indices are not listed);
 - `Map(N)` / `Set(N)`, `Promise { 42 }` / `Promise { <pending> }` /
   `Promise { <rejected> r }`, dates as ISO 8601 UTC (`Invalid Date` for a
@@ -1726,10 +2127,1377 @@ call site's check (§5.6). The rules:
 - `WeakMap { <items unknown> }` / `WeakSet { <items unknown> }`, `WeakRef {}`,
   `FinalizationRegistry {}` (contents never listed; a subclass instance
   renders the same form);
-- cycles as `<ref *1> { self: [Circular *1] }`.
+- cycles as `<ref *1> { self: [Circular *1] }`;
+- (phase 5b, §6.11) a proxy as its target, without running a trap;
+  a revoked one as `<Revoked Proxy>`;
+- binary data (`__render_binary(p, depth)`, emitted only in a program that
+  can reach binary data, §6.4), reading the blocks directly (no getter
+  runs); no element list is truncated: typed arrays as `Uint8Array(3) [ 1,
+  2, 3 ]` / `Float64Array(0) []` (the kind's constructor name, so a subclass
+  instance renders as its kind; the current length, `0` when out of bounds
+  or detached; elements by the number rule, a BigInt element as `1n` /
+  `-2n` printed straight from its 64 bits without allocating a BigInt; own
+  named properties after the elements as for arrays, `Int8Array(1) [ 0,
+  foo: 1 ]`), `ArrayBuffer { [Uint8Contents]: <01 02 ff>, byteLength: 3 }`
+  (lowercase two-digit hex bytes, `<>` when empty) or `ArrayBuffer {
+  (detached), byteLength: 0 }`, and `DataView { byteLength: 2, byteOffset:
+  0, buffer: ArrayBuffer { [Uint8Contents]: <00 00>, byteLength: 2 } }`
+  (out of bounds: `byteLength: 0, byteOffset: 0`).
 
 Private-name entries (§7.6) are never enumerable, so the renderer does not list
 them.
+
+### 6.10 BigInt
+
+> **Implemented** (phase 5b): the value, literals, conversions, equality,
+> hashing, property keys, JSON, the wrapper and `%BigInt.prototype%`, the
+> operators (§6.10.4–6.10.6), the `BigInt` builtins, `Number(1n)` and the
+> 64-bit boundary helpers, as described below; the stage table at the end
+> records how it was built. ECMA-262 §6.1.6.2 (the BigInt
+> type), §7.1 (conversions), §13 (operators), §21.2 (the BigInt object).
+
+#### 6.10.1 Value and block layout
+
+A BigInt is a **heap primitive**: a jsval with the single heap tag (§4.1)
+pointing at a `TYPE_BIGINT` block. The type byte is fixed by the phase-5b
+allocation: `pub(crate) const TYPE_BIGINT: u8 = 21;` in `abi.rs` (20 is
+`TYPE_PROXY`, 24 / 25 / 26 are ArrayBuffer / TypedArray / DataView, 22–23
+spare, 27+ RegExp). Code names the constant only, never the number.
+
+| offset | size | field |
+|---|---|---|
+| 0 | 4 | header: kind `TYPE_BIGINT`; flags bit `1` `BIGINT_FLAG_NEG` (the sign); class `0` |
+| 4 | 4 | `len: u32` (`BIGINT_LEN_OFFSET = 4`): the limb count |
+| 8 | `4·len` | limbs (`BIGINT_DATA_OFFSET = 8`): the magnitude, little-endian `u32` limbs |
+
+Block size `8 + 4·len`, rounded to the allocator class (§5.6).
+`BIGINT_LEN_OFFSET` deliberately equals `STR_LEN_OFFSET`: "`len @4 != 0`"
+is ToBoolean for both strings and BigInts (§6.10.2).
+
+- **Canonical form**, an invariant of every block a jsval can reach: the top
+  limb is nonzero, zero is `len = 0` with the sign flag clear (there is no
+  `-0n`). Every producer finishes with `__bigint_trim(p) -> i64` (lower `len`
+  past high zero limbs and return the jsval, `BIGINT_ZERO` for a zero), so
+  equality, hashing and comparison can work on the stored words directly.
+- **Immutable.** A block is written only between its allocation and the
+  moment its jsval is first published (returned from the producing helper);
+  afterwards it is shared freely (operands are never reused as results,
+  scratch work happens in unpublished blocks).
+- **Static blocks.** Literals are static data-segment blobs in the same
+  layout: `collect_strings` (`emit/sections.rs`) lays every distinct nonzero
+  literal out after the string blobs, deduplicated by value in the
+  `bigints` table of `StrOffsets` (keyed on `(neg, limbs)`;
+  `StrOffsets::bigint_bits` is the literal's jsval), so a program without a
+  BigInt literal keeps its layout. `abi::BIGINT_ZERO` is the static `0n`
+  (also every `0n` literal): an 8-byte block at a fixed address in the
+  alignment slack between `DEC_POWERS` and `NUM_SCRATCH_ADDR`, its type byte
+  written by a one-byte data segment in every module, returned by every zero
+  result without allocating and as the dummy result of a helper that throws
+  (`RangeError`, out of memory).
+- **Maximum size.** `abi::BIGINT_MAX_LIMBS = 1 << 19` (2^24 bits, a 2 MiB
+  block, well under the 512 MiB memory cap). `__bigint_new(len, neg) -> i32`
+  (the only allocator of BigInt blocks; `__alloc`, zeroed) throws
+  `RangeError: Maximum BigInt size exceeded` for `len > BIGINT_MAX_LIMBS`
+  and returns `BIGINT_ZERO`'s base; a large-request out of memory leaves the
+  pending `%OutOfMemoryError%` (§5.6) and also returns `BIGINT_ZERO`. Every
+  caller tests `$exc_pending` after it. Operations whose result size is known
+  in advance (`<<`, `**`, `asUintN` of a negative) check the bound *before*
+  computing.
+- **GC.** No outgoing references: `__gc_trace` already returns early for
+  every type byte above `TYPE_DATE` (the leaf rule shared with strings and
+  `TYPE_RAW`), so tracing needs no code; `21` is in the leaf row of the
+  §5.7 table. The sweeper reclaims by slot class / span (§5.6) and never
+  reads `len`, so no size function is needed.
+- **No small-value fast path.** The free NaN-box tags (`0b100`, `0b110`,
+  `0b111`) could hold an inline small BigInt, but every hot path that today
+  tells numbers from non-numbers (`is_number`, `is_pointer`, the strict
+  equality identity compare, `typeof`'s immediate arm, truthiness, the root
+  classification) would gain a case, moving every Number row of the opcount
+  gate. A single heap tag keeps all those paths untouched and confines
+  BigInt to the paths that already handle heap values; BigInt arithmetic
+  speed is not a phase-5b goal, and literals cost no allocation.
+
+**Wrapper objects.** `Object(1n)` / `ToObject(1n)` (`__to_object`) is a
+`TYPE_OBJECT` of class `CLASS_BIGINT = 9` (24 bytes, `[[BigIntData]]` at
+`WRAPPER_VALUE_OFFSET`, proto `%BigInt.prototype%`), traced like the other
+wrapper classes (jsval `@16`), rendered `[BigInt: 1n]`, unwrapped by
+`JSON.stringify`. `%BigInt.prototype%` is `Intrinsic::BigIntPrototype`, an
+ordinary object over `%Object.prototype%` holding the builtins of §6.10.7.
+No other new
+heap kind is needed.
+
+#### 6.10.2 Type tests, `typeof`, ToBoolean, rendering
+
+The `typeof`, ToBoolean, strict-equality and `emit_is_object` tests below
+are emitted only when the program can produce a BigInt (§6.10.9).
+
+- **Primitive, not object.** Every site that tells a symbol (a heap
+  primitive) from an object also tells a BigInt (`emit_is_bigint(local)` in
+  `emit/bigint.rs`, the shape of `emit_is_symbol`): `emit_is_object` tests
+  the type byte against `TYPE_BIGINT` too, so `IsObject`, `instanceof`,
+  `ToPrimitive` and the store guards treat it as a primitive; it is never
+  `CanBeHeldWeakly`. Unlike a symbol (whose reserved word `@4` reads as "no
+  own properties"), a BigInt's `len` sits where an object keeps `props`, so
+  the helpers that walk any non-string heap value test for it first:
+  `__heap_object` (renderer), `__own_keys` (empty), `__has_own` (`false`),
+  `__delete` (no-op) and `__for_in_keys` (no keys).
+- **Primitive receivers.** `__get` / `__set` / `__has`-style lookups with a
+  BigInt receiver start at `%BigInt.prototype%` (the two primitive-receiver
+  dispatch blocks of `emit/props.rs` that pick `%Symbol.prototype%` /
+  `%Number.prototype%`, and `__symbol_get`); a write to a BigInt receiver is
+  the strict-mode `TypeError` that numbers get (`Cannot create property 'x'
+  on bigint '1n'`). `__to_object` (`emit/builtins/mod.rs`) wraps a BigInt
+  in a `CLASS_BIGINT` wrapper.
+- **`typeof`** is `"bigint"`: `abi::TYPEOF_STRINGS[7]`, picked by one more
+  layered `select` (`type == TYPE_BIGINT ? 7`) in the heap arm of
+  `emit_typeof_node` (`emit/expr.rs`).
+- **ToBoolean**: `0n` is falsy, every other BigInt truthy. In `emit_cond`
+  (`emit/stmt.rs`) the heap arm's non-string branch is
+  `type != TYPE_BIGINT | len @4 != 0`; the number and string paths are
+  unchanged. Every ToBoolean site (`!`, `&&` / `||`, conditions, `Boolean(v)`,
+  the array callbacks) goes through `emit_cond`.
+- **Rendering** (`emit/render.rs`, `__render_heap`): a BigInt prints as its
+  decimal digits plus `n` (`1n`, `-12n`), the same at top level and inside
+  arrays / objects (`[ 1n, 2n ]`, `{ a: 1n }`; Map and Set list no entries,
+  `Map(1)`); a wrapper as `[BigInt: 1n]`. The digits come from
+  `__bigint_to_string(v, 10)` followed by `__out_str`; its allocation may
+  run out of memory like the render buffers (§6.9). `__msg_str` (error
+  message text) appends the `n` too; `__prim_str` (ToString) has no `n`.
+  The `null` / `undefined` member error names a BigInt key by its property
+  key (`__nullish_throw` uses `__prim_str` for it: `null[1n]` reads `'1'`).
+
+#### 6.10.3 Conversions
+
+All conversion helpers live in `emit/bigint.rs` (the `Big` group of
+`emit/registry.rs`, the last helper group, tree-shaken by `emit/shake.rs`
+like every helper). The shaker follows static calls: when the program can
+produce a BigInt (the `bigints` gate, §6.10.9) the cold arm of every
+numeric operator calls `__numeric_op` / `__numeric_unary` /
+`__bigint_add_small` (§6.10.5), so the operator kernels and the conversions
+they reach are kept. With the gate closed no operator, `ToNumeric` or
+`Number(x)` site references a BigInt kernel, and every kernel is an
+`unreachable` stub (§6.10.9).
+
+| operation | helper / site | rule |
+|---|---|---|
+| ToPrimitive | `__to_primitive` | a BigInt is a primitive (returned as is); a `CLASS_BIGINT` wrapper unwraps through `%BigInt.prototype%.valueOf` like any object |
+| ToNumeric | `__to_numeric(v) -> i64` | `ToPrimitive(v, number)`; a BigInt is returned, anything else goes through `__to_number` |
+| ToNumber | `__to_number` | after `ToPrimitive`, a BigInt throws `TypeError: Cannot convert a BigInt value to a number` next to the symbol check (so unary `+`, `Math.*`, `isNaN`, `isFinite`, `Date` arguments, `ToIntegerOrInfinity` all throw); `__to_number_prim` is only reached with a non-BigInt primitive |
+| ToString | `__prim_str` | decimal digits, no `n`, sign `-`: `__bigint_to_string(v, 10)`. Covers `String(v)`, template literals, `+` with a string, `join`, the default `sort` comparison, `ToPropertyKey` |
+| ToBigInt | `__to_bigint(v) -> i64` | `ToPrimitive(v, number)`, then: BigInt itself; `true` / `false` → `1n` / `0n`; string → `StringToBigInt`, failure `SyntaxError: Cannot convert <s> to a BigInt`; `undefined`, `null`, number, symbol → `TypeError: Cannot convert <x> to a BigInt` (`<x>` the `__msg_str` text) |
+| StringToBigInt | `__string_to_bigint(s) -> i64` | below; returns `UNDEFINED_BITS` on failure (callers map it to `SyntaxError` / `false`) |
+| NumberToBigInt | `__bigint_from_f64(x: f64) -> i64` | the caller has checked `IsIntegralNumber` (else `RangeError: The number <x> cannot be converted to a BigInt because it is not an integer`, also for `NaN` / `±Infinity`); `|x| < 2^64` via `i64.trunc_f64_u`, else the 53-bit mantissa shifted by `exponent - 52` |
+| BigInt → Number | `__bigint_to_f64(p) -> f64` | exact round-half-even: bit length `L`; `L <= 64` → `f64.convert_i64_u` of the low 64 bits (wasm rounds to nearest, ties to even); else the top 64 bits with bit 0 OR-ed with "any lower bit set" (sticky; the rounding position is bit 10, so the result is correctly rounded), converted, times `2^(L-64)` (built from its exponent bits; `L > 1024` → `Infinity`); negate for the sign |
+| ToBigInt64 / ToBigUint64 | `__bigint_to_i64(p) -> i64` | the low 64 bits of the two's-complement value (= `asIntN(64)` / `asUintN(64)` read as `i64`/`u64`); with `__bigint_from_i64(v: i64, signed: i32) -> i64` the boundary for L2-T's `BigInt64Array` / `BigUint64Array` / `DataView` (used by `__raw_store` / `__raw_load`, §6.2) |
+
+**StringToBigInt** (`StringIntegerLiteral`): trim JS whitespace and line
+terminators at both ends with the existing `__str_ws` scan; an empty
+remainder is `0n`. Then either `0x`/`0X`, `0o`/`0O`, `0b`/`0B` followed by at
+least one digit of that radix and nothing else (no sign), or an optional `+`
+/ `-` followed by at least one decimal digit and nothing else. No numeric
+separators, no `n` suffix, no `.`, exponent, `Infinity`; any two-byte unit
+fails. Every radix allocates `digits / 8 + 2` limbs (at most 4 bits per
+digit) and folds `k`-digit chunks (`r^k <= 2^32 - 1`: 9 decimal, 8 hex, 10
+octal, 31 binary digits) with an in-place multiply-add
+`acc = acc·r^k + chunk` over the limbs written so far (O(n²) limb steps:
+about 1.2·10^5 for a 10 000-digit decimal string), then trims; a separate
+O(n) bit packing for the power-of-two radices was not worth its code.
+
+**ToString(radix)** (`__bigint_to_string(v, radix: i32) -> i32`, a string
+base; radix `2..=36`, lowercase digits): `0n` is `"0"`. Every radix copies
+the magnitude into an unpublished `TYPE_RAW` scratch block and repeatedly
+divides it in place by the largest `r^k <= 2^32 - 1` (`10^9` for decimal;
+one-limb division with an `i64` dividend, O(n) per step), collecting
+`k`-digit chunks in a second `TYPE_RAW` buffer (at most `2·len + 1`: `r^k >
+2^26`); then one Latin-1 string of the exact length is filled from the least
+significant chunk (padded to `k` digits) up to the most significant one
+(unpadded), and the sign. O(n²) overall; out of memory returns the static
+empty string with the `RangeError` pending.
+
+#### 6.10.4 Arithmetic kernels
+
+Magnitude kernels in `emit/bigint.rs` work on `u32` limbs with `i64`
+intermediates (wasm has no 64×64→128 multiply, and `u32` limbs make every
+partial product and carry fit an `i64`). Each allocates its result with
+`__bigint_new` sized to the worst case, writes it, then `__bigint_trim`.
+Signed operations dispatch on the signs to magnitude add / subtract /
+compare.
+
+| helper | algorithm |
+|---|---|
+| `__bigint_cmp_mag(a, b) -> i32` | length, then limbs from the top; leaf |
+| `__bigint_add(a, b)`, `__bigint_sub(a, b)` | sign dispatch to magnitude add (carry, `max(len) + 1` limbs) or subtract-larger-minus-smaller (`__bigint_cmp_mag` picks the larger, which gives the sign; equal magnitudes are `0n`); one body emitted twice (`emit_add_sub(sub)`) |
+| `__bigint_mul(a, b)` | schoolbook O(n·m), `len_a + len_b` limbs (every `r + a_i·b_j + carry` fits a `u64`); a zero operand returns `BIGINT_ZERO`; the bound is `__bigint_new`'s |
+| `__bigint_divmod(a, b, want_rem)` | `b = 0n` → `RangeError: Division by zero`; `|a| < |b|` → `0n` / `a`; one-limb divisor → short division; otherwise Knuth's Algorithm D (normalize copies of both operands — two unpublished `__bigint_new` blocks — so the divisor's top bit is set, estimate each quotient limb from the top two limbs with the `q̂` correction, multiply-subtract, add back on borrow, denormalize the remainder; `q̂ <= B + 1`, so `q̂·v[n-2]` and `r̂:u[j+n-2]` fit a `u64`). Chosen over shift-subtract, which costs a full-width subtract per *bit* (32× more passes). Quotient truncates toward zero with sign `sa ^ sb`; the remainder takes the dividend's sign |
+| `__bigint_pow(a, b)` | `b < 0n` → `RangeError: Exponent must be non-negative`; `b = 0n` → `1n` (also `0n ** 0n`); base `0n` / `1n` → itself, `-1n` → `±1n` by parity; otherwise `b` must fit `u32` and `bitlen(a)·b <= 2^24`, else `RangeError: Maximum BigInt size exceeded`; then square-and-multiply |
+| `__bigint_neg(a)` | copy with the sign flipped (`0n` stays `0n`) |
+| `__bigint_mag_step(p, inc, neg)` | the value with magnitude `|p| + 1` (`inc`) or `|p| - 1` and sign `neg` (carry / borrow pass) |
+| `__bigint_add_small(v: i64, d: i32)` | `v + d` for `d = ±1` (`++` / `--`): `__bigint_mag_step` growing the magnitude when `d` has the value's sign (or the value is `0n`), else shrinking it |
+| `__bigint_bitop(a, b, op)` | `&` `|` `^` on infinite two's complement: width `w = max(len) + 1` limbs; a negative operand is converted limb by limb to `~(|x| - 1)` (sign-extended with `0xFFFF_FFFF`), the op runs limb-wise, the result is negative iff its top limb's bit 31 is set (AND: both negative; OR: either; XOR: exactly one) and is converted back with `|r| = ~r + 1` |
+| `__bigint_not(a)` | `~a = -a - 1n`: `__bigint_mag_step` with `-(|a| + 1)` for a non-negative `a`, `|a| - 1` for a negative one |
+| `__bigint_shift(a, n, right)` | `<<` (`right` 0) and `>>` (`right` 1) in one helper; the count is a BigInt: a negative count shifts the other way (a count of more than one limb is huge either way). `a = 0n` → `0n`. Left: a count above `2^24` → `RangeError: Maximum BigInt size exceeded`; else limb move + bit shift. Right (floor semantics): a count `>= bitlen(a)` gives `0n` (non-negative) or `-1n` (negative); else `q = |a| >> n` and, for a negative `a`, `q + 1` when any shifted-out bit was set (one spare limb for the carry), result `-q` |
+| `__bigint_as_n(bits: f64, a, signed: i32)` | `asUintN`: `a mod 2^bits` — non-negative `a` keeps its low `bits` bits; negative `a` with nonzero low part `r` gives `2^bits - r` (size checked: `bits` above `2^24` with such an `a` is the size `RangeError`); `asIntN`: that value minus `2^bits` when `bits > 0` and bit `bits - 1` is set; `bits = 0` → `0n` |
+| `__bigint_eq(a, b) -> i32` | both `TYPE_BIGINT` and identical header sign, `len` and limbs (canonical form); `0` when either is not a BigInt; leaf |
+| `__bigint_cmp(a, b) -> i32` | signed compare (`-1/0/1`); leaf |
+| `__bigint_cmp_num(a, x: f64) -> i32` | exact BigInt-vs-Number compare without allocating: `NaN` → `2` (unordered); `±Infinity` → `∓1` / `±1`; signs; then `t = trunc(x)` as `m·2^s` (53-bit `m`), compared limb by limb against `|a|` (limb `i` of `t` is `(m << s) >> 32i` computed with `i64` shifts); equal integer parts with a fractional `x` make `|x|` the larger; leaf |
+| `__bigint_hash(a) -> i32` | FNV-1a over the sign, `len` and limbs (static and heap blocks of one value hash alike); leaf |
+
+#### 6.10.5 Operators
+
+Codegen decides nothing about BigInt statically except literals: every
+operator keeps its Number fast path inline and reaches BigInt only on the
+path where an operand is already known not to be a number. Everything in
+this section applies only when the program can produce a BigInt; with the
+`bigints` gate closed the operators emit their Number-only code (§6.10.9).
+
+**New IR** (`ir.rs`, lowered in `codegen/expr.rs`):
+
+- `IrNode::BigInt { neg: bool, limbs: Box<[u32]> }`: a literal, from swc's
+  `Lit::BigInt` (`value.to_u32_digits()`; no new dependency). Unary minus
+  folds into a literal operand (`-1n`; `-0n` is `0n`).
+- `BinOp::Exp`: `a ** b` and `**=` (the binary, and the `**=` forms of
+  identifiers, members, private names and `super`). `Math.pow` keeps
+  `MathCall Pow` (ToNumber semantics: `Math.pow(2n, 1n)` throws).
+  `BinOp::Exp` emits the `emit_pow` body (`emit_pow_body`) after the
+  numeric-operand prologue below, so a Number `**` computes exactly what it
+  did before.
+- `IrNode::Negate(Box<IrNode>)` and `IrNode::BitNot(Box<IrNode>)`: unary `-`
+  and `~` (formerly `-0 - x` and `x ^ -1`, which are wrong for BigInt:
+  `-0 - 1n` and `1n ^ -1` throw). `emit_numeric_unary` computes a number
+  operand inline (`-0 - x`, `ToInt32(x) ^ -1`: the same values) and sends
+  any other operand to `__numeric_unary`.
+- `ConvertOp::ToNumeric` and `IrNode::NumericStep { arg, inc }` (`arg ± 1`
+  of `arg`'s own type; `arg` is already numeric): the update forms that are
+  not a plain local — cells, globals, generator slots (`codegen/generator.rs`
+  ~1921), members (`IndexOpSet` with `OpSetKind::{Prefix,Postfix}Update`),
+  `super` and private members — lower `++x` to
+  `store(NumericStep(ToNumeric(read), inc))` instead of `ToNumber(read) +
+  delta`, and postfix's old value to `NumericStep(store, !inc)` instead of
+  `store - delta` (exact for BigInt; for numbers the same value as today).
+
+**Numeric-operand prologue** (`emit/numeric.rs`). The binary numeric
+operators no longer call `emit_coerce_operands` (which stays, with ToNumber
+semantics, for `Math.pow` / `Math.atan2` / `Math.imul`); one emitter,
+`emit_numeric_binary(op)`, replaces `emit_arith`, `emit_mod` and
+`emit_bitwise`:
+
+```text
+block (result i64)                         ;; new; 0 fuel
+  <evaluate lhs, rhs; stash s0, s1>        ;; unchanged
+  if !is_number(s0)                        ;; unchanged test
+    s0 s1 OP call __numeric_op ; propagate ; leave frame ; br 1
+  end
+  if !is_number(s1)                        ;; unchanged test
+    s0 s1 OP call __numeric_op ; propagate ; leave frame ; br 1
+  end
+  <unchanged f64 / i32 computation of op>
+end
+```
+
+The prologue is `emit_numeric_binary`; the inline Number computation is
+`emit_number_op(op, s0, s1, pow_scratch)` (the `emit_pow` body is
+`emit_pow_body`, shared with `Math.pow`, whose prologue keeps
+`emit_coerce_operands`).
+
+`__numeric_op(a, b, op: i32) -> i64` (`emit/bigint.rs`): `a =
+__to_numeric(a)`, then `b = __to_numeric(b)` (left first, each may throw);
+both numbers → the Number result (`emit_number_op`, the inline code);
+one BigInt and one number → `TypeError: Cannot mix BigInt and
+other types, use explicit conversions`; two BigInts → the kernel. Op codes
+(`NUMOP_*` in `emit/bigint.rs`): `ADD SUB MUL DIV MOD EXP AND OR XOR SHL SHR
+USHR` (`ADD` is `__add`'s, below). `>>>` on two BigInts throws `TypeError: BigInts have no unsigned right
+shift, use >> instead`. `__numeric_unary(v, op)` does the same for
+`Negate` / `BitNot` (`NUMOP_NEG` / `NUMOP_NOT`; `ToNumeric` once; number →
+`-0 - x` / `~ToInt32(x)`, BigInt → `__bigint_neg` / `__bigint_not`); the
+inline site computes a number operand itself and calls it only for any other
+operand. Unary `+` stays `ToNumber` and so throws for a BigInt.
+
+| operator | two BigInts | BigInt with number | notes |
+|---|---|---|---|
+| `+` | `__bigint_add` | `TypeError` | in `__add` (`emit/convert.rs`): after both `ToPrimitive`s, a string operand concatenates (BigInt → decimal), else a BigInt operand hands both to `__numeric_op(a, b, NUMOP_ADD)` (the other is a primitive, so its `ToNumeric` is `ToNumber`; a symbol throws), else the `ToNumber`s add as before. The inline `+` already sends any heap operand to `__add`, so `emit_add` is unchanged |
+| `-` `*` | `__bigint_sub` / `__bigint_mul` | `TypeError` | |
+| `/` `%` | `__bigint_divmod` | `TypeError` | divisor `0n` → `RangeError` |
+| `**` | `__bigint_pow` | `TypeError` | negative exponent → `RangeError` |
+| `&` `|` `^` | `__bigint_bitop` | `TypeError` | two's complement |
+| `<<` `>>` | `__bigint_shift` | `TypeError` | negative count reverses |
+| `>>>` | `TypeError` | `TypeError` | |
+| unary `-` `~` | `__bigint_neg` / `__bigint_not` | — | via `__numeric_unary` |
+| `++` `--` | `__bigint_add_small(v, ±1)` | — | below |
+
+**`++` / `--` on a plain local** (`emit_inc_dec`): the cold arm of the
+existing `emit_coerce_number(local)` becomes `local = __to_numeric(local)`
+followed, still inside the arm, by a BigInt branch that computes
+`__bigint_add_small(local, ±1)`, leaves the prefix / postfix result and
+`br`s out of a new enclosing block; the Number path is unchanged. The three
+writes of the local are announced as `IncDec { local }` definitions (the
+old `note_numeric_def` is gone), so the fixpoint keeps a numeric loop
+counter unrooted. `NumericStep` emits `is_number ? f64 add ±1 :
+__bigint_add_small(v, ±1)`: its operand is already numeric, so a separate
+`__numeric_step` helper is not needed. A member update (`IndexOpSet` with
+`OpSetKind::{Prefix,Postfix}Update`, `emit/object.rs`) reads with
+`ToNumeric` and stores `NumericStep` of the old value; the cell, global,
+generator-slot, private and `super` updates are lowered to the same nodes in
+codegen.
+
+**Root classification** (`emit/roots.rs::classify`, and `yields_number` in
+`emit/numeric.rs`). An arithmetic result is no longer always a number: it may
+be a heap BigInt and then must be rooted. `classify` treats `Binary` `Sub`
+`Mul` `Div` `Mod` `Exp` `BitAnd` `BitOr` `BitXor` `Shl` `Shr`, `Negate`,
+`BitNot` and `NumericStep` like `Add` today (numeric iff every operand is,
+with their dependencies), `IncDec { local }` as numeric iff `local` is
+(the fixpoint keeps `for (let i = 0; ..; i++)` unrooted), and only `UShr`,
+the relational and equality operators, `MathCall`, `MathSpread` and
+`ToNumber` as unconditionally numeric; a `BigInt` literal is
+`static_block()`. `yields_number` keeps `Num`, `MathCall`, `MathSpread`,
+`ToNumber` and `UShr` only; the `Math.*` argument paths that skip the
+coercion of a `yields_number` operand therefore coerce an arithmetic
+argument (`Math.floor(a - b)` with BigInts must throw). The shaker's
+dynamic-key test (`shake::note_key`) treats the numeric operators other than
+`+` as never yielding a string (`roots::never_string`): a BigInt key is a
+canonical numeric string, which names no builtin, so `a[i - 1]` still
+shakes. With the `bigints` gate closed `classify` and `yields_number` are
+the Number-only ones again: every arithmetic operator but `+` and every
+`IncDec` is unconditionally numeric (§6.10.9).
+
+#### 6.10.6 Equality, comparison, hashing
+
+- **Strict equality** (`emit_strict_eq`): the then-condition is
+  `emit_is_str_or_bigint(s0) & emit_is_str_or_bigint(s1)` (type byte
+  `TYPE_STRING` or `TYPE_BIGINT`; a non-pointer takes the same three
+  instructions as before), and the then-branch calls `__bigint_eq` when
+  either type byte is nonzero (`TYPE_BIGINT`), else `__str_eq` (a string
+  and a BigInt are unequal: `__bigint_eq` returns `0`). The number /
+  identity `select` is unchanged. `switch` cases and `Array.prototype.indexOf`
+  use the same emitter.
+- **SameValue / SameValueZero**: `__same_value_zero` (`emit/runtime.rs`)
+  calls `__bigint_eq` when its first operand is a BigInt; `emit_same_value`
+  (`Object.is`, `defineProperty` value checks), `includes` and the Map / Set
+  probes all reach it. The remaining `__str_eq` callers compare against a
+  static string, not two values. `Object.is(1n, 1n)` is `true`;
+  `[1n].includes(1n)` is `true`.
+- **Map / Set keys**: `__same_value_zero` as above; `__map_hash` hashes a
+  BigInt with `__bigint_hash`, so equal values share a bucket.
+- **Loose equality** (`__loose_eq`, after booleans became numbers and an
+  object against a primitive became its `ToPrimitive`; the BigInt arm is
+  `__bigint_loose_eq`, before the identity fallback): two
+  BigInts → `__bigint_eq`; BigInt and number → `__bigint_cmp_num == 0`
+  (`NaN` / infinities unequal, `1n == 1.5` false, no rounding); BigInt and
+  string → `StringToBigInt`, failure (or the size `RangeError` of a huge
+  string, cleared) → `false`; an object against a BigInt → `ToPrimitive`
+  and retry (the BigInt counts as a primitive); BigInt against `null` /
+  `undefined` / symbol → `false`.
+- **Relational** (`__compare`, reached when the operands are not two strings
+  or two numbers): after `ToPrimitive` (hint number) and the two-strings
+  test, a BigInt operand selects the BigInt arm: BigInt / BigInt →
+  `__bigint_cmp`; BigInt / string → `StringToBigInt` of the string
+  (failure, or the size `RangeError` of a huge string, cleared → *undefined*);
+  otherwise `ToNumber` of the other operand (a symbol throws) and
+  `__bigint_cmp_num`, the order negated when the BigInt is the right
+  operand. An *undefined* or unordered (`2`)
+  outcome is `false` for all four operators, including `<=` / `>=`.
+- **`Array.prototype.sort`** without a comparator compares `ToString`s, so
+  BigInts sort by their decimal text through `__prim_str`.
+
+#### 6.10.7 Property keys, JSON, built-ins
+
+- **Property keys.** `{1n: v}`, `class { 1n() {} }`, `{1n: a} = o` key on
+  the decimal string, computed at compile time from the literal
+  (`value.to_string()`): `lower_prop_key` (`codegen/expr.rs`, object
+  literals) and `prop_key_name` (`codegen/stmt.rs`, class members and
+  patterns) map `PropName::BigInt` to a static string key. `o[1n]`,
+  `1n in o`, `delete o[1n]` and every runtime key go through `__to_key`
+  (`emit/props.rs`), whose `__to_string` fallback reaches `__prim_str`, so a
+  BigInt key is `__bigint_to_string(v, 10)`, interned (`o[1n]`, `o["1"]` and
+  `a[1]` are the same key; an array-index string keeps the index path).
+- **JSON.stringify** (`__json_rep`, `emit/builtins/json.rs`): a BigInt
+  value consults `toJSON` (`GetV`, i.e. through `%BigInt.prototype%`, so a
+  user-installed `BigInt.prototype.toJSON` works) and the replacer as an
+  object does; a `CLASS_BIGINT` wrapper is then unwrapped like the other
+  wrappers; a BigInt still left throws `TypeError: Do not know how to
+  serialize a BigInt`, at any nesting depth. `__json_str` never sees one.
+- **`BigInt`** (`BuiltinCtor::BigInt` in `ir.rs`, the last constructor;
+  the realm entries in `emit/realm.rs`: the global, `Builtin::Ctor(BigInt)`
+  and `Builtin::BigInt(BigIntOp)` appended to `Builtin::ALL`, the statics and
+  the tag in `bigint_entries`; bodies in `emit/builtins/bigint.rs`, which
+  also re-exports `emit_is_bigint` for the sibling bodies): `BigInt(v)`
+  is `ToPrimitive(v, number)`, then a number → NumberToBigInt (`RangeError:
+  The number <x> cannot be converted to a BigInt because it is not an
+  integer` for `NaN`, `±Infinity` and non-integers, tested as `x - trunc(x)
+  != 0`), anything else → `ToBigInt`. It is a constructor for
+  `IsConstructor` (flag `CONSTRUCTOR`, like `Symbol`), but `new BigInt(..)`
+  throws `TypeError: BigInt is not a constructor` before converting.
+  `length` 1, `name` `"BigInt"`. `BigInt.asIntN(bits, bigint)` /
+  `BigInt.asUintN(bits, bigint)` (`length` 2): `bits = ToIndex(bits)`
+  (`RangeError: Invalid value: not (convertible to) a safe integer` for
+  negative or `> 2^53 - 1`), `bigint = ToBigInt(bigint)`, in that order, then
+  `__bigint_as_n` (§6.10.4; the `w = ceil(bits / 32)`-limb result is built
+  only when `w <= len + 1` or for `asUintN` of a negative value, every other
+  wider case returns the operand).
+- **`%BigInt.prototype%`** (an ordinary object, not a BigInt): `constructor`,
+  `toString(radix)` (`thisBigIntValue`: a BigInt or a `CLASS_BIGINT`
+  wrapper, else `TypeError`; `radix` `undefined` → 10, else
+  `ToIntegerOrInfinity`, outside `2..=36` → `RangeError` with
+  `Number.prototype.toString`'s message), `toLocaleString()` (=
+  `toString()`, no locale data), `valueOf()` (all three `length` 0),
+  `[@@toStringTag]` `"BigInt"` (configurable only). `Object.prototype.toString`
+  then gives `[object BigInt]`.
+- **Unchanged builtins that now see BigInts**: `Number(1n)` is `1` (the
+  `Number` call and construct — not unary `+` — use `ToNumeric` and convert a
+  BigInt with `__bigint_to_f64`; `ConvertOp::ToNumber` stays the unary-`+` /
+  ToNumber conversion and `ConvertOp::NumberCall` is `Number(v)`, inlined at
+  the call site and in the `Number` constructor body: the number test inline,
+  anything else through `__number_value(v) -> i64` (`emit/bigint.rs`:
+  `__to_numeric`, then `__bigint_to_f64` of a BigInt); `NumberCall` is
+  numeric for the root classification and `yields_number`);
+  `Number.isInteger(1n)` / `isSafeInteger` / `isFinite` / `isNaN` are
+  `false` (no coercion); `parseInt(1n)` / `parseFloat` read `"1"`; `isNaN`,
+  `isFinite`, `Math.*`, `Date` setters throw (ToNumber); `String(1n)` is
+  `"1"`; `Object.is`, `Map`, `Set`, `includes` as above.
+
+#### 6.10.8 Opcount, diagnostics, conformance
+
+**Opcount** (`tests/opcount/snapshot.tsv`). The `bigints` gate (§6.10.9)
+confines the changes below to programs that can produce a BigInt: a program
+with the gate closed emits the pre-B2b operator, `ToNumeric` and
+`Number(x)` code and the pre-B2a `typeof`, ToBoolean, strict-equality and
+`IsObject` code, so its rows move only by the always-present guest tests of
+item 3 and by static-address shifts. In a program with the gate open the
+Number fast paths execute the same instructions as before (the new `block`
+/ `end` and the cold arms cost no fuel unless taken), but four mechanical
+changes move rows, and each moved row gets a reason cell in the stage that
+moves it:
+
+1. B2b: the cold arms of every `- * / % ** & | ^ << >> >>>`, unary `-` /
+   `~` and `++` / `--` site grow (a `__numeric_op` call and a `br` instead
+   of a `__to_number` call): `user_ops` of every row with such a site;
+   `fuel` only where a non-number operand is actually converted, except
+   that unary `-` / `~` on a number now run their own short inline code
+   (one `is_number` test, no constant-operand stash), and `++` / `--` on a
+   local open one more `block`.
+2. B2b: the root classification (§6.10.5): a local defined from
+   arithmetic over a non-numeric operand (a parameter, property read or call
+   result) is now rooted, adding shadow-stack stores (`user_ops` and `fuel`);
+   `Math.*` arguments that are arithmetic expressions gain their `is_number`
+   coercion test.
+3. B2a: `typeof` (one more `select`, every `typeof` site), `IsObject` (one
+   more type-byte test on heap values), ToBoolean of a non-string heap value
+   (the `len` test), strict equality of two strings (the BigInt type test
+   before `__str_eq`); in the guest, the BigInt tests of
+   `__same_value_zero`, `__map_hash`, `__loose_eq`'s fallback, `__to_number`,
+   `__prim_str`, `__msg_str`, `__to_object`, `__json_rep`, the primitive
+   receiver dispatch of `__get` and the `__own_keys` / `__has_own` /
+   `__delete` / `__for_in_keys` guards, and the realm image growing by
+   `%BigInt.prototype%` (later static addresses and intern slots shift).
+4. B2b: the non-local update forms (`NumericStep` replaces the `__add`-based
+   desugaring of `o.x++`, `cell++`, `global++`).
+
+**Diagnostics** (§8). Nothing BigInt-specific is a compile error (the
+literal and literal-key diagnostics are gone; their `tests/pattern_keys.rs`
+cases are positive tests); every BigInt error is a run-time `TypeError` /
+`RangeError` / `SyntaxError` as listed above.
+
+**Conformance.** `BigInt` is not in `tests/test262/unsupported-features.txt`.
+Of the 1 506 tests tagged `BigInt`, 395 are eligible (146
+`language/expressions`, 69 `built-ins/BigInt`, 59 `language/literals/bigint`,
+57 `DataView` BigInt accessors, 19 `BigInt64Array` / `BigUint64Array` and
+`%TypedArray%` tag tests not tagged `TypedArray`, 10 `intl402`, the rest in
+`Object`, `JSON`, `String`, `Map`, `Set`, `Promise`, `Array`, `Number`,
+`ArrayBuffer`, `Error`, annex B and `harness`; 39 negative, all literal
+syntax errors); the other 1 111 also need `TypedArray*` / `Atomics*` /
+`SharedArrayBuffer` / `Temporal` / `Reflect*` / `Intl*` or a skipped flag.
+Remaining BigInt limitations are in §13.
+
+#### 6.10.9 Compile-time gate (`bigints`)
+
+Most programs can never produce a BigInt, and they must not pay for one:
+not in module size (the operator cold arms would keep the kernels alive
+through static calls), not in opcount (cold arms, the `++` / `--` block,
+the extra rooting of arithmetic results). `Helpers::bigints`
+(`emit/mod.rs`, field `bigint_gate: BigIntGate::{Closed, Open}` next to
+`binary` and `proxy_gate`), computed once per program by
+`sections.rs::program_has_bigint` next to `program_has_binary` (§6.4) and
+`program_has_proxies` (§6.11), says whether a BigInt can exist.
+
+**Triggers.** The gate is open iff the program
+
+- has a BigInt literal (`IrNode::BigInt`, including a folded `-1n`);
+- names one of `BIGINT_NAMES` (`sections.rs`, next to `BINARY_NAMES`) as a
+  global reference (`GlobalGet` / `GlobalSet`), an intrinsic
+  (`GlobalIntrinsic::Ctor` of `BigInt`, `DataView` or a BigInt typed-array
+  kind) or a string constant (a static member key or any string literal,
+  which a computed access could use): `BigInt`, `BigInt64Array`,
+  `BigUint64Array`, `getBigInt64`, `getBigUint64`, `setBigInt64`,
+  `setBigUint64`, `DataView`;
+- uses the global object as a value (`sections.rs::holds_global`: the
+  intrinsic `GlobalIntrinsic::Global` — top-level `this`, or `globalThis`
+  while it is sealed, i.e. read only by static members — or a `GlobalGet`
+  of `globalThis` — any read once the global object is open:
+  `globalThis[k]`, `const g = globalThis`, aliases included), which reaches
+  `BigInt` by a computed name or by reflection — the rule of the Proxy and
+  `Reflect` gates (§6.11).
+
+These are every source of a BigInt value on this base: a literal; the
+`BigInt` function (`BigInt(v)`, and `asIntN` / `asUintN`, reachable only
+through it); the `%BigInt.prototype%` methods and the operators, which need
+a BigInt operand first; `__to_object`'s wrapper, likewise. `JSON.parse`,
+`Number`, `parseInt` and every other builtin produce no BigInt, the realm
+reaches `BigInt` only through the global object (a reflective walk such as
+`Object.getOwnPropertyDescriptors(globalThis)` names `globalThis`), and
+strict mode leaves no other path to the global object. Binary data
+(§6.2) produces a BigInt only from a `BigInt64Array` / `BigUint64Array`
+element or a `DataView` `getBigInt64` / `getBigUint64` call. A BigInt
+typed-array constructor is reachable only by its name or through the
+global object (`%TypedArray%` lists no subclasses, and a species
+constructor or `from` / `of` receiver must be named first), but a
+`DataView` reached by reflection
+(`Object.getOwnPropertyDescriptors(DataView.prototype)`) can call
+`getBigInt64` without naming it, so `DataView` itself is in
+`BIGINT_NAMES`. The Number typed arrays alone leave the gate closed.
+
+**What it switches.** With the gate closed `emit` first rewrites the IR to
+its Number-only shapes (`numeric.rs::lower_number_only`, on a copy of the
+program): `a ** b` (`BinOp::Exp`) becomes `MathCall Pow`, `Negate(x)` `-0 -
+x`, `BitNot(x)` `x ^ -1`, `ConvertOp::ToNumeric` / `NumberCall`
+`ToNumber`, and `NumericStep { arg, inc }` `arg + ±1` — or, for a postfix
+update's old value (`arg` is the store: `Assign`, `CellSet`, `GlobalSet`),
+`store - ±1` —, exactly the IR codegen produced before B2b. The emitters
+then branch on the flag:
+
+| site | gate closed | file |
+|---|---|---|
+| `- * / % & \| ^ << >> >>>` | `emit_number_binary`: stash, `emit_coerce_operands`, `emit_number_op` (the old `emit_arith` / `emit_mod` / `emit_bitwise` code) | `emit/numeric.rs` |
+| `++` / `--` of a local | `emit_coerce_number`, two numeric definitions, the inline step (no block, no `__to_numeric` / `__bigint_add_small` arm) | `emit/numeric.rs` |
+| member `++` / `--` | `ToNumber` read, `Binary(op, old, ±1)` step | `emit/object.rs` |
+| `ToNumeric`, `Number(x)` (also the `Number` constructor body) | the `ToNumber` path of `emit_convert_call` | `emit/numeric.rs` |
+| `+` with a heap operand | `__add` without the BigInt arm | `emit/convert.rs` |
+| relational | `__compare` without the BigInt arm and its three locals | `emit/convert.rs` |
+| `typeof` | no `bigint` select; the word fold stops at `symbol` | `emit/expr.rs` |
+| ToBoolean | the non-string heap arm is the constant `1` | `emit/stmt.rs` |
+| strict equality | `emit_is_string` tests and `__str_eq` only | `emit/numeric.rs` |
+| `IsObject` | no `TYPE_BIGINT` test | `emit/expr.rs` |
+| root classification, `yields_number` | every arithmetic operator but `+`, and `IncDec`, unconditionally numeric | `emit/roots.rs`, `emit/numeric.rs` |
+
+`classify` and `emit_is_object` take no `Helpers`, so `emit` also publishes
+the flag for the duration of the module through `roots::BigIntScope`
+(a thread-local, `true` outside an `emit`, the sound default). The
+shaker's `note_key` needs no change: on the Number-only IR the numeric
+operators are numeric for `classify_is_numeric`, as before B2b. With the
+gate closed no emitted body references `__numeric_op`, `__numeric_unary`,
+`__bigint_add_small`, `__to_numeric` or `__number_value`, so they and the
+kernels only they reach are shaken out; with it open everything is as
+§6.10.3–6.10.8 describe.
+
+**Soundness.** With the gate closed no BigInt can exist at run time: none
+of the sources above appears, and every other operation that returns a
+BigInt needs a BigInt operand. So the Number-only operator code is exact
+(no operand can take the BigInt arm it lacks), the pre-B2b rooting is
+sound (an arithmetic result or a stepped local is always a number and
+never needs a root), and the missing `typeof`, ToBoolean, equality and
+`IsObject` tests could only have been taken by a BigInt. With the gate open
+the operators, their rooting and the GC behave exactly as §6.10.5
+describes.
+
+**Cost model.** A gate-closed program pays nothing for BigInt, in user
+code or in the runtime:
+
+- *Kernels.* Every `Big` group body (`registry.rs`) is an `unreachable`
+  stub, shaken or not (`full_runtime`), so it looks up no string; the leaf
+  graph declares the eight non-allocating kernels without callees.
+- *Builtins.* The `BigInt` constructor, `asIntN` / `asUintN` and the
+  `%BigInt.prototype%` methods (`Builtin::is_bigint`) are `gated_off`
+  stubs like the binary-data ones (§6.4). `Builtin::ALL`, the funcref
+  table and the realm image are unchanged, so no index moves between a
+  gate-closed and a gate-open program; the image keeps the `BigInt` global,
+  the constructor, `%BigInt.prototype%` and their keys (the binary-data
+  rule, §6.4). Nothing can observe that their bodies are stubs: `BigInt`
+  is reached only by its name (a trigger) or through the global object
+  (`holds_global`, a trigger), and `%BigInt.prototype%` only from a BigInt
+  or the constructor.
+- *Always-present helpers.* `__same_value_zero`, `__map_hash`, the
+  `__loose_eq` fallback, `__to_number` (`throw_if_bigint`), `__prim_str`,
+  `__msg_str`, `__to_object`, the JSON serializer, the renderer's heap
+  leaves, `__get`'s and `__symbol_get`'s primitive-receiver dispatch,
+  `__prop_throw`'s receiver kind, `__nullish_throw`'s key and the
+  `__own_keys` / `__has_own` / `__delete` / `__for_in_keys` guards emit
+  their BigInt test and arm only under `Helpers::bigints`, each a local
+  `if` around the arm (no second body). The arms could only be taken by a
+  BigInt, which cannot exist (**Soundness**), so dropping them changes no
+  behavior; with them gone nothing calls the kernels and `%BigInt.prototype%`
+  is not named by any body.
+- *Data.* The BigInt-only static strings (`bigint::strings`,
+  `bigint::op_strings`, `builtins::bigint::STRINGS`) are interned only
+  with the gate open, in place in `collect_strings`'s order so a gate-open
+  program's layout is unchanged (a program using `typeof` still interns the
+  word `"bigint"` with the other seven). The static `0n`
+  (`abi::BIGINT_ZERO`), named only by the kernels, gets its data segment
+  only with the gate open (its address stays reserved).
+
+With the gate open every body, string and segment is emitted exactly as
+before.
+
+#### 6.10.10 Stages
+
+| stage | scope | files | tests (written per the no-local-run rule; CI runs them) |
+|---|---|---|---|
+| **B2a** value | `abi.rs` (`TYPE_BIGINT`, `BIGINT_*`, `CLASS_BIGINT`, `TYPEOF_STRINGS[7]`, `BIGINT_ZERO`); literals (`IrNode::BigInt`, static blocks, `-` folding); `__bigint_new` / `trim` / `eq` / `cmp` / `hash` / `to_string` / `string_to_bigint` / `to_f64` / `from_f64`; ToBoolean, `typeof`, ToNumber `TypeError`, ToString, ToPrimitive, `__to_numeric`, `__to_bigint`; the `TYPE_SYMBOL`-site audit (primitive vs object), primitive receivers, `CLASS_BIGINT` wrapper + empty `%BigInt.prototype%` skeleton, `__to_object`; renderer, `__msg_str`; strict equality, SameValue(Zero), `__array_search`, Map hash, loose equality; property keys (literal and `__to_key`); JSON `TypeError`; §4.1 / §5.2 / §5.7 / §6.9 / §7.2 / §8 text | `abi.rs`, `ir.rs`, `codegen/{expr,stmt}.rs`, `emit/{bigint,sections,registry,shake,roots,value,expr,stmt,render,dtoa,strtod,convert,runtime,props,realm,gc}.rs`, `emit/props/descriptor.rs`, `emit/builtins/{json,mod,map_set,array}.rs` | new `tests/bigint.rs` (literals, `typeof`, truthiness, rendering incl. nested and wrapper, ToString of multi-limb values in radix 10, equality / SameValueZero / Map keys, loose equality vs number / string incl. `NaN`, `±Infinity`, values above `2^64`, property keys, JSON `TypeError`, ToNumber `TypeError` through `+x` / `Math.abs`); `pattern_keys.rs` rewrites; `abi_drift_tests.rs` `TYPEOF_STRINGS[7]` |
+| **B2b** operators | `BinOp::Exp`, `Negate`, `BitNot`, `ToNumeric`, `NumericStep`; `emit_numeric_binary`, `__numeric_op`, `__numeric_unary`; every kernel of §6.10.4 except `as_n`; `__add` BigInt path; relational `__compare`; `emit_inc_dec`; root classification and `yields_number`; opcount reasons | `ir.rs`, `codegen/{expr,generator}.rs`, `emit/{numeric,bigint,convert,expr,roots}.rs`, `tests/opcount/snapshot.tsv` | new `tests/bigint_ops.rs` (every operator and compound form, relational operators vs number / string incl. `NaN`, `±Infinity`, non-integral numbers and unparsable strings, mixed-type `TypeError`s, `>>>` / unary `+` `TypeError`, division / remainder signs and `RangeError`, `**` negative exponent, bitwise and shifts on negatives across limb boundaries, huge shift counts, `++`/`--` on locals, cells, globals, members, generator slots, multi-limb `*` and `/` cross-checked against known products); a `gc_stress` variant module in the same file (`CompileOptions::gc_stress = 1`) over multi-limb loops (factorial of 200, a Fibonacci accumulator, divmod round trips) so every allocation collects while operands are live |
+| **B3** built-ins | `BigInt` ctor, `asIntN` / `asUintN` (`__bigint_as_n`), `%BigInt.prototype%` methods and `@@toStringTag`, `toString(radix)`, `Number(1n)` (`ConvertOp::NumberCall`), `__bigint_to_i64` / `__bigint_from_i64` | `ir.rs`, `codegen/*` (the `Number(..)` inline call), `emit/realm.rs`, new `emit/builtins/bigint.rs`, `emit/builtins/{mod,number}.rs`, `emit/bigint.rs` | new `tests/bigint_builtins.rs` (constructor coercions incl. strings in every radix, whitespace, syntax errors, `new BigInt` `TypeError`, `RangeError` for non-integers, `asIntN` / `asUintN` edge widths 0 / 1 / 64 / 65 and negative inputs, `toString` radices 2..36 on multi-limb values, `thisBigIntValue` errors, `Number(2n**1024n)` = `Infinity`, round-half-even at `2^53 + 1`), with a `gc_stress` variant for the radix conversions |
+| **B4** closeout | `BigInt` out of `unsupported-features.txt`; the §13 / §14 BigInt lines; `null[1n]` names the key `'1'` | `tests/test262/unsupported-features.txt`, `emit/object.rs`, `DESIGN.md` | `tests/bigint.rs` nullish-key message; a `gc_stress` bitwise / `++` `--` test in `tests/bigint_ops.rs` |
+### 6.11 Proxy and Reflect (phase 5b)
+
+**Status: implemented** (stages P2a-P4): the proxy block, `%Proxy%`,
+`Proxy.revocable`, the eleven object internal methods with their
+invariants, callable / constructor proxies, the integration paths and the
+`Reflect` namespace. The test262 runner no longer skips the `Proxy`,
+`proxy-missing-checks` and `Reflect*` features. The subsection names the
+code each part lives in; "Stages" records where the stages departed from
+the plan.
+
+**Scope.** ECMA-262 Proxy exotic objects (§10.5: all thirteen internal
+methods with every invariant check, `ProxyCreate`, `Proxy.revocable`) and the
+`Reflect` namespace (§28.1: all thirteen functions). None of the three
+feature flags is skipped: `proxy-missing-checks` names the invariant checks that
+ES2020-ES2022 added (`deleteProperty` on a non-extensible target,
+`getOwnPropertyDescriptor` / `defineProperty` reporting a non-writable view of
+a writable non-configurable target property; three tests). They are part of
+the current spec and are implemented, so the flag is enabled with the
+other two.
+
+**Block.** A proxy is a `TYPE_PROXY = 20` block of 48 bytes
+(`abi::PROXY_BLOCK_SIZE`, size class 3):
+
+| offset | size | field |
+|---|---|---|
+| 0 | 4 | header: kind `20`; flags (byte 2) `8` `CONSTRUCTOR` and `32` `SELF_ALLOC`, both set iff `IsConstructor(target)` at creation (the same bit values as `FUNC_FLAG_CONSTRUCTOR` / `FUNC_FLAG_SELF_ALLOC`, `const`-asserted, so `emit_is_constructor` and the `SELF_ALLOC` test of `emit_construct` read them unchanged); byte 3 `1` `PROXY_CLASS_CALLABLE` iff `IsCallable(target)` at creation |
+| 4 | 4 | `props: u32` — the proxy's own table, holding **private-name entries only** (below); `0` until the first one |
+| 8 | 8 | `proto: i64` — always `null`, never read as a prototype |
+| 16 | 4 | `func_idx: u32` (`= FUNC_INDEX_OFFSET`) — the funcref slot of the `ProxyCall` trampoline when callable, else `0` |
+| 20 | 4 | reserved, `0` |
+| 24 | 8 | `env: i64` (`= FUNC_ENV_OFFSET`) — the proxy itself when callable, else `undefined` |
+| 32 | 8 | `target: i64` (`abi::PROXY_TARGET_OFFSET`) — `[[ProxyTarget]]`, `null` once revoked |
+| 40 | 8 | `handler: i64` (`abi::PROXY_HANDLER_OFFSET`) — `[[ProxyHandler]]`, `null` once revoked |
+
+A proxy is not in the object family (§5.1): it keeps the 16-byte prefix shape
+so an accidental prefix read sees "no table, `null` prototype", but every
+property helper tests the kind first and takes the proxy path (below). The
+call fields sit where a `TYPE_FUNCTION` keeps them, so every existing
+`call_indirect` sequence (`env` @24, `func_idx` @16, §4.3) dispatches a
+callable proxy to its trampoline without change. Revocation writes `null` to
+`target` and `handler`; the flags, the class byte, `func_idx` and `env` stay,
+so a revoked callable proxy is still callable for `typeof` and `IsCallable`
+(its call then throws), as the spec requires.
+
+- **`typeof`** (`emit_typeof_node`, `emit/expr.rs`): `"function"` for a
+  `TYPE_PROXY` with `PROXY_CLASS_CALLABLE`, else `"object"`.
+- **`IsCallable`**: `emit_is_function` (`emit/value.rs`) becomes the
+  `IsCallable` test: kind `TYPE_FUNCTION`, or kind `TYPE_PROXY` with
+  `PROXY_CLASS_CALLABLE` (it takes `Helpers` and adds the proxy arm only
+  under the gate below). Its call sites are `IsCallable` uses followed by a
+  call through `func_idx` / `env`, which is valid on a callable proxy. The
+  kind test alone is `emit_is_function_block`, used by `BoundCall`'s
+  `new.target` identity test (it reads `env`); `Function.prototype.toString`
+  and `bind` accept a callable proxy and test the kind themselves under the
+  gate (below); `__fn_name` and `__render_function` (§6.9) already test
+  the kind byte directly. The `BOUND` test of `instanceof` stays as it is: a
+  proxy never carries flag `64`.
+- **`IsConstructor`**: `emit_is_constructor` (`emit/expr.rs`) accepts kind
+  `TYPE_FUNCTION` or (under the gate) `TYPE_PROXY` with flag `8`.
+- **`emit_is_object`**: a proxy is an object (not a string or symbol)
+  already.
+- **GC** (`__gc_trace`, `emit/gc.rs`): a new arm for kind `20` traces raw
+  `props @4` (the private entries' table), jsvals `proto @8` (always
+  `null`), `env @24` (itself or `undefined`), `target @32`, `handler @40`.
+  A revoked proxy traces two `null`s, so its target and handler can be
+  collected. A proxy can be a `WeakMap` key, `WeakRef` target or registry
+  target like any object (identity).
+
+**Reachability gate.** A proxy exists only after `new Proxy` or
+`Proxy.revocable` ran, so every proxy arm below is emitted only under a new
+compile-time fact (`Helpers::proxies()`, the `ProxyGate` field set by
+`emit/sections.rs::program_has_proxies` from the IR): the program names
+`Proxy` (a global read or write, or the string `"Proxy"`, which covers a
+member or property name and a string literal) or holds the global object at
+all (`sections.rs::holds_global`, which can find `Proxy` by a run-time key;
+a superset of `GlobalUse::Open`, kept simple because no opcount program uses
+`globalThis`). That is `IrNode::Intrinsic(Global)` (a top-level `this`, or
+`globalThis` while sealed) **and** `IrNode::GlobalGet` of `globalThis`: once
+the global object is open (`globalThis[k]`, `const g = globalThis`) the
+`globalThis` read is a global-object lookup, not the intrinsic. Missing that
+second form left `new globalThis["Pro" + "xy"]({}, {})` running the
+`unreachable` stub. Without it the emitted
+code is byte-for-byte what it is today (no opcount change), and the
+`__proxy_*` helpers are never called, so runtime shaking (§4.2) stubs them.
+With it `has_accessors` is forced on: a trap runs user code at any property
+access, so every member access keeps its post-call exception check.
+
+**Keys reach traps intact.** Today a lookup-only key conversion
+(`__to_key(v, 0)`) returns `0` for a string no table ever used, and `__get`,
+`__has`, `__delete`, `__own_desc` and `__own_enum` answer "absent
+everywhere" for key `0`. A trap must receive the real key, so under
+`proxies` `emit_to_key` treats `insert = 0` as `1` (the conversion always
+interns; the weak intern table reclaims such keys, §5.3), and every
+`__intern_find` whose result can reach a property helper on a user object
+interns instead. Keys handed to a trap are the interned string block or the
+symbol block, boxed as `HEAP | key`.
+
+**The trap protocol.** New file `emit/props/proxy.rs`; its helpers are rows
+appended to the end of `registry::Extra` (no other group moves). Each
+`__proxy_<m>(p, ..)` helper:
+
+1. reads `target` (`@32`) into a rooted local **before** anything else (the
+   spec reads `[[ProxyTarget]]` before `GetMethod`, and a handler getter may
+   revoke the proxy);
+2. calls `__proxy_trap(p: i32, name: i32) -> i64`
+   (`ValidateNonRevokedProxy` + `GetMethod(handler, name)`): `handler ==
+   null` throws `TypeError: Cannot perform '<name>' on a proxy that has been
+   revoked`; else `__get(handler, name)` (the handler may itself be a
+   proxy); `undefined` / `null` yields `undefined`, a non-callable value
+   throws `TypeError: proxy trap '<name>' is not a function`;
+3. on `undefined` forwards to the target's internal method (the generic
+   helper, which is itself proxy-aware, so proxy chains recurse);
+4. otherwise calls the trap with `this = handler` through `call_spilling`
+   (`emit/builtins/array.rs`, `push_call`'s core), passing **every**
+   argument (up to four:
+   `target, key, value, receiver`), so under a small `K` the surplus goes in
+   a fresh spread argument array, never dropped (the phase-4 args-past-`K`
+   bug class);
+5. checks the invariants below, each failure a `TypeError`.
+
+The messages are five keyed `__prop_throw` modes (`emit/mod.rs`
+`PROP_KEYED_MSGS`; L1 allotted `28`..`35` to this workstream):
+`28` `PROP_THROW_PROXY_REVOKED` (key = the trap name: `Cannot perform
+'<trap>' on a proxy that has been revoked`), `29` `PROP_THROW_PROXY_TRAP`
+(key = the trap name: `proxy trap '<trap>' is not a function`), `30`
+`PROP_THROW_PROXY_FALSISH` (key = the property: `proxy trap returned
+falsish for property '<key>'`, a refusing `set` / `defineProperty` /
+`deleteProperty` in a throwing context), `31` `PROP_THROW_PROXY_INVARIANT`
+(`proxy trap result for '<key>' violates an invariant`; the traps without a
+key, `ownKeys` included, pass the trap name), `32`
+`PROP_THROW_PROXY_FALSISH_OP` (key = the trap name: `'<trap>' on proxy:
+trap returned falsish`, a refusing `setPrototypeOf` / `preventExtensions`;
+one fragment pair cannot hold both a trap and a key, hence two falsish
+modes). Every helper here
+is a safepoint (it runs user code and allocates): its locals follow the
+`FnBuilder` root classes (§5.7), and `emit/roots.rs::helper_graph` declares
+`__test_integrity` a leaf only without the gate (with it, its callee
+`__proxy_is_extensible` is undeclared, so it is a safepoint);
+`__protos_indexless` stays a leaf (its proxy arm only returns `0`). A helper
+returning `i32` returns `0`, one returning `i64` `undefined`, with an
+exception pending; callers test `$exc_pending`.
+
+**New generic helpers** (`emit/props.rs` / `emit/props/descriptor.rs`; each
+answers for any object and takes the proxy path on kind `20`):
+
+| helper | meaning | users |
+|---|---|---|
+| `__get_proto(v: i64) -> i64` | `O.[[GetPrototypeOf]]()`: `proto @8`, or `__proxy_get_proto` | `Object.getPrototypeOf`, `Reflect.getPrototypeOf`, the `__proto__` getter, `isPrototypeOf`, `__lookupGetter__` / `__lookupSetter__`, `bind` (`function.rs`, the target's `proto`), the `instanceof` walks, `__for_in_keys` |
+| `__own_prop(obj: i64, key: i32, list: i32) -> i32` | `O.[[GetOwnProperty]](P)` as a complete record `[desc, value, get, set]` (§6.3) appended to the array `list`; `1` present, `0` absent | the proxy invariant checks, `__has_own`'s and `__own_enum`'s proxy arms, the receiver step of `OrdinarySet`, `TestIntegrityLevel` and `SetIntegrityLevel` over a proxy |
+| `__desc_compatible(ext: i32, d: i32, cur: i32) -> i32` | `IsCompatiblePropertyDescriptor(Extensible, Desc, Current)` (`ValidateAndApplyPropertyDescriptor` with `O = undefined`); `d` / `cur` are the element addresses of two four-slot records (the caller keeps their array rooted); `cur = 0` is "absent" | `__proxy_own_prop`, `__proxy_define_own` |
+| `__is_array(v: i64) -> i32` | `IsArray`: kind `TYPE_ARRAY`; a proxy recurses into its target, a revoked one throws `PROXY_REVOKED` (key `"IsArray"`) | `Array.isArray`, `Object.prototype.toString`, `JSON.stringify` (value and replacer list), the `JSON.parse` reviver, `ArraySpeciesCreate`, `IsConcatSpreadable`, `FlattenIntoArray` |
+| `__set_bool(target: i64, key: i32, v: i64, recv: i64) -> i32` | `target.[[Set]](P, V, Receiver)` returning the boolean: a third body of `emit_set_from` (the `__super_set` shape) in a non-throwing mode, where each failure of the receiver step (`emit_receiver_set`: a primitive receiver, an own accessor or read-only property, a rejected define) returns `0` | `Reflect.set`, the trap-less `[[Set]]` of a proxy |
+
+`__own_prop`'s ordinary arm reads the same state as `__own_desc` (one
+emitter, `descriptor.rs::emit_own_lookup`, shared by both). `__desc_compatible`
+(`descriptor.rs`, an `Extra` row, `__get_proto` / `__own_prop` / `__set_bool`
+too) restates `__define_own`'s non-configurable rejection rules over two
+records: a record argument is the address `x` whose fields sit at `x +
+ELEMS_DATA_OFFSET + 8k` (element store base plus `32 * index`). Factoring
+`__define_own`'s validation block, which works on a table entry and
+interleaves the array `length` and dictionary-mode paths, was not worth the
+churn in a shared helper. Records follow the descriptor encoding of §6.3;
+"complete" means all three presence bits plus value or `get` / `set`
+(`CompletePropertyDescriptor`).
+
+**Internal methods.** For each, the proxy helper, the existing helpers that
+hand off to it, the trap-less forward, and the invariant checks (each a
+`TypeError`, `PROXY_INVARIANT` unless noted):
+
+- **[[GetPrototypeOf]]** — `__proxy_get_proto(p) -> i64`; forward
+  `__get_proto(target)`. The result must be an object or `null`; when
+  `IsExtensible(target)` is false it must be `SameValue` with
+  `target.[[GetPrototypeOf]]()`.
+- **[[SetPrototypeOf]]** — `__proxy_set_proto(p, v) -> i32`; hook: the entry of
+  `__set_proto` (whose result becomes `PROP_THROW_PROXY_FALSISH` for a
+  falsish proxy result; `0` stays success), and its cycle walk stops (no
+  cycle) at a proxy link (`OrdinarySetPrototypeOf` step 8.c.i); forward
+  `__set_proto(target, v) == 0`. `ToBoolean(trap result)`; false returns
+  false; when `IsExtensible(target)` is false, `v` must be `SameValue` with
+  `target.[[GetPrototypeOf]]()`. Callers of `__set_proto`
+  (`Object.setPrototypeOf`, the `__proto__` setter, `Reflect.setPrototypeOf`)
+  now check `$exc_pending` after it.
+- **[[IsExtensible]]** — `__proxy_is_extensible(p) -> i32`; hook: the entry of
+  `__test_integrity` at level `0`; forward `__test_integrity(target, 0)`.
+  `ToBoolean(trap result)` must equal `IsExtensible(target)`. Levels `1` /
+  `2` on a proxy run the generic `TestIntegrityLevel`: `IsExtensible` (true
+  → false), then `__own_keys(p, OWN_ALL_KEYS)` and one `__own_prop` per key.
+- **[[PreventExtensions]]** — `__proxy_prevent_ext(p) -> i32`; hook: the entry
+  of `__set_integrity`, which now returns `i32` status (`1`, or `0` when a
+  proxy refuses); forward `__set_integrity(target, 0)`. A true result with
+  `IsExtensible(target)` still true throws. Levels `1` / `2` on a proxy run
+  the generic `SetIntegrityLevel`: `PreventExtensions` (false → status `0`),
+  `__own_keys(p, OWN_ALL_KEYS)`, then per key `__define_own` of
+  `{configurable: false}` (sealed) or, after `__own_prop`, `{configurable:
+  false}` for an accessor / `{configurable: false, writable: false}` for data
+  (frozen); a rejection throws (`DefinePropertyOrThrow`).
+  `Object.preventExtensions` / `seal` / `freeze` throw `PROXY_FALSISH` on
+  status `0`; `Reflect.preventExtensions` returns it.
+- **[[GetOwnProperty]]** — `__proxy_own_prop(p, key, list) -> i32`; hooks:
+  `__own_prop`, `__own_desc` (which builds `FromPropertyDescriptor` from the
+  record), `__has_own`, `__own_enum`; forward `__own_prop(target, ..)`. The
+  trap result must be an object or `undefined`. `undefined`: absent target
+  property → absent; a non-configurable target property, or a present one
+  on a non-extensible target, throws. Otherwise `__to_desc` (ToPropertyDescriptor)
+  then completed in place; `__desc_compatible(IsExtensible(target), result,
+  target)` must hold; a non-configurable result needs a present,
+  non-configurable target property, and a non-configurable non-writable
+  result needs a non-writable target property (`proxy-missing-checks`).
+- **[[DefineOwnProperty]]** — `__proxy_define_own(p, key, desc, value, get,
+  set) -> i32` (`DEFINE_OK` / `DEFINE_REJECT`); hooks: the entry of
+  `__define_own`, and the entry of `__define` for a non-private key (the
+  complete record built from `attrs`, an `ACCESSOR` value split into
+  `get` / `set`; `DEFINE_REJECT` throws `PROXY_FALSISH`); forward
+  `__define_own(target, ..)`. The trap receives `FromPropertyDescriptor(Desc)`
+  with only the present fields (a fresh object). `ToBoolean` false →
+  `DEFINE_REJECT`. Then with `targetDesc = __own_prop(target)`: absent and
+  target not extensible throws; absent and `configurable: false` requested
+  throws; present and not `__desc_compatible(ext, Desc, targetDesc)` throws;
+  `configurable: false` requested over a configurable target property throws;
+  a non-configurable writable target data property with `writable: false`
+  requested throws (`proxy-missing-checks`). `__define_own` may now leave an
+  exception pending on any object (until now only an array's `length`), so
+  every caller that can receive a user object checks `$exc_pending`:
+  `Object.defineProperty` / `defineProperties` / `create`
+  (`object_static.rs::emit_apply`), `emit_receiver_set`,
+  `json.rs`'s reviver `CreateDataProperty`, and the `CreateDataPropertyOrThrow`
+  arm in `array.rs` (the non-array branch at the `__prop_find` probe, which
+  takes `__define_own` on a proxy instead of reading a table).
+- **[[HasProperty]]** — `__proxy_has(p, key) -> i32`; hook: every level of the
+  `__has` walk; forward `__has(key, target)`. On a false result, a present
+  target property that is non-configurable, or present on a non-extensible
+  target, throws.
+- **[[Get]]** — `__proxy_get(p, key, recv) -> i64`; hooks: every level of
+  `emit_get_from` (`__get` and `__super_get`) and of `__symbol_get` (a proxy
+  level is tested before the `HAS_SYMBOL_KEYS` shortcut); forward
+  `__super_get(target, key, recv)` (that is `[[Get]]` with an explicit
+  receiver). With a non-configurable target property: a non-writable data
+  property needs `SameValue(result, value)`; an accessor without a getter
+  needs `undefined`.
+- **[[Set]]** — `__proxy_set(p, key, v, recv) -> i32`; hooks: every level of
+  `emit_set_from` (`__set`, `__super_set`, `__set_bool`; in the throwing
+  forms a `0` throws `PROXY_FALSISH`) and of `__proto_set` (the element-store
+  chain walk of §5.4: a proxy owner consumes the store, a `0` throws);
+  forward `__set_bool(target, key, v, recv)`. `ToBoolean` false → `0`. With a
+  non-configurable target property: a non-writable data property needs
+  `SameValue(v, value)`; an accessor without a setter throws.
+- **[[Delete]]** — `__proxy_delete(p, key) -> i32`; hook: the entry of
+  `__delete`, which gains a `strict: i32` parameter and an `i32` result
+  (`strict = 1`: the `delete` operator and `DeletePropertyOrThrow` in the
+  `Array.prototype` bodies, throwing as today, a falsish proxy
+  `PROXY_FALSISH`; `strict = 0`: `Reflect.deleteProperty` and the
+  `JSON.parse` reviver, which return the boolean); forward `__delete(target,
+  key, 0)`. On a true result, a non-configurable target property throws, and
+  so does a present one on a non-extensible target (`proxy-missing-checks`).
+- **[[OwnPropertyKeys]]** — `__proxy_own_keys(p, mode) -> i64` (a fresh dense
+  array, already filtered by the `__own_keys` `mode` below); hook: the entry
+  of `__own_keys`; forward `__own_keys(target, OWN_ALL_KEYS)`. `CreateListFromArrayLike(trapResult, « String, Symbol »)`: a
+  non-object throws; `ToLength(Get(r, "length"))` then `Get(r, i)` per index;
+  an element that is neither a string nor a symbol throws; strings are
+  interned (`__intern`), so the keys compare by address and the array is a
+  key array like every `__own_keys` result; a duplicate throws (a quadratic
+  scan; key lists are short). Then `IsExtensible(target)` and the target's
+  keys split by `__own_prop` into configurable / non-configurable: an
+  extensible target with no non-configurable key returns the list; every
+  non-configurable key must be in it; for a non-extensible target every
+  target key must be in it and nothing else may be.
+  `__proxy_own_keys` then filters by `mode`: `OWN_ALL` the strings, `OWN_SYMBOLS`
+  the symbols, `OWN_ALL_KEYS` everything (trap order, not sorted);
+  `OWN_KEYS` / `OWN_VALUES` / `OWN_ENTRIES` are `EnumerableOwnProperties`:
+  per string key one `__proxy_own_prop` (kept when present and enumerable)
+  immediately followed, for values and entries, by `__proxy_get(p, k, p)`.
+- **[[Call]] / [[Construct]]** — below.
+
+**Ordinary walks meeting a proxy.** A prototype chain may contain a proxy at
+any level (`Object.setPrototypeOf(o, p)`, `Object.create(p)`, a class whose
+`prototype`'s `[[Prototype]]` is a proxy, a proxy installed in a realm
+prototype's chain). Each loop tests the kind at the top of every iteration,
+the first included, and hands the rest of the operation to the proxy with the
+original receiver: `__get` / `__super_get` / `__symbol_get` →
+`__proxy_get(q, key, recv)`; `__set` / `__super_set` / `__set_bool` /
+`__proto_set` → `__proxy_set(q, key, v, recv)`; `__has` →
+`__proxy_has(q, key)`; `__for_in_keys` → the proxy level enumerates through
+traps (below); `__protos_indexless` → `0` (a proxy may answer any index, so
+holes take `__proto_elem`, whose `__has` / `__get` reach the traps). The
+receiver step of `OrdinarySet` (`emit_receiver_set`, used by `__super_set`
+and `__set_bool`) meets a proxy **receiver** when a trap-less proxy forwards
+`[[Set]]` to an ordinary target: it then runs `OrdinarySetWithOwnDescriptor`
+steps 2.c-e through the proxy — `__own_prop(recv)` (the
+`getOwnPropertyDescriptor` trap), an accessor or non-writable result fails,
+a present one is `__define_own(recv, key, {value})`, an absent one
+`CreateDataProperty` (`__define_own` with `DESC_DATA_DEFAULT`), both the
+`defineProperty` trap. The other single-object helpers (`__delete`,
+`__define`, `__define_own`, `__own_desc`, `__own_keys`, `__own_enum`,
+`__has_own`, `__set_proto`, `__set_integrity`, `__test_integrity`,
+`__copy_data`'s source) test the kind once at entry. `__prop_find` stays a raw
+table probe and is never called on a proxy except for a private key
+(`__private_find`); its three other non-intrinsic callers get a proxy arm:
+`json.rs` (the reviver's configurable probe: on a proxy, `__delete(.., 0)`
+with the result ignored), `iterator.rs` (`SetterThatIgnoresPrototypeProperties`:
+`__own_prop` on a proxy `this`), and `array.rs` (above).
+
+- **`for-in`** (`__for_in_keys`): at a proxy level, `__proxy_own_keys`, then
+  for each string key not yet seen one `__proxy_own_prop` (an enumerable
+  present key is added; every key is marked seen), then the next level is
+  `__proxy_get_proto(p)`. The snapshot rule is unchanged.
+- **`CopyDataProperties`** (`__copy_data`, object spread and rest): a proxy
+  source takes the generic order — `__own_keys(src, OWN_ALL_KEYS)`, then per
+  key not excluded `__own_prop` (enumerable?) and `__get(src, k)`.
+- **`Object.assign`, `defineProperties` / `create`,
+  `getOwnPropertyDescriptors`, object rest**: already `__own_keys(..,
+  OWN_ALL_KEYS)` followed by per-key `__own_enum` / `__own_desc` / `__get`,
+  which become trap calls on a proxy in spec order.
+
+**Callable and constructor proxies.** `new Proxy(target, handler)` with a
+callable target stores the funcref slot of the new internal builtin
+`Builtin::Proxy(ProxyOp::Call)` (a trampoline like `BoundCall`, `emit/builtins/proxy.rs`)
+in `func_idx` and the proxy in `env`. Every call site kind reaches it through
+the unchanged `call_indirect` sequence once its callability test accepts the
+proxy: direct-value and method calls (`emit_call_indirect`, the method call
+paths, the shared `MethodCall` builtin), `new` and `super(..)`
+(`emit_construct`: `IsConstructor` reads flag `8`, and flag `32` skips the
+`this` allocation, since a proxy's `[[Construct]]` never runs
+`OrdinaryCreateFromConstructor` itself), spread calls (`emit_call_spread`,
+`$__spread_args`), builtin-to-user calls (`call_spilling` / `push_call`:
+array callbacks, `forEach`, replacers, `then` reactions through `__invoke1`,
+accessors through `emit_accessor_call`, `@@toPrimitive`, `@@hasInstance`,
+iterator methods), bound functions (`BoundCall` calls or constructs its
+target), and `Function.prototype.call` / `apply`. The trampoline:
+
+1. decodes `argc` (the construct marker, §7.6) and, before any user code
+   runs, copies the `n` arguments (`K` slots, then `$__spread_args` past
+   `K`; `store_args` of `emit/builtins/function.rs`) into a fresh array, so
+   no `$__spread_args` snapshot is needed later; it snapshots `$__this` and
+   `$__new_target` at entry;
+2. reads `target`; `__proxy_trap(p, "apply" | "construct")`;
+3. **call**, trap absent: `call_with_array(target, this, args)`; trap present:
+   `Call(trap, handler, «target, this, argsArray»)` through `push_call`;
+4. **construct** (only reachable with flag `8`, so the target is a
+   constructor), trap absent: an `IrNode::Construct { callee: target, spread:
+   argsArray, new_target: Some(newTarget) }` exactly like `bound_construct`
+   (so a non-`SELF_ALLOC` target allocates `this` from `Get(newTarget,
+   "prototype")`, which is the `get` trap when `newTarget` is the proxy
+   itself); trap present: `Call(trap, handler, «target, argsArray,
+   newTarget»)` whose result must be an object (else `TypeError: proxy
+   [[Construct]] must return an object`).
+
+`new.target` is whatever the construct site set: the proxy for `new P()`,
+the derived class for `super(..)` in `class B extends P`, the explicit one
+for `Reflect.construct`. `class B extends P` needs nothing new: the heritage
+check is `emit_is_constructor`, `Get(P, "prototype")` is the `get` trap, and
+`GetSuperConstructor` reads `B`'s ordinary `proto`.
+
+**Private names** act on the proxy object itself and never trap (§7.6): the
+proxy's own `props` table holds its private entries, so `__private_find`,
+`__private_get`, `__private_set`, `__private_brand` and `__private_in` work
+unchanged; `__private_add` reaches `__define`, whose private-key test runs
+before its proxy test (raw append, no not-extensible check). No other walk
+reads a proxy's table: they all take the proxy path first, so the entries
+stay invisible. A base constructor returning a proxy lets a derived class
+install fields: public ones through `__define` (the `defineProperty` trap),
+private ones on the proxy's table.
+
+**Revocation.** `Proxy.revocable(target, handler)`
+(`Builtin::Proxy(ProxyOp::Revocable)`) runs `ProxyCreate`, makes the revoke
+function — a `TYPE_FUNCTION` with the funcref slot of the internal
+`Builtin::Proxy(ProxyOp::Revoke)` and `env` = the proxy
+(`emit_settler_value`, as the promise combinators make their element
+functions), info name `""`, `length` 0, not a constructor — and returns a
+fresh ordinary object with own `proxy` then `revoke` (`CreateDataProperty`).
+The revoke function writes `null` into the proxy's `target` and `handler` and
+returns `undefined`; a second call writes them again (idempotent; the spec
+clears `[[RevocableProxy]]`, which only frees the 48-byte block earlier).
+Every trap on a revoked proxy throws `PROXY_REVOKED` from `__proxy_trap`,
+`IsArray` of one throws, and the renderer prints it as `<Revoked Proxy>`.
+
+**`ProxyCreate`** (`Builtin::Proxy(ProxyOp::Ctor)`, `SELF_ALLOC`): called without `new`
+throws `TypeError: Constructor Proxy requires 'new'`; a non-object target or
+handler throws `TypeError: Cannot create proxy with a non-object as target or
+handler` (a revoked proxy is an acceptable target or handler); then the block
+above (`gc::emit_alloc_const`, 48 bytes), callable / constructor bits from
+`emit_is_function` / `emit_is_constructor` of the target (which accept a
+proxy target); a callable one gets the `ProxyOp::Call` funcref slot in
+`func_idx` and itself in `env`. Both arguments are
+read before any user code runs (there is none), so no snapshot.
+
+**Integration paths.**
+
+- **`Array.isArray`** (`IrNode::IsArray`, `emit/expr.rs`): the inline
+  `TYPE_ARRAY` test, then `__is_array` for a `TYPE_PROXY` operand.
+- **`instanceof`**: `GetMethod(C, @@hasInstance)` is `__symbol_get` (the `get`
+  trap on a proxy `C`); `IsCallable(C)` accepts a callable proxy;
+  `OrdinaryHasInstance` reads `Get(C, "prototype")` (trap) and its chain walk
+  (`emit_proto_chain_match`, `emit/object.rs`, used by the generic tail and
+  by the sealed fast arm) calls `__get_proto` for every step under the gate
+  instead of loading `proto @8` (the `getPrototypeOf` trap on a proxy link,
+  exceptions propagated). `isPrototypeOf` walks the same way.
+- **`Object.prototype.toString`** (`builtins/object.rs::emit_to_string`): for a
+  proxy, the builtin tag comes first (spec order): `__is_array` (may throw) →
+  `"Array"`, else `PROXY_CLASS_CALLABLE` → `"Function"`, else `"Object"`;
+  then `Get(O, @@toStringTag)` (the trap) overrides it when a string.
+- **`JSON.stringify`** (`builtins/json.rs`, `__json_rep`): a callable proxy is
+  omitted like a function; `__is_array` decides the array form, whose
+  elements of a proxy come from `Get(value, "length")` and `Get(value, i)`
+  (no store read); an object proxy's keys are `__own_keys(value, OWN_KEYS)`
+  (one `getOwnPropertyDescriptor` trap per key) and its values `__get`; the
+  replacer's property list uses `__is_array` too. A proxy is never a
+  wrapper (it has no `[[NumberData]]` etc.), so no unwrapping. The
+  `JSON.parse` reviver (`__json_revive`) likewise uses `__is_array`, `Get`
+  of `length`, `__own_keys(.., OWN_KEYS)`, `__delete(.., 0)` and
+  `__define_own`.
+- **`Object.keys` / `values` / `entries`, `getOwnPropertyNames` /
+  `Symbols`, `Reflect.ownKeys`, object spread / rest, `for-in`**: the
+  `__own_keys` / `__copy_data` / `__for_in_keys` arms above.
+- **`Array.prototype.concat`**: `IsConcatSpreadable` is `__symbol_get(O,
+  @@isConcatSpreadable)` (trap), then `__is_array`; a proxy element always
+  takes the generic `LengthOfArrayLike` + per-index `HasProperty` / `Get`
+  path, as every `Array.prototype` body does for a proxy receiver (`is_array`
+  and `indexless_array` in `builtins/array.rs` stay `TYPE_ARRAY` only, so no
+  store fast path ever sees a proxy). `ArraySpeciesCreate` uses `__is_array`
+  before `Get(O, "constructor")`.
+- **`Function.prototype.toString`** of a callable proxy:
+  `function () { [native code] }` (the `NativeFunction` form without a name);
+  a non-callable proxy throws the existing `TypeError`.
+- **`Function.prototype.bind`** of a callable proxy: `proto` from
+  `__get_proto(target)` (the `getPrototypeOf` trap, then the `length` / `name`
+  reads, in spec order), `CONSTRUCTOR | SELF_ALLOC` from flag `8`.
+- **Renderer** (§6.9, `emit/render.rs`): no trap ever runs. `__render_heap`
+  unwraps a `TYPE_PROXY` to its target (repeatedly, for proxy chains) and
+  renders the target as Node does without `showProxy`
+  (`{ a: 1 }`, `[Function: f]`); a revoked proxy prints `<Revoked Proxy>`.
+- **`ToPrimitive`, `ToPropertyKey`, `GetIterator`, promise thenables,
+  `Symbol.iterator` / `asyncIterator` / `species` / `match` reads**: all go
+  through `__get` / `__symbol_get`, hence through the traps.
+
+**Fast paths and guards** (§6.4). Proxies cannot be watched intrinsics and
+are rejected by every receiver test, so most guards are already safe:
+
+- `ProtoGuard`, the `GetIterator` fast paths, `.length`, the
+  `ArraySpeciesCreate` / `SpeciesConstructor` identity tests and the
+  `NamespaceGuard` match a kind byte or an intrinsic identity a proxy never
+  has: a proxy receiver takes the generic path (`MethodCall`, the protocol,
+  `__get`). Safe, no change.
+- A proxy installed **behind** a realm prototype (`Object.setPrototypeOf(
+  Array.prototype, p)`) goes through `__set_proto` on a watched table and sets
+  its dirty bit; writes through a trap-less proxy whose target is a realm
+  prototype land in `__set` / `__define` / `__define_own` / `__delete` on the
+  watched table and set its bit; `%Object.prototype%` cannot take a new
+  prototype at all. Safe, no change.
+- `__protos_indexless`: **needs the proxy arm** (`0` on a proxy link);
+  without it a proxy prototype reads as "no index keys" and an array hole
+  would skip its `get` trap. This is the only fast-path guard that needs a
+  new test; no new dirty bit is needed.
+- `__symbol_get`: **needs the proxy arm** before its `HAS_SYMBOL_KEYS`
+  shortcut (a proxy's `props` is `0`).
+- The `instanceof` fast arm: **needs** the `__get_proto` step in
+  `emit_proto_chain_match` (above); its intact test reads only static realm
+  constructors and stays.
+- There are no inline caches and no shape assumptions on objects that are
+  not freshly allocated literals or class instances (§13), and member access
+  always calls `__get` / `__set` except the kind-tested `.length`.
+- The global object is a static ordinary block and is never a proxy. Its
+  prototype chain may hold one (`Object.setPrototypeOf(globalThis, p)`); an
+  unresolved name is then `HasProperty` + `Get` on the global object (§6.4),
+  so the `has` and `get` traps run through the ordinary hand-off. Sealed
+  names never consult the global object (escaping `globalThis` unseals
+  them).
+- Runtime shaking: the proxy arms exist only under `proxies` (above);
+  `Proxy` and `Reflect` are realm entries kept by their key lookups like
+  every global. Because that match ignores the object a key is looked up
+  on, the trap names (`get`, `set`, `has`, `apply`, `construct`, ...) keep
+  the like-named `Reflect` functions and the internal `Proxy` builtins are
+  always kept, so both families are gated at emission
+  (`builtins::gated_off`): with `proxies` closed every `Builtin::Proxy` body
+  is an `unreachable` stub, and with the **`Reflect` gate** closed
+  (`Helpers::reflect()`, `ReflectGate`, `sections.rs::program_has_reflect`:
+  the program names `Reflect` — a global read or write or the string
+  `"Reflect"` — or holds the global object) every `Builtin::Reflect` body
+  is. A stub records no shake use. With the gate open, `Reflect.get` and
+  `Reflect.getOwnPropertyDescriptor` (which hand out the value under a
+  run-time key), `Reflect.defineProperty` and `Reflect.ownKeys` record a
+  run-time-key use (§4.2), but it leaves the module whole only when the
+  program can choose the key (`shake::unnamed`): a kept body references the
+  function, or the program's own code looks up its name other than as the
+  callee of a constant-key call (`Reflect.get(o, 'x')` shakes like `o.x`).
+  Reached only through a runtime lookup of its common name (a proxy trap
+  with `Reflect` as handler, the `Map` constructor's `"set"`), it is handed
+  keys the program already wrote or the keys of an own-key list (below).
+  `has`, `deleteProperty` and `set` record none (a boolean, or the
+  program's own value stored). The proxy helpers record no use of their
+  own: `__own_prop`'s record reaches attribute-only checks (`__own_enum`,
+  the receiver half of `[[Set]]`, the invariant checks, integrity levels)
+  or `__own_desc` (whose callers `Object.getOwnPropertyDescriptor(s)`,
+  `__lookupGetter__` and `Reflect.getOwnPropertyDescriptor` record theirs),
+  and `__proxy_own_keys`' list reaches user code as keys (a key used as one
+  is a computed access or a run-time-key builtin, already counted) or feeds
+  a `[[Get]]` per listed key: the bodies doing that and handing the values
+  to user code (`Object.values` / `entries`, `Object.assign`,
+  `CopyDataProperties`, `JSON.parse` with a reviver) record
+  `note_listed_values` while `proxies` is open, since a
+  `getOwnPropertyDescriptor` trap can report a builtin enumerable (the
+  renderer only prints the values). A get- or set-trap proxy program
+  therefore shakes.
+
+**Reflect** (`emit/builtins/reflect.rs`, a new `ReflectFn` enum of thirteen
+variants in `emit/realm.rs` — distinct from the existing `ReflectOp`, which
+names the `Object` statics). Every function throws `TypeError: Reflect.<f>
+called on non-object` for a non-object target, and reads all its arguments
+into locals at entry, before `ToPropertyKey` or any other user code runs
+(else it would read a clobbered `$__spread_args` past `K`):
+
+| function | `length` | steps |
+|---|---|---|
+| `apply(f, thisArg, args)` | 3 | `IsCallable(f)` else `TypeError`; `CreateListFromArrayLike(args)` (a non-object, `undefined` included, throws); `call_with_array` |
+| `construct(F, args, newTarget = F)` | 2 | `IsConstructor(F)`, `IsConstructor(newTarget)` (when passed, `undefined` included) else `TypeError`; the list; `IrNode::Construct { callee: F, spread: list, new_target: Some(newTarget) }` (`function.rs::bound_construct`) |
+| `defineProperty(t, k, attrs)` | 3 | `__to_key`, `__to_desc`, `__define_own == DEFINE_OK` (no throw on rejection) |
+| `deleteProperty(t, k)` | 2 | `__delete(t, k, 0)` |
+| `get(t, k, receiver = t)` | 2 | `__super_get(t, k, receiver)` (the default only when fewer than three arguments are passed) |
+| `getOwnPropertyDescriptor(t, k)` | 2 | `__own_desc` |
+| `getPrototypeOf(t)` | 1 | `__get_proto` |
+| `has(t, k)` | 2 | `__has` |
+| `isExtensible(t)` | 1 | `__test_integrity(t, 0)` |
+| `ownKeys(t)` | 1 | `__own_keys(t, OWN_ALL_KEYS)`: integer keys ascending, then strings, then symbols, each in insertion order (a proxy: the checked trap list); a `LAZY` function is materialized first and an array's `length` follows its indices (`object_static.rs::own_key_list`, shared with `Object.getOwnPropertyNames`) |
+| `preventExtensions(t)` | 1 | `__set_integrity(t, 0)` status |
+| `set(t, k, v, receiver = t)` | 3 | `__set_bool(t, k, v, receiver)` (the key interned; the default only when fewer than four arguments are passed) |
+| `setPrototypeOf(t, proto)` | 2 | `proto` an object or `null` else `TypeError`; `__set_proto(t, proto) == 0` |
+
+`CreateListFromArrayLike` for `apply` / `construct` is the list-building part
+of `Function.prototype.apply` (`builtins/function.rs::emit_apply`), factored
+into `function.rs::create_list` (`apply` itself keeps accepting
+`undefined` / `null` as "no arguments"). The other error texts are plain
+`TypeError`s (`Reflect.apply target is not a function`, `Reflect.construct
+target is not a constructor` / `newTarget is not a constructor`); `setPrototypeOf`'s
+prototype check is `Object.setPrototypeOf`'s (`PROP_THROW_PROTO_TYPE`), so
+no `__prop_throw` mode is added (`33`..`35` stay free).
+
+**`Reflect.construct` and builtin constructors.** Builtin constructors
+already receive `newTarget` through `$__new_target` and compute
+`GetPrototypeFromConstructor` from it (`ctor.rs::Body::proto`: `Get(new.target,
+"prototype")` when constructing and an object, else the realm prototype of
+the constructor — the newTarget's realm is the only realm). So nothing in the
+constructor bodies changes: `Reflect.construct` sets `$__new_target` like any
+`new` with an explicit `new_target`. Per family: user classes and plain
+functions allocate `this` from `Get(newTarget, "prototype")` at the construct
+site (`emit_construct`; when that is not an object, `GetFunctionRealm(newTarget)`
+walks its proxy chain and a revoked proxy throws `Cannot perform 'construct'
+on a proxy that has been revoked`), derived classes pass `newTarget` on through
+`super(..)`; the Error family (`AggregateError` included), `Array`,
+`Promise`, `Map` / `Set`, `WeakMap` / `WeakSet` / `WeakRef` /
+`FinalizationRegistry`, `Date`, and `Boolean` / `Number` / `String` (their
+wrapper under `new`) use `Body::proto`; `Object` with a `newTarget` other
+than `%Object%` returns the allocated `this` (`ctor.rs::object`; its
+prototype falls back to `%Object.prototype%`, `Object`'s own); `Symbol`
+throws (`new` is refused); `Function` throws (unsupported); `Iterator` is
+abstract unless `newTarget` differs; a bound function constructs its target
+with `newTarget` per §5.5; a constructor proxy forwards `newTarget` to its
+`construct` trap or target. The bodies that read arguments after `Get(newTarget,
+"prototype")` (Error, AggregateError, Array, Date, Promise) already snapshot
+`$__spread_args` (`Body::snapshotted`); `Reflect.construct` always passes its
+arguments as a spread array, so these snapshots become reachable with a
+user-code `prototype` read — the case P3 tests (below). The argument checks
+the spec orders before `GetPrototypeFromConstructor` stay before it:
+`Promise`'s `IsCallable(executor)`, `Date`'s time-value conversions (the
+Date is allocated first and its `proto` replaced), `WeakRef`'s
+`CanBeHeldWeakly(target)`, `FinalizationRegistry`'s
+`IsCallable(cleanupCallback)`. `Body::proto`'s realm fallback runs the same
+`GetFunctionRealm(newTarget)` walk as the construct site (the IR node
+`FunctionRealm` over `newTarget` saved before the `prototype` read; both
+emit `expr.rs::emit_function_realm`), so a revoked proxy `newTarget` throws
+there too; the binary-data constructors' own `GetPrototypeFromConstructor`
+(`typed_array.rs::proto_from_ctor`, `ArrayBuffer`, `DataView`) still falls
+back without it.
+
+**Realm entries** (`emit/realm.rs`, appended after `%OutOfMemoryError%` in
+image order; no watch bit; not inline namespaces):
+
+- `%Proxy%` — a new `Intrinsic::Proxy`, not a `BuiltinCtor` (it has no
+  `prototype`): a static `TYPE_FUNCTION` block, `CONSTRUCTOR | SELF_ALLOC`,
+  `func_idx` = the `Builtin::Proxy(ProxyOp::Ctor)` slot, `proto`
+  `%Function.prototype%`; own `length` 2, `name` `"Proxy"` (configurable
+  only), `revocable` (`Builtin::Proxy(ProxyOp::Revocable)`, `length` 2, a
+  method).
+- `%Reflect%` — a new `Intrinsic::Reflect`, `CLASS_ORDINARY`, `proto`
+  `%Object.prototype%`; the thirteen methods (`Builtin::Reflect(ReflectFn)`)
+  and `@@toStringTag` `"Reflect"` (`{writable: false, enumerable: false,
+  configurable: true}`).
+- Global object: `Proxy` and `Reflect`, writable, configurable, not
+  enumerable.
+- The proxy builtins are one variant `Builtin::Proxy(ProxyOp)` (`Ctor`,
+  `Revocable`, `Revoke`, and `Call`, the call trampoline)
+  dispatched by `builtins/proxy.rs::emit`. The revoke function and the
+  trampoline are internal (installed nowhere, so shaking keeps them; with
+  `proxies` closed they are stubs). The
+  `ReflectFn` bodies dispatch from `builtins/mod.rs`.
+
+**Stages** (files in scope per stage; each adds, never reorganizes, in the
+shared files):
+
+- **P2a — proxy block and object internal methods.** `abi.rs`
+  (`TYPE_PROXY = 20`, the offsets, `PROXY_CLASS_CALLABLE`, the `const`
+  asserts), `emit/props/proxy.rs` (new: `__proxy_trap` and the eleven
+  object `__proxy_*` helpers), `emit/props.rs` and
+  `emit/props/descriptor.rs` (the hand-offs, `__get_proto`, `__own_prop`,
+  `__desc_compatible`, `__set_bool`, `__delete` / `__set_integrity`
+  signatures, `__to_key` interning), `emit/registry.rs` (rows), `emit/mod.rs`
+  (`Helpers::proxies`, accessors, `PROP_THROW_PROXY_*`), `emit/roots.rs`,
+  `codegen/globals.rs` (the `proxies` fact), `emit/gc.rs` (trace arm),
+  `emit/render.rs` (unwrap / `<Revoked Proxy>`), `emit/realm.rs` +
+  `emit/builtins/proxy.rs` (new) + `builtins/mod.rs` (`%Proxy%`,
+  `ProxyOp::{Ctor, Revocable, Revoke}`; a callable target already
+  sets the class byte but calls throw until P2b), the `Object` statics and
+  `Object.prototype` methods that switch to the new helpers
+  (`builtins/object_static.rs`, `builtins/object.rs`), the three
+  `__prop_find` callers, and `emit/expr.rs` for `typeof`.
+  **Delivered**, with these departures: the gate is computed in
+  `emit/sections.rs` (not `codegen/globals.rs`) and also forces
+  `has_accessors`; the builtins are `Builtin::Proxy(ProxyOp)`;
+  `__proxy_own_keys` takes the `mode` and filters; `__desc_compatible`
+  restates the rejection rules instead of sharing `__define_own`'s block;
+  five `__prop_throw` modes (`28`..`32`) instead of four. The `__prop_find`
+  callers: `json.rs`'s reviver probe became `__delete(.., 0)` (no probe
+  left), `iterator.rs`'s ignoring setter asks `__own_prop` under the gate,
+  `array.rs`'s `CreateDataPropertyOrThrow` takes `__define_own` on a proxy.
+  Callers of helpers that a trap can now make throw test `$exc_pending`
+  under the gate (`for-in`, `Object.keys`, `defineProperties`,
+  `getOwnPropertyDescriptors`, `assign`, `JSON.stringify`'s object branch,
+  `__copy_data`, whose exclusion test also moves before the
+  `[[GetOwnProperty]]` under the gate). An object proxy in
+  `JSON.stringify` already serializes through `__own_keys` and `__get`
+  (traps); `Object.prototype.toString`, `Array.isArray`, `instanceof` and
+  calls still see the raw block until P2b. `src/abi_drift_tests.rs`,
+  `tests/proxy.rs`, `tests/shake.rs` and `tests/wasi_shell.rs` carry the
+  tests.
+- **P2b — callable / constructor proxies and integration paths.**
+  the call trampoline (`Builtin::Proxy(ProxyOp::Call)`, `builtins/proxy.rs`), `emit_is_function` /
+  `emit_is_function_block` / `emit_is_constructor` (`emit/value.rs`,
+  `emit/expr.rs`) and the five internals-reading sites, `__is_array` and its
+  users (`emit/expr.rs` `IsArray`, `builtins/array.rs`, `builtins/json.rs`,
+  `builtins/object.rs` `toString`), `emit/object.rs` (`instanceof` walk,
+  `isPrototypeOf`), `builtins/function.rs` (`toString`, `bind`).
+  **Delivered**, with these departures: `emit_is_function` and
+  `emit_is_constructor` take `Helpers` and emit their proxy arm only under
+  the gate (so without it every call site is byte-identical);
+  `emit_is_function_block` replaces it only at `BoundCall`'s `new.target`
+  identity test, while `toString` / `bind` keep the widened test and branch
+  on the kind under the gate. `__is_array` is an `Extra` row in
+  `emit/props/proxy.rs` (after `ProxyOwnKeys`). The trampoline reuses
+  `function.rs`'s `store_args`, `call_with_array` and `bound_construct`
+  (its locals match the bound trampoline's), and the non-object `construct`
+  result is a plain `TypeError` text, so no new `__prop_throw` mode
+  (`33`..`35` stay free). `FlattenIntoArray` asks `IsArray` only while depth
+  remains (a revoked proxy element of `flat(0)` does not throw).
+  `__json_revive` takes the static strings (the `length` key) and walks a
+  proxy value like an object or, when `IsArray`, by `length` and index;
+  `JSON.stringify`'s replacer list and array form read a proxy by `Get` of
+  `length` and each index. `Object.prototype.toString` computes a proxy's
+  builtin tag before the `@@toStringTag` read; other objects keep the old
+  order (no other builtin tag can throw).
+- **P3 — Reflect.** `emit/builtins/reflect.rs` (new), `ReflectFn` and
+  `%Reflect%` in `emit/realm.rs`, `builtins/mod.rs`, the
+  `CreateListFromArrayLike` factoring in `builtins/function.rs`. No
+  constructor body changes (above).
+  **Delivered**, with these departures: `String` / `Number` / `Boolean` are
+  now `SELF_ALLOC` (`realm.rs::Intrinsic::flags`): their bodies already
+  return a wrapper whose prototype comes from `Body::proto`, and without the
+  flag the construct site also allocated an unused `this` from
+  `Get(newTarget, "prototype")`, reading a user-code `prototype` twice.
+  `Reflect.ownKeys` shares `Object.getOwnPropertyNames`'s body
+  (`object_static.rs::own_key_list`, parameterized by the `__own_keys`
+  mode) for the `LAZY` and array-`length` handling. The `ReflectFn` bodies
+  dispatch through `builtins/mod.rs::emit_handle_family` (the main dispatch
+  is at its line limit). No registry helper rows. The array-`length`
+  insertion is `object_static.rs::emit_with_array_length`, which
+  `__proxy_own_keys` also uses: the target's list (trap-less forward and the
+  `ownKeys` invariant check) materializes a `LAZY` function target and
+  includes an array target's `length`.
+- **P4 — closeout.** `Proxy`, `proxy-missing-checks` and `Reflect*` are
+  removed from `tests/test262/unsupported-features.txt`; the baseline refresh
+  comes from the CI run. **Delivered**, with one fix to P2a: the target's
+  `[[OwnPropertyKeys]]` list (the trap-less forward and the `ownKeys`
+  invariant check) used `__own_keys(target, OWN_ALL_KEYS)`, which omits an
+  array target's `length` and a `LAZY` function target's keys; it now
+  materializes the target and inserts `length` (above, P3). The §13 per-family
+  failure table keeps its counts until the next CI recount.
+
+A different split would not be materially better: P2a is the largest stage
+(every property helper), but its arms share one protocol helper and one test
+file, and callable proxies only need the call-site test change plus one
+trampoline, so they review well on their own.
+
+**Tests** (written failing-first; `common::assert_output` /
+`assert_uncaught` / `assert_same_under_gc_stress`):
+
+- P2a — `crates/jsc-core/tests/proxy.rs` (new): one test per trap (forward
+  when absent, trap result, every invariant `TypeError`, the three
+  `proxy-missing-checks` cases), traps reached through a prototype chain
+  (`Object.create(p)` get / set / has, an array hole over a proxy prototype,
+  `super.x` over a proxy, `for-in` over a proxy level), the receiver step
+  (`set` through a proxy without a `set` trap over an ordinary
+  target firing its `getOwnPropertyDescriptor` and `defineProperty` traps
+  on the proxy as receiver), `Object.keys` / `assign` / spread / rest trap order, freeze /
+  seal / `isFrozen` over traps, ownKeys result checks (non-array, wrong
+  element type, duplicates, missing non-configurable key), never-interned
+  computed keys reaching a trap, revocation (each trap throws, `revoke`
+  idempotent, `Proxy.revocable` result shape), `Proxy` without `new`,
+  non-object arguments, `Proxy.length` / `name` / no `prototype`, private
+  fields and methods on a proxy returned by a base constructor (no trap
+  fires), and `console.log` of proxies (`crates/jsc-core/tests/console.rs`).
+  `gc_stress` variants for the trap-calling paths that allocate (descriptor
+  objects, key lists, `push_call` spill arrays, `for-in` snapshots).
+  `crates/jsc-core/tests/shake.rs`: a program without `Proxy` keeps no
+  `__proxy_*` body.
+- P2b — `proxy.rs`: `apply` / `construct` traps and their absence, `typeof`,
+  calls from every call-site kind (plain, method, spread with more than `K`
+  arguments, `new`, `super(..)` from `class B extends P`, `Array.prototype.map`
+  callback, `Function.prototype.call` / `apply`, `bind` of a proxy, accessor
+  and `@@toPrimitive` proxies), `new.target` inside the target, a construct
+  trap returning a primitive, revoked callable proxies (`typeof` still
+  `"function"`, calls throw); `Array.isArray`, `Object.prototype.toString`,
+  `JSON.stringify` (arrays, objects, revoked, replacer list), `instanceof`
+  with a `getPrototypeOf` trap, `concat` spreading a proxy of an array,
+  `Function.prototype.toString`. `gc_stress` for the trampoline's argument
+  array and the construct path.
+- P3 — `crates/jsc-core/tests/reflect.rs` (new): every function (argument
+  checks, return values where the `Object` twin throws), `Reflect.ownKeys`
+  order, `Reflect.construct` with a `newTarget` for a user class, a derived
+  class, each builtin constructor family, a bound function and a proxy, and
+  `Reflect` itself (`@@toStringTag`, not callable, not a constructor). The
+  phase-4 leftover lives here as
+  `construct_new_target_prototype_getter_keeps_args`: `newTarget` is a
+  proxy over a function whose `get` trap, for `"prototype"`, first makes a
+  nested spread call with more than `K` arguments, then returns the realm
+  prototype; `Reflect.construct(Date, [7 fields], nt)`,
+  `Reflect.construct(Error, [msg, {cause}], nt)`, `AggregateError`, `Array`
+  with more than `K` elements and `Promise` must see their own arguments,
+  not the nested call's (`Body::snapshotted`), as must a user class with a
+  rest parameter and `Date` under a bound-function `newTarget` whose
+  `prototype` is an accessor; with an `assert_same_under_gc_stress`
+  twin.
+- P4 — `proxy.rs`: the target's full key list (array, lazy function and
+  proxy targets, trap-less and as the `ownKeys` invariant's reference, with a
+  `gc_stress` twin); otherwise the test262 run is the gate. No opcount row
+  moves (the arms are compiled out without `proxies`).
+
+**test262 effect.** With the flags removed, about 1050 tests become
+eligible (1061 strict-compatible tests carry a `Proxy`, `Reflect*` or
+`proxy-missing-checks` feature and no other skipped one; 11 of them include
+`nativeFunctionMatcher.js`, which does not compile): built-ins/Proxy 260,
+Reflect 153, Object 89, Array 77, TypedArrayConstructors 60, Date 49,
+TypedArray 40, String 38, Math 36, Promise 35, JSON 24, DataView 24,
+Function 22, ... (421 include `isConstructor.js`, which needs
+`Reflect.construct`). The failure classes left are other sections' gaps:
+`RegExp` literals without a feature tag (§13), the `%TypedArray%.prototype`
+methods other than the getters and iterators (§7.9), the `Function`
+constructor and `eval` (§14 open decisions), and the generic `Array`
+loops' `2^32 - 1` length clamp (§13) observed through a proxy `length`.
 
 ---
 
@@ -1758,6 +3526,15 @@ listed is rejected at compile time with a spanned diagnostic (§8) or noted in
 - **Block scoping.** Name resolution walks a compile-time scope stack: every
   `{}` block, loop body, `for` head, and `catch` clause pushes a frame. Each
   `let`/`const` gets a fresh wasm local; inner declarations shadow outer ones.
+  The `let`/`const`/`class` bindings of a block or function body are declared
+  on entry, in their TDZ, so every reference in the list — a closure in the
+  binding's own initializer or in an earlier statement included — resolves
+  to them. A reference from the same function before the declaration throws
+  `ReferenceError: Cannot access 'n' before initialization`; a closure that
+  can run earlier (one created before the declaration, or a hoisted function
+  declaration of the list) reads the cell TDZ-checked, the cell then being
+  created holding `HOLE` on entry. `main`'s outermost scope uses module cells
+  instead, and `switch` case clauses keep in-order binding.
 - **`const`.** Rebinding a `const` (by `=`, compound assignment, `++`/`--`) is a
   compile-time error; mutating the referenced object/array is allowed.
 - **Closures.** Capture analysis marks every binding referenced from an inner
@@ -1785,10 +3562,16 @@ listed is rejected at compile time with a spanned diagnostic (§8) or noted in
   **ToNumber** (with `ToPrimitive` for objects). Binary `+` follows §6.5.
   `**` and `Math.pow` share one inline implementation.
 - **Bitwise and shift** `& | ^ ~ << >> >>>` and their compound forms, with
-  ToInt32 / ToUint32 on the operands.
+  ToInt32 / ToUint32 on the operands (ToNumeric first: see BigInt below).
+- **BigInt** (§6.10.5–6.10.6): every operator above applies ToNumeric
+  instead of ToNumber on its non-number path; two BigInts use the BigInt
+  kernels, a BigInt mixed with a number throws `TypeError` (except `+` with
+  a string, and the comparisons, which are exact), unary `+` and `>>>` throw
+  for a BigInt, and `**` is its own `BinOp::Exp` (`Math.pow` keeps ToNumber).
 - **Relational** `< > <= >=` (§6.5).
 - **Strict equality** `===` / `!==`: numbers numerically (`NaN !== NaN`,
-  `+0 === -0`), strings by byte content, everything else by identity bits.
+  `+0 === -0`), strings by byte content, BigInts by value, everything else
+  by identity bits.
 - **Loose equality** `==` / `!=` (`__loose_eq`): booleans are first normalized
   to numbers; `null` and `undefined` equal each other and nothing else; two
   numbers compare as `f64`; two strings by content; number vs. string converts
@@ -2286,16 +4069,15 @@ invisibility and the early errors — and static blocks.
   Walks that read raw table keys must skip it: `__own_keys`' symbol pass
   (`OWN_SYMBOLS`: `getOwnPropertySymbols`; `OWN_ALL_KEYS`: object rest
   `__rest`, `Object.assign`, `defineProperties` / `create`,
-  `getOwnPropertyDescriptors`, and `Reflect.ownKeys` / object spread once
-  they land) lists a symbol key only when it lacks `SYMBOL_FLAG_PRIVATE`; the
+  `getOwnPropertyDescriptors`, `Reflect.ownKeys` and object spread) lists a symbol key only when it lacks `SYMBOL_FLAG_PRIVATE`; the
   string modes (`Object.keys/values/entries`, `getOwnPropertyNames`,
   `JSON.stringify`, `__for_in_keys`) already skip every symbol.
   `__set_integrity` (`freeze` / `seal` / `preventExtensions`) leaves private
   entries' attrs untouched and `__test_integrity` (`isFrozen` /
   `isSealed`) ignores them. The renderer (`emit/render.rs`) lists
   only `ENUMERABLE` entries, so it never shows one. A private key appended to a watched intrinsic's table only
-  sets its dirty bit. There is no `Proxy`; when it lands, private operations
-  act on the proxy's own table and never trap.
+  sets its dirty bit. A proxy keeps private entries in its own table
+  (§6.11), so private operations act on the proxy and never trap.
 
 **Static blocks** (phase 5a, built in P4). `static { .. }` lowers to a lifted
 zero-parameter method function (`lower_lifted_function`, method kind, not
@@ -2574,7 +4356,7 @@ extra ones ignored). Inline code is only a guarded fast path over them.
 | `Array` | `Array(n)` / `new Array(..)`, `Array.isArray`, `Array.of`, `Array.from(items, mapFn, thisArg)` (any iterable through its iterator, closed when `mapFn` or the define throws; else an array-like; `this` constructed when a constructor), `Array.fromAsync(items, mapFn, thisArg)` (the same over an async or sync iterable or an array-like, every element and mapped value awaited, §7.8); `push` / `pop` (variadic), `map`, `filter`, `forEach`, `reduce`, `reduceRight` (with or without an initial value; callbacks receive `(element, index, array)` and `thisArg`; every callback of the higher-order methods gets all its specified arguments — `reduce` / `reduceRight` `(acc, element, index, array)`, `sort` comparators `(a, b)` — the first `K` positionally and, when there are more, all of them in the spread argument array (§4.3): the inline loop allocates it once and refills it per call, and only when some user function gathers its arguments (a rest parameter or `arguments`) or the callback is a builtin, so other callbacks keep the plain `K`-slot call), `find`, `findIndex`, `findLast`, `findLastIndex`, `some`, `every`, `at`, `indexOf`, `lastIndexOf`, `includes`, `join`, `slice`, `concat`, `flat`, `flatMap`, `keys`, `values` (also `[@@iterator]`), `entries` (Array Iterators over `ToObject(this)`, re-reading `length` per step), `toString`, `toLocaleString` (`Invoke(element, "toLocaleString")` per element; `null` / `undefined` / holes are empty), and the mutating `splice`, `sort(comparefn)` (a stable bottom-up merge sort; `undefined`s last, holes after them), `reverse`, `shift`, `unshift`, `fill`, `copyWithin`, and the change-by-copy `with`, `toReversed`, `toSorted(comparefn)` (the same stable sort), `toSpliced` (each reads every index by `Get`, so holes become `undefined`, and returns a plain `ArrayCreate` array, never a species instance) — every method generic over array-likes; `map` / `filter` / `slice` / `splice` / `concat` / `flat` / `flatMap` create their result by `ArraySpeciesCreate` (`constructor[@@species]`; `%Array%`, `%Map%`, `%Set%` and `%Promise%` have the builtin `get [Symbol.species]` returning `this`), `concat` spreads the items `IsConcatSpreadable` accepts (`@@isConcatSpreadable`, else `IsArray`), and `Array.prototype[@@unscopables]` is the spec's `null`-prototype list |
 | `String` | `String(v)`, `new String(v)` (wrapper, virtual indices §5.3); `String.fromCharCode`, `String.fromCodePoint` (`RangeError` for a non-code-point; lone surrogates allowed), `String.raw` (over any `{ raw: array-like }`); `at`, `charAt`, `charCodeAt`, `codePointAt`, `concat`, `endsWith`, `includes`, `indexOf`, `isWellFormed`, `lastIndexOf`, `localeCompare` (code-unit order, not locale collation), `normalize` (all four forms; an unknown form is a `RangeError`), `padEnd`, `padStart`, `repeat` (a result past `MAX_STRING_LENGTH` code units is a `RangeError`, as for `padStart` / `padEnd`), `slice`, `split`, `startsWith`, `substring`, `toLowerCase`, `toUpperCase` (full Unicode default case mapping — `SpecialCasing`, `Final_Sigma` — per well-formed run, lone surrogates passed through, in the guest from static tables, `emit/unicode.rs`; a result past `MAX_STRING_LENGTH` code units is a `RangeError`), `toLocaleLowerCase`, `toLocaleUpperCase` (no locale data: the same mappings), `toWellFormed`, `trim`, `trimEnd`, `trimStart` (JS whitespace, one table), `toString`, `valueOf`, `[@@iterator]` (a String Iterator stepping one code point per `next` — a lead and trail surrogate pair is one two-unit string, a lone surrogate its own unit — through `__str_iter_next`); `search`, `match`, `matchAll`, `replace`, `replaceAll`, `split` call an object argument's `@@search` / `@@match` / `@@matchAll` / `@@replace` / `@@split` method with `(O, …)` before `ToString(this)` (`matchAll` / `replaceAll` first require an `IsRegExp` argument's `flags` to hold `g`), and `includes` / `startsWith` / `endsWith` throw a `TypeError` for an `IsRegExp` argument (`ToBoolean(arg[@@match])`); `search`, `match`, `replace`, `replaceAll` with string patterns (`$$`, `$&`, `` $` ``, `$'` substitutions; function replacers get `(match, position, string)`; the RegExp-syntax check of a `search` / `match` pattern runs in the guest); `.length`, indexing. Every generic method is `RequireObjectCoercible(this)` then `ToString(this)`; all run in the guest on code units (`emit/builtins/string.rs`; `normalize` over the generated Unicode tables of `emit/unicode.rs`: full decomposition, canonical ordering, then canonical composition for NFC / NFKC), surrogate pairs combined by `codePointAt` / `fromCodePoint` / `isWellFormed` |
 | `Number` / `Boolean` | `Number(v)`, `Boolean(v)`, wrappers via `new`; `Number.isInteger`, `isSafeInteger`, `isFinite`, `isNaN` (no coercion), `Number.parseFloat` / `parseInt` (the global functions); `EPSILON`, `MAX_SAFE_INTEGER`, `MIN_SAFE_INTEGER`, `MAX_VALUE`, `MIN_VALUE`, `NaN`, `POSITIVE_INFINITY`, `NEGATIVE_INFINITY`; `Number.prototype.toString(radix)`, `toFixed`, `toExponential`, `toPrecision`, `toLocaleString` (= `toString()`), `valueOf`; `Boolean.prototype.toString`, `valueOf` |
-| `Math` | `sumPrecise(items)` (any iterable of numbers, else a `TypeError` after closing it; summed exactly in a fixed-point limb accumulator and rounded once; `NaN` / opposite infinities give `NaN`, no value or only `-0` gives `-0`), and every ES2025 function: `floor`, `ceil`, `round`, `trunc`, `abs`, `sqrt`, `sign`, `min`, `max`, `hypot` (variadic), `pow`, `clz32`, `fround`, `imul` in wasm; `cbrt`, `log`, `log2`, `log10`, `log1p`, `exp`, `expm1`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh` as guest helpers (`emit/libm.rs`, a port of the `libm` crate's musl/msun algorithms, so results are the same on every host); `random` on the host (§6.1); `E`, `LN10`, `LN2`, `LOG10E`, `LOG2E`, `PI`, `SQRT1_2`, `SQRT2` |
+| `Math` | `sumPrecise(items)` (any iterable of numbers, else a `TypeError` after closing it; summed exactly in a fixed-point limb accumulator and rounded once; `NaN` / opposite infinities give `NaN`, no value or only `-0` gives `-0`), and every ES2025 function: `floor`, `ceil`, `round`, `trunc`, `abs`, `sqrt`, `sign`, `min`, `max`, `hypot` (variadic), `pow`, `clz32`, `fround`, `imul`, `f16round` (ES2026; binary16 through the guest `__f16_encode` / `__f16_decode`, §6.2) in wasm; `cbrt`, `log`, `log2`, `log10`, `log1p`, `exp`, `expm1`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh` as guest helpers (`emit/libm.rs`, a port of the `libm` crate's musl/msun algorithms, so results are the same on every host); `random` on the host (§6.1); `E`, `LN10`, `LN2`, `LOG10E`, `LOG2E`, `PI`, `SQRT1_2`, `SQRT2` |
 | `JSON` | `JSON.stringify(value, replacer, space)` (replacer function or property list, `space` number/string (a string's first 10 code units), `toJSON`, wrappers unwrapped, functions and symbols skipped, cycles throw, a lone surrogate written as `\udxxx`), `JSON.parse(text, reviver)` (in-wasm recursive descent, `\uXXXX` escapes incl. lone surrogates, reviver walk) |
 | `Map` / `Set` | `new Map(iterable)`, `new Set(iterable)`; Map `get`/`set`/`has`/`delete`/`clear`/`forEach`/`size`/`keys`/`values`/`entries` (also `[@@iterator]`); Set `add`/`has`/`delete`/`clear`/`forEach`/`size`/`values` (also `keys` and `[@@iterator]`)/`entries`; the iterators walk the live backing entries, so entries appended during iteration are seen |
 | `WeakMap` / `WeakSet` | `new WeakMap(iterable)`, `new WeakSet(iterable)` (calling either without `new` is a `TypeError`; the iterable's entries go through the `set` / `add` read from the new object, like `Map` / `Set`); WeakMap `get`/`set`/`has`/`delete`, WeakSet `add`/`has`/`delete`. A key must be `CanBeHeldWeakly`: an object, or a symbol not in the `Symbol.for` registry (well-known symbols qualify). `set` / `add` of another key throws `TypeError: Invalid value used as weak map key` / `… in weak set`; `get` / `has` / `delete` of one return `undefined` / `false`. A wrong receiver throws `TypeError: Method WeakMap.prototype.set called on incompatible receiver` (per method). Entries die with their key: a value is reachable through the map only while its key is (ephemerons, §5.7); no size, iteration or `clear` |
@@ -2582,9 +4364,13 @@ extra ones ignored). Inline code is only a guarded fast path over them.
 | `Promise` | §6.7, §7.8; `then` / `finally` create their result through `SpeciesConstructor(this, %Promise%)` (`get [Symbol.species]` on `%Promise%`); `Promise.resolve` / `Promise.reject` construct from `this` (`PromiseResolve(C, x)` / `NewPromiseCapability(C)`; a non-constructor `this` throws `TypeError`); `Promise.all`, `allSettled`, `any` (all rejected: an `AggregateError` with `errors`), `race` over any iterable (§6.7) |
 | `Date` | `new Date()`, `new Date(value)` (a Date's time value, else `ToPrimitive(value)`: a string is parsed as by `Date.parse`, anything else `ToNumber`), `new Date(year, month[, date, hours, minutes, seconds, ms])` (UTC fields: `MakeDay` / `MakeTime`, `TimeClip`), `Date()` (current time as a string), `Date.now()`, `Date.UTC(year[, month, ..])`, `Date.parse(string)` (`ToString`, then a guest-side parser of exactly the Date Time String Format — `YYYY[-MM[-DD]]` or `±YYYYYY` (not `-000000`), optional `THH:mm[:ss[.sss]]` and `Z` / `±HH:mm`, range-checked fields, `24:00` only as `24:00:00.000`; date-only forms are UTC, a date-time without offset is local time = UTC — and the `toString` (`Www Mmm DD YYYY HH:mm:ss GMT±hhmm[ (..)]`) / `toUTCString` outputs; anything else is `NaN`, the result `TimeClip`ped); `getTime`, `valueOf`, `getFullYear`, `getMonth`, `getDate`, `getDay`, `getHours`, `getMinutes`, `getSeconds`, `getMilliseconds`, the `getUTC*` twins, `getTimezoneOffset` (`0`), Annex B `getYear`; `setMilliseconds`, `setSeconds`, `setMinutes`, `setHours`, `setDate`, `setMonth`, `setFullYear`, the `setUTC*` twins (same body, distinct functions), `setTime`, Annex B `setYear` (`thisTimeValue` first, then `ToNumber` of every argument in order, then a `NaN` time value returns `NaN` unstored — `setFullYear` / `setYear` start from `+0` — else `TimeClip` is stored and returned); `toISOString` (`RangeError` on an invalid date; expanded `±YYYYYY` years), `toJSON`, `toString` (`Thu Jan 01 1970 00:00:00 GMT+0000 (Coordinated Universal Time)`), `toDateString` (`Thu Jan 01 1970`), `toTimeString` (`00:00:00 GMT+0000 (Coordinated Universal Time)`), `toUTCString` (`Thu, 01 Jan 1970 00:00:00 GMT`; Annex B `toGMTString` is the same function object), `toLocaleString` / `toLocaleDateString` / `toLocaleTimeString` (the `toString` / `toDateString` / `toTimeString` texts) — the string forms sign a negative year and pad it to four digits (`-0001`) and render an invalid date as `Invalid Date` —, `[@@toPrimitive]` (configurable only) — local time is UTC (`LocalTZA = 0`), computed in wasm |
 | `Symbol` | `Symbol(desc)` (a fresh symbol; `new Symbol()` throws `TypeError`, though `Symbol` is a constructor for `IsConstructor`), `Symbol.for` / `Symbol.keyFor` (the hidden registry; `keyFor` of a non-symbol throws), the 13 well-known symbols (non-writable, non-enumerable, non-configurable); `Symbol.prototype.toString` (`Symbol(desc)`), `valueOf`, the `description` getter (a program that names `description` compiles the accessor dispatch of `__get`), `[@@toPrimitive]`, `[@@toStringTag]` `"Symbol"` (both configurable only), each over `thisSymbolValue` (a symbol or a `CLASS_SYMBOL` wrapper) |
+| `BigInt` | §6.10: `BigInt(v)` (a number must be integral, else `RangeError`; strings in every `StringIntegerLiteral` radix, else `SyntaxError`; `new BigInt()` throws `TypeError`, though `BigInt` is a constructor for `IsConstructor`), `BigInt.asIntN` / `asUintN`; `BigInt.prototype.toString(radix)`, `toLocaleString` (`toString()`, no locale data), `valueOf`, `@@toStringTag`; `Number(1n)`; every arithmetic, bitwise, shift, relational, equality and update operator on BigInts (§7.2) |
 | errors | §7.7 |
 | generators | `%GeneratorPrototype%` `next`, `return`, `throw` |
 | iterators | `%IteratorPrototype%[@@iterator]`, `%AsyncIteratorPrototype%[@@asyncIterator]` (both return `this`); the `next` of the Array, String, Map and Set Iterator prototypes (a receiver that is not an iterator of the family throws `TypeError: next method called on incompatible receiver`); `Iterator` (abstract: calling it, or `new` with `new.target === Iterator`, throws `TypeError`; a subclass constructs), `Iterator.prototype` (`%IteratorPrototype%`, non-writable) with `constructor` (`%Iterator%`) and `@@toStringTag` (`"Iterator"`) accessors whose setters are `SetterThatIgnoresPrototypeProperties` (a `TypeError` on a non-object or on `Iterator.prototype` itself; an own data property on any other receiver); `Iterator.from(O)` (`GetIteratorFlattenable`: strings are iterated, other primitives throw `TypeError`; an iterator inheriting `Iterator.prototype` is returned as is, any other is wrapped in a `CLASS_ITERATOR` object of kind `16` over `%WrapForValidIteratorPrototype%`, whose `next` / `return` forward to the wrapped record, `next` read once); the lazy helpers `Iterator.prototype.map` / `filter` / `take` / `drop` / `flatMap` (`this` must be an object; the argument is validated first — a non-callable callback is a `TypeError`, a `take` / `drop` limit goes through `ToNumber` and `NaN` or a negative integer is a `RangeError` — closing `this` on failure; then `next` is read once and a helper object is returned without stepping). A helper's `next` steps the underlying iterator only on demand; a throwing callback, or a `flatMap` result that is not an object (a string included) or not iterable, closes the underlying iterator; `take` closes it once the limit is reached; a `next` / `return` while the helper runs throws `TypeError`; `return()` closes the underlying iterator (and a `flatMap`'s open inner one first) and completes the helper. The eager helpers `reduce` / `toArray` / `forEach` / `some` / `every` / `find` validate `this` and the callback the same way, read `next` once and consume the iterator, passing a counter as the callback's last argument (`reduce` without an initial value starts from the first value with counter `1`, and throws `TypeError` on an empty iterator); a throwing callback closes the iterator under its throw, `some` / `every` / `find` close it on an early result, and a throw from `next` or a result's `value` propagates without closing. A program that names `Iterator`, `constructor`, `getPrototypeOf` or `setPrototypeOf` compiles the accessor dispatch of `__get` / `__set` |
+| `ArrayBuffer` | `new ArrayBuffer(length, options)` (`length` 1; calling it without `new` is a `TypeError`): `ToIndex(length)`, then `options.maxByteLength` (read only when `options` is an object; `undefined` means fixed) through `ToIndex`, `length > maxByteLength` is `RangeError: Invalid array buffer max length`, then `GetPrototypeFromConstructor` (subclassable through `new.target`), then the allocation (§6.2; past `2^29` `RangeError: Array buffer allocation failed`); `ArrayBuffer.isView(v)` (`true` only for a typed array or `DataView`), `get [@@species]`; prototype getters `byteLength` (`0` when detached), `maxByteLength` (`byteLength` for a fixed buffer), `resizable`, `detached`; `resize(newLength)` (resizable only: `ToIndex`, then a detached buffer is a `TypeError`, then past `maxByteLength` `RangeError: ArrayBuffer.prototype.resize: Invalid length parameter`; shrinking zeroes the dropped bytes and keeps the block, growing within the block's capacity raises the length, beyond it allocates `min(maxByteLength, max(n, 2·capacity))` bytes and copies; an allocation failure leaves the buffer unchanged with the `RangeError` pending), `slice(start, end)` (relative indices, `SpeciesConstructor(O, %ArrayBuffer%)`; the result must be a different, non-detached, large-enough `ArrayBuffer`; the source is re-checked for detachment after the constructor and the copy clamped to its current length; never detaches), `transfer(newLength)` / `transferToFixedLength(newLength)` (`ArrayBufferCopyAndDetach`: `newLength` defaults to the current length, else `ToIndex`; a detached receiver is a `TypeError`; `transfer` keeps resizability with the same maximum, `transferToFixedLength` makes a fixed buffer; the new buffer, always from `%ArrayBuffer%`, takes over the old byte block without copying when `newLength` fits its capacity, else copies; the receiver is then detached: `data = 0`, both lengths `0`, `AB_FLAG_DETACHED` — the only way a program detaches a buffer), `@@toStringTag` `"ArrayBuffer"`. A receiver that is not an `ArrayBuffer` throws `TypeError: Method ArrayBuffer.prototype.<m> called on incompatible receiver` (a getter too, and `resize` on a fixed buffer); a detached receiver of `resize` / `slice` / `transfer*` throws `TypeError: Cannot perform ArrayBuffer.prototype.<m> on a detached ArrayBuffer`. Rendered per §6.9 |
+| typed arrays | `%TypedArray%` (`length` 0; calling or constructing it is `TypeError: Abstract class TypedArray not directly constructable`) with `from(source, mapFn, thisArg)` (`this` must be a constructor; an `@@iterator` source is drained to a list first, then `TypedArrayCreateFromConstructor(this, [len])` and each mapped value `Set`; else an array-like), `of(...items)`, `get [@@species]`; the concrete constructors `Int8Array`, `Uint8Array`, `Uint8ClampedArray`, `Int16Array`, `Uint16Array`, `Int32Array`, `Uint32Array`, `Float16Array` (IEEE binary16, rounding half to even straight from the `f64`), `Float32Array`, `Float64Array`, `BigInt64Array`, `BigUint64Array` (`length` 3; own and prototype `BYTES_PER_ELEMENT`, constant; calling one without `new` is a `TypeError`; subclassable through `new.target`, `GetPrototypeFromConstructor` at the spec's point of each overload), one builtin body per kind (`Builtin::Ctor(BuiltinCtor::Typed(kind))`) covering every overload: no argument or a non-object → `ToIndex(length)` and a fresh zeroed buffer (`RangeError: Invalid typed array length` past `2^29` bytes); a typed array → a copy of its current elements (`TypeError` when out of bounds or of the other content type, checked after the allocation as the spec orders; same kind `memory.copy`, else per element); an `ArrayBuffer` → a view (`ToIndex(byteOffset)`, `RangeError: Start offset of <Name> should be a multiple of <size>`; `ToIndex(length)` unless `undefined`; then a detached buffer is a `TypeError`; then a length-tracking view over a resizable buffer with `length` `undefined`, or a fixed one with `RangeError`s `Invalid typed array length`, `Byte length of <Name> should be a multiple of <size>`, `Start offset is outside the bounds of the buffer`); any other object → its `@@iterator` drained to a list when present, else an array-like (`length`, then `Get` of each index, converted in index order after the allocation). The BigInt kinds store through `ToBigInt` (a Number is a `TypeError`), keep the low 64 bits and read `BigInt`s, and never mix with the Number kinds: the typed-array overload, `set` and `TypedArraySpeciesCreate` throw `TypeError: Cannot mix BigInt and other types, use explicit conversions`. `%TypedArray.prototype%`: getters `buffer`, `byteLength`, `byteOffset`, `length` (the numeric ones `0` when out of bounds or detached; a non-typed-array receiver is the incompatible-receiver `TypeError`), `get [@@toStringTag]` (the kind's name, `undefined` for any other value, never throwing); `keys` / `values` (also `[@@iterator]`, the same function object) / `entries` (`CLASS_ITERATOR` kinds `0`..`2` over `%ArrayIteratorPrototype%`, whose `next` reads a typed array's length from the buffer witness, throws `TypeError: Cannot perform %ArrayIteratorPrototype%.next on a detached or out-of-bounds TypedArray` when it is out of bounds, and reads elements through `__ta_get`; the `GetIterator` fast paths do not cover typed arrays); `at`, `copyWithin`, `every`, `fill`, `filter`, `find`, `findIndex`, `findLast`, `findLastIndex`, `forEach`, `includes`, `indexOf`, `join`, `lastIndexOf`, `map`, `reduce`, `reduceRight`, `reverse`, `set` (array-like and typed-array sources; a same-buffer source of another kind goes through a temporary list, the same kind through an overlap-safe `memory.copy`), `slice`, `some`, `sort` (numeric with `-0 < +0` and `NaN` last, by value for the BigInt kinds, or by comparator; the stable merge sort of `Array.prototype.sort` over a private list, written back through `__ta_set`), `subarray` (never validates: an out-of-bounds source counts as length `0`; a length-tracking source with `end` `undefined` gives a length-tracking result), `toLocaleString`, `toReversed`, `toSorted`, `with`, and `toString` (the `Array.prototype.toString` function object) — each starts with `__ta_validate` (`set` / `subarray` only check the receiver) and follows the re-validation rule (§6.2); `map` / `filter` / `slice` / `subarray` create through `TypedArraySpeciesCreate` (the result is validated, must have at least the requested length and the same content type, else `TypeError`), `toReversed` / `toSorted` / `with` the receiver's kind; the integer-indexed exotic hooks (§6.3); `Object.prototype.toString` tags them through `get [@@toStringTag]`; rendered per §6.9. Base64 / hex, in the guest over code units: `Uint8Array.fromBase64(string, options)`, `Uint8Array.fromHex(string)`, `Uint8Array.prototype.toBase64(options)`, `toHex()`, `setFromBase64(string, options)`, `setFromHex(string)` (`setFrom*` return `{ read, written }`); a non-string argument is a `TypeError`, an `alphabet` other than `"base64"` / `"base64url"` or a `lastChunkHandling` other than `"loose"` / `"strict"` / `"stop-before-partial"` a `TypeError`, malformed input a `SyntaxError` thrown after writing the bytes decoded before it, `omitPadding` is `ToBoolean`, ASCII whitespace is skipped in base64; the options are read in spec order after the receiver and string checks and before the receiver's out-of-bounds `TypeError`; the decoder runs no user code (`setFrom*` write each byte straight into the target, the statics decode twice: counting, then into a fresh `Uint8Array`). Messages: `The input must be a string`, `The options argument must be an object`, `The receiver must be a Uint8Array`, `Invalid base64 string` / `Invalid hex string` (`SyntaxError`), `Invalid string length` (`RangeError`) |
+| `DataView` | `new DataView(buffer, byteOffset, byteLength)` (`length` 1; calling it without `new` is a `TypeError`): a non-`ArrayBuffer` is `TypeError: First argument to DataView constructor must be an ArrayBuffer`, `ToIndex(byteOffset)`, a detached buffer is a `TypeError`, an offset past the buffer `RangeError: Start offset is outside the bounds of the buffer`, an `undefined` `byteLength` takes the rest of the buffer (a length-tracking view when it is resizable), else `ToIndex(byteLength)` and `RangeError: Invalid DataView length` past the buffer's end; then `GetPrototypeFromConstructor` (subclassable through `new.target`), then the buffer is re-checked (detached: `TypeError`; shrunk below the view: `RangeError`); getters `buffer`, `byteLength`, `byteOffset` (the last two throw `TypeError` on an out-of-bounds or detached view); `get` / `set` of `Int8`, `Uint8`, `Int16`, `Uint16`, `Int32`, `Uint32`, `Float16`, `Float32`, `Float64`, `BigInt64`, `BigUint64` (getters `length` 1, setters 2; one builtin body per `(kind, get|set)`): `ToIndex(byteOffset)`, the setter's `ToNumber(value)` (`ToBigInt(value)` for the BigInt pairs), `ToBoolean(littleEndian)`, then `TypeError: Cannot perform DataView.prototype.<m> on a detached or out-of-bounds DataView`, then `RangeError: Offset is outside the bounds of the DataView` when `index + size` exceeds the view, then `__raw_load` / `__raw_store` (§6.2) with `swap = !littleEndian` (big-endian unless `littleEndian` is truthy; a NaN reads as the canonical NaN); `@@toStringTag` `"DataView"`; rendered per §6.9 |
 
 No input produces an invalid wasm module.
 
@@ -2614,8 +4400,7 @@ without its `\r`. A span-less error prints its bare message. Because
 is recovered with `downcast_ref`.
 
 Representative messages: `cannot assign to constant binding: c`,
-`regular expression literals are not supported`, `BigInt literals are not
-supported`, `with statements are not supported`,
+`regular expression literals are not supported`, `with statements are not supported`,
 `async generator functions are unsupported`, `Invalid left-hand side in
 assignment`, `private name #x is not defined`.
 
@@ -2682,7 +4467,8 @@ Errors are printed to stderr.
   `doneprintHandle.js`). A test flagged both `raw` and `async` is skipped as
   `flag:async`: a raw source leaves no place to prepend `$DONE`.
   `WeakMap`, `WeakSet`, `WeakRef`, `FinalizationRegistry` and
-  `symbols-as-weakmap-keys` are not listed (phase 4); `host-gc-required`
+  `symbols-as-weakmap-keys` are not listed (phase 4), nor is `BigInt`
+  (phase 5b, §6.10); `host-gc-required`
   stays, because a test cannot force a collection without a host hook
   (`$262.gc`), which jsc does not provide.
 - **Assembly** (`assemble.rs`). `raw` tests run byte-for-byte; all others are
@@ -2691,6 +4477,13 @@ Errors are printed to stderr.
   prelude `function print(message) { console.log(message); }` right after the
   directive (test262 `INTERPRETING.md` makes `print` host-defined) and
   `doneprintHandle.js` as the first include (once, even if listed).
+  Tests whose `includes` list `detachArrayBuffer.js` get a runner-owned
+  `$262` prelude whose `detachArrayBuffer(buffer)` detaches through the
+  captured `ArrayBuffer.prototype.transfer` unless the captured `detached`
+  getter says it already is (jsc has no host detach API); the other `$262`
+  members (`createRealm`, `evalScript`, `gc`, `agent`) stay absent and their
+  tests are denied by feature (`cross-realm`, `host-gc-required`,
+  `Atomics`).
 - **Outcome** (`outcome.rs`). Each test runs as `jsc FILE` with a timeout
   (default 10 s), stdout and stderr captured to files; exit codes map to pass /
   fail / compile-error / timeout, with negative tests matched on parse versus
@@ -2709,6 +4502,16 @@ Errors are printed to stderr.
   `--check` fails if any baseline test no longer passes; `--update-baseline`
   rewrites it to the current passes (with PATH_PREFIX filters, only the entries
   under those prefixes are replaced).
+- **Partitions** (`partition.rs`). `--partition K/N` (`1 <= K <= N`) runs one
+  of `N` disjoint shards: round-robin over the sorted list of collected paths
+  (skipped tests included), the test at index `i` belongs to shard `i % N + 1`,
+  so every directory spreads evenly over the shards and the `N` shards
+  together run exactly the unpartitioned set. `--check` then validates only the
+  baseline entries the shard owns (a baseline path no longer collected is
+  owned by the shard of its sorted insertion index), so each shard fails only
+  on its own regressions; the summary and the `regressed` line name the
+  partition. The results TSV holds only the shard's rows. `--update-baseline`
+  and `--history` need a full run and are usage errors with `--partition`.
 - **History.** `--history` appends `commit pass eligible total` for a full run to
   `tests/test262/history.tsv`; earlier rows include:
 
@@ -2720,8 +4523,8 @@ Errors are printed to stderr.
   | `968dd97` | 19243 | 30014 | 47665 |
   | `eee36ef` | 19378 | 30014 | 47665 |
 
-  The current metric is its last row: **29496 / 33051 eligible tests pass
-  (≈ 89.2 %)**; `baseline.txt` holds the same 29496 paths. The drop in
+  The current metric is its last row: **33555 / 36963 eligible tests pass
+  (≈ 90.8 %)**; `baseline.txt` holds the same 33555 paths. The drop in
   rate at `d0f5e6a` is the 3180 newly eligible `async` tests (84 pass); at
   `15be3e0` the 3620 tests including `propertyHelper.js` became eligible
   (1413 pass).
@@ -2739,6 +4542,7 @@ cargo run --release -p jsc-test262 -- --update-baseline --history
 Options: `--test262 DIR` (default `.tmp/test262`), `--jsc PATH` (default
 `target/release/jsc`), `--jobs N` (default: available parallelism),
 `--timeout SECS`, `--check`, `--update-baseline`, `--history` (full runs only),
+`--partition K/N` (one shard; not with `--update-baseline` / `--history`),
 and positional `PATH_PREFIX` filters. Per-test results are written to
 `.tmp/test262-results.tsv`. The runner exits `0` on success, `1` when `--check`
 finds a regression, and `2` on a setup error.
@@ -2783,11 +4587,22 @@ interval 1; design/runtime-memory.md §7.1 `gc_stress_run_suite`), excluding
 the opcount binary and the `memory` binary (heap-cap and million-allocation
 tests); collection must not change any output.
 
-**Job `test262`** (baseline regression gate, 90-minute timeout): fetch test262
+**Job `test262`** (baseline regression gate, matrix of 4, `fail-fast: false`,
+240-minute timeout per shard; named `test262 (shard K/4)`): fetch test262
 (cached on the hash of `scripts/test262-fetch.sh`), `cargo build --release -p
-jsc`, the M1 harness tests (`cargo test --release -p jsc --test
+jsc` (all shards restore one cargo cache that only shard 1 saves), in shard 1
+only the M1 harness tests (`cargo test --release -p jsc --test
 test262_harness`, after asserting `.tmp/test262/harness/assert.js` exists so
-they cannot skip), then `cargo run --release -p jsc-test262 -- --check`.
+they cannot skip), then `cargo run --release -p jsc-test262 -- --check
+--partition K/4` (§10), uploading `.tmp/test262-results.tsv` as artifact
+`test262-results-K`.
+
+**Job `test262-results`** (needs all shards, `if: always()`): downloads
+`test262-results-1..4` (failing if any is missing), concatenates them sorted
+by path (`LC_ALL=C`, the byte order of an unpartitioned run) and uploads the
+result as artifact `test262-results`, the same TSV a single full run writes,
+from which the baseline and history are regenerated. A failed shard still
+fails the workflow.
 
 ### `web.yml` — JS/TS gate
 
@@ -2854,10 +4669,13 @@ Each item below is current behaviour of this tree.
   no `import()`.
 - Strict-mode semantics only: sloppy-mode constructs (`with`, implicit globals)
   are rejected or throw, and the test262 runner skips `noStrict` tests.
-- TDZ is enforced only for module cells and parameters; reading a
-  block-scoped binding before its declaration inside the same function
-  resolves to the enclosing binding (or the global object) instead of
-  throwing.
+- TDZ is not enforced for `switch` case-clause bindings: a `let`/`const`
+  declared in one clause and read before its declaration (textually earlier,
+  or from a clause its declaration was skipped by) resolves to the enclosing
+  binding (or the global object), or reads the uninitialized local. A
+  read in `main`'s own code of a top-level `let`/`const`/`class` before its
+  declaration is a global-object lookup (a `ReferenceError` unless the
+  global object has that property).
 - A top-level function declaration is not assignable (`f = ..` is a compile
   error) in a program whose top-level declarations stay `main` bindings
   (§6.4).
@@ -2873,7 +4691,9 @@ Each item below is current behaviour of this tree.
   and the realm image are in every module.
 - The call-stack guard (§6.6) counts user-function calls only. Recursion
   inside the runtime that depends on data depth (`JSON.parse` /
-  `JSON.stringify` nesting, the console renderer) is unguarded, and a host
+  `JSON.stringify` nesting, the console renderer, a chain of proxies whose
+  levels forward without a trap: each level is a nested helper call) is
+  unguarded, and a host
   with a smaller stack than the `jsc` runner (`node:wasi`, a browser) can
   exhaust it before 10 000 calls: both end in a host trap, not a
   `RangeError`.
@@ -2898,10 +4718,39 @@ Each item below is current behaviour of this tree.
 - `Symbol.iterator` and the other `Symbol.*` statics are not folded at
   compile time: a sealed `Symbol` compiles to the intrinsic's address, and the
   member is an ordinary `__get` on it.
-- Not available: `RegExp` (literals and constructor), `BigInt`, `Proxy`, `Reflect`,
-  typed arrays, `ArrayBuffer`, `Intl`, `eval`.
+- Not available: `RegExp` (literals and constructor),
+  `Intl`, `eval`.
   The `Function` constructor throws `TypeError`.
+- A BigInt holds at most `2^24` bits (`RangeError: Maximum BigInt size
+  exceeded`, §6.10.1; V8 allows `2^30`), and `BigInt.prototype.toLocaleString` ignores its locales
+  and options (no `Intl`): the 6 locale tests of
+  `intl402/BigInt/prototype/toLocaleString` fail (§6.10).
 - The builtin library is exactly §7.9.
+- Binary data has no `SharedArrayBuffer` or `Atomics` (no shared memory
+  or agents; the features stay denied and the spec's
+  `IsSharedArrayBuffer` branches are not emitted) and no immutable buffers
+  (`transferToImmutable`, `sliceToImmutable`, `immutable`; feature
+  `immutable-arraybuffer` denied, header bit `8` of `TYPE_ARRAYBUFFER` kept
+  free for it). There is no host detach outside the test262 runner's
+  `$262.detachArrayBuffer` (§10): a program detaches an `ArrayBuffer` only
+  with `transfer` / `transferToFixedLength`.
+- `delete ta[i]` of a valid typed-array index always throws the strict-mode
+  `TypeError` (§6.3); the sloppy-mode `false` result is not supported.
+- `with` on a `BigInt64Array` / `BigUint64Array` whose value conversion
+  (`ToBigInt` running user code) shrank the buffer below the index throws
+  `TypeError`, where the spec asserts the write cannot fail.
+- The binary-data error message texts are jsc's own (V8-like; the spec
+  mandates only the error types).
+- The realm image is program-independent: the binary intrinsic blocks and
+  the `BigInt` constructor and `%BigInt.prototype%` blocks, with their key
+  and method-name strings, are in every module's data segment, also in a
+  program that cannot reach binary data or produce a BigInt (§6.4,
+  §6.10.9; the builtins' other static strings are interned only when their
+  gate is open). In a binary program whose
+  BigInt gate is closed, the BigInt typed-array and `DataView` BigInt
+  builtin bodies are still emitted, although no program path reaches them
+  (every name or reflection that reaches them opens the gate); the kernels
+  they call are stubs there (§6.10.9).
 
 **Object model**
 
@@ -2927,7 +4776,7 @@ Each item below is current behaviour of this tree.
   |---|---|---|---|---|---|---|---|
   | `RegExp` | phase 5b | 28 | 131 | 3 | | | |
   | `Function` constructor | unsupported (§14 open decisions) | | 4 | 124 | | | 1 |
-  | `eval` / `Proxy` / `BigInt` / `ArrayBuffer` | `eval` unsupported; the rest phase 5b | 21 | 19 | 4 | 1 | | |
+  | `eval` / `Proxy` / `ArrayBuffer` | `eval` unsupported; the rest phase 5b | 21 | 19 | 4 | 1 | | |
   | `String.prototype` / `Number.prototype` are not exotic (above) | object model | | 3 | | | 4 | |
   | `Array.fromAsync` over an array-like of length `2^53 - 1` (timeout) | — | 1 | | | | | |
   | strict `caller` access (`caller/prop-desc`) | — | | | 1 | | | |
@@ -2937,6 +4786,9 @@ Each item below is current behaviour of this tree.
   property table, so element access on a large frozen or attributed array is
   `O(n)`; the renderer prints an accessor element as `undefined` and omit a
   non-enumerable one.
+- A sparse array (§5.4) keeps the elements past its store in the same
+  linear-scan table: only stores at the store's end re-densify, so filling a
+  far-grown array backwards (or at scattered indices) is `O(n)` per element.
 - `Object.defineProperties` (and `Object.create`'s `Properties`) reads the
   enumerable own keys of its `Properties` argument once, before reading any
   descriptor.
@@ -2947,8 +4799,6 @@ Each item below is current behaviour of this tree.
 - An `arguments` object has no own `callee` (the strict-mode
   `%ThrowTypeError%` accessor is absent): `arguments.callee` reads
   `undefined`.
-- A BigInt literal property key (`{1n: v}`, `class { 1n() {} }`, `{1n: a} =
-  o`) is a compile error (`BigInt` is not available).
 - `super` outside a class body (an object-literal method) is a compile
   error.
 
@@ -3085,8 +4935,11 @@ steps.
 - All remaining early errors.
 - ES modules: `import`/`export` across files, bundled at compile time into one
   module.
-- `RegExp`, `BigInt`, typed arrays, `ArrayBuffer`, `DataView`, `Proxy`,
-  `Reflect`.
+- `RegExp`; `BigInt` (phase 5b, done: §6.10).
+- Binary data: `ArrayBuffer`, typed arrays (incl. `Float16Array` and the
+  BigInt kinds), `DataView`, `Math.f16round`, `Uint8Array` base64 / hex
+  (phase 5b, done: §5.2, §6.2, §6.3, §7.9).
+- `Proxy` and `Reflect` (phase 5b, done; §6.11, stages P2a-P4).
 
 ### Phase 6 — Performance
 
@@ -3113,3 +4966,4 @@ steps.
 - Sloppy mode: strict mode only, permanently or not.
 - `RegExp` engine: written for the guest, or an existing engine compiled in
   (decide before phase 5).
+  Proposed design: `design/regexp.md` (a guest engine, awaiting approval).

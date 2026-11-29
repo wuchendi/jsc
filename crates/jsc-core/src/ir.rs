@@ -12,19 +12,21 @@
 pub enum OpSetKind {
     /// `obj[index] op= rhs`: combine the current value as-is; yield the new value.
     Compound,
-    /// `++obj[index]` / `--obj[index]`: convert the current value with `ToNumber`
-    /// before combining; yield the new value.
+    /// `++obj[index]` / `--obj[index]`: convert the current value with
+    /// `ToNumeric` and step it by `rhs` (`±1`) in its own type
+    /// ([`IrNode::NumericStep`]); yield the new value.
     PrefixUpdate,
     /// `obj[index]++` / `obj[index]--`: like [`Self::PrefixUpdate`], but yield the
-    /// OLD value converted to a number.
+    /// OLD value converted with `ToNumeric`.
     PostfixUpdate,
 }
 
 /// A binary operator over jsval operands.
 ///
-/// Arithmetic operators (`Add`..`Mod`) unbox their operands to `f64` and produce
-/// a number jsval; bitwise and shift operators (`BitAnd`..`UShr`) apply
-/// `ToNumber` then `ToInt32`/`ToUint32` and produce a number jsval; comparison operators (`Lt`..`LooseNe`) produce a boolean jsval
+/// Arithmetic operators (`Add`..`Mod`, `Exp`) and bitwise and shift operators
+/// (`BitAnd`..`UShr`) compute inline on two numbers (`ToInt32`/`ToUint32` for
+/// the bitwise ones) and otherwise apply `ToNumeric` (DESIGN.md §6.10.5): two
+/// `BigInts` give a `BigInt`, a mix throws; comparison operators (`Lt`..`LooseNe`) produce a boolean jsval
 /// (`true`/`false`). Relational operators (`Lt`..`Ge`) compare numerically;
 /// `Eq`/`Ne` are strict `===`/`!==` (type-then-value across all jsval types);
 /// `LooseEq`/`LooseNe` are loose `==`/`!=` (Abstract Equality with coercion).
@@ -45,8 +47,7 @@ pub enum BinOp {
     BitAnd,
     /// Bitwise OR (`|`) over the operands' `ToInt32`.
     BitOr,
-    /// Bitwise XOR (`^`) over the operands' `ToInt32`. Unary `~x` lowers to
-    /// `x ^ -1`.
+    /// Bitwise XOR (`^`) over the operands' `ToInt32`.
     BitXor,
     /// Left shift (`<<`): `ToInt32(lhs)` shifted by `ToUint32(rhs) & 31`.
     Shl,
@@ -56,6 +57,10 @@ pub enum BinOp {
     /// Zero-fill right shift (`>>>`): `ToUint32(lhs)` shifted logically by
     /// `ToUint32(rhs) & 31`; the result is an unsigned 32-bit number.
     UShr,
+    /// Exponentiation (`**`, `**=`): `ToNumeric` both operands; two numbers
+    /// compute `Number::exponentiate` (the `Math.pow` code), two `BigInts`
+    /// `BigInt::exponentiate`, a mix throws (DESIGN.md §6.10.5).
+    Exp,
     /// Less-than (`<`).
     Lt,
     /// Greater-than (`>`).
@@ -179,6 +184,8 @@ pub enum MathOp {
     Atanh,
     /// `Math.random()` — a host pseudo-random number in `[0, 1)`.
     Random,
+    /// `Math.f16round(x)` — nearest IEEE binary16 value (DESIGN.md §6.2).
+    F16round,
 }
 
 /// An array higher-order method: `map`/`filter`/`reduce`/`forEach` (see
@@ -211,9 +218,14 @@ pub enum ConvertOp {
     /// `String(x)` called (not constructed): [`ConvertOp::ToString`], except
     /// a symbol yields its `SymbolDescriptiveString` (`"Symbol(desc)"`).
     String,
-    /// `Number(x)` — `ToNumber`: a number passes through, anything else goes
-    /// through `__to_number` (`ToPrimitive`, then the host `StringToNumber`).
+    /// `ToNumber(x)` (unary `+`, the update desugarings): a number passes
+    /// through, anything else goes through `__to_number` (`ToPrimitive`, then
+    /// `StringToNumber`; a symbol or a `BigInt` throws).
     ToNumber,
+    /// `Number(x)` (DESIGN.md §6.10.7): a number passes through inline like
+    /// [`ConvertOp::ToNumber`], anything else goes through `__number_value`
+    /// (`ToNumeric`, then a `BigInt` converts to its Number value).
+    NumberCall,
     /// `Boolean(x)` — JS truthiness (a boolean jsval). Lowered to inline wasm.
     ToBoolean,
     /// `parseInt(s, radix)` — the guest `__parse_int` over `ToString(s)` and the
@@ -222,6 +234,10 @@ pub enum ConvertOp {
     /// `parseFloat(s)` — the leading decimal float of `ToString(s)`, parsed on
     /// the host, or NaN when none.
     ParseFloat,
+    /// `ToNumeric(x)` (DESIGN.md §6.10.5): a number passes through, anything
+    /// else goes through `__to_numeric` (a `BigInt` is kept). The read of a
+    /// non-local `++` / `--`.
+    ToNumeric,
 }
 
 /// The inline fast path of an `Array.prototype` search/join method on an
@@ -563,11 +579,125 @@ pub enum BuiltinCtor {
     WeakRef,
     /// `FinalizationRegistry`.
     FinalizationRegistry,
+    /// `ArrayBuffer` (DESIGN.md §7.9).
+    ArrayBuffer,
+    /// `DataView` (DESIGN.md §7.9).
+    DataView,
+    /// `%TypedArray%` (DESIGN.md §7.9): abstract, not a global.
+    TypedArray,
+    /// A concrete typed-array constructor (`Int8Array` .. `BigUint64Array`).
+    Typed(ElementKind),
+    /// `BigInt` (DESIGN.md §6.10.7): callable, `new` throws.
+    BigInt,
+}
+
+/// A typed-array element kind (DESIGN.md §6.2), in the spec's Table 71
+/// order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ElementKind {
+    /// `Int8Array`.
+    Int8,
+    /// `Uint8Array`.
+    Uint8,
+    /// `Uint8ClampedArray`.
+    Uint8Clamped,
+    /// `Int16Array`.
+    Int16,
+    /// `Uint16Array`.
+    Uint16,
+    /// `Int32Array`.
+    Int32,
+    /// `Uint32Array`.
+    Uint32,
+    /// `Float16Array`.
+    Float16,
+    /// `Float32Array`.
+    Float32,
+    /// `Float64Array`.
+    Float64,
+    /// `BigInt64Array`.
+    BigInt64,
+    /// `BigUint64Array`.
+    BigUint64,
+}
+
+impl ElementKind {
+    /// Every installed kind, in kind order.
+    pub(crate) const ALL: [ElementKind; 12] = [
+        Self::Int8,
+        Self::Uint8,
+        Self::Uint8Clamped,
+        Self::Int16,
+        Self::Uint16,
+        Self::Int32,
+        Self::Uint32,
+        Self::Float16,
+        Self::Float32,
+        Self::Float64,
+        Self::BigInt64,
+        Self::BigUint64,
+    ];
+
+    /// The kind number stored in a typed array's `kind` byte.
+    pub(crate) fn kind(self) -> u8 {
+        match self {
+            Self::Int8 => 0,
+            Self::Uint8 => 1,
+            Self::Uint8Clamped => 2,
+            Self::Int16 => 3,
+            Self::Uint16 => 4,
+            Self::Int32 => 5,
+            Self::Uint32 => 6,
+            Self::Float16 => 7,
+            Self::Float32 => 8,
+            Self::Float64 => 9,
+            Self::BigInt64 => 10,
+            Self::BigUint64 => 11,
+        }
+    }
+
+    /// The constructor's name.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Int8 => "Int8Array",
+            Self::Uint8 => "Uint8Array",
+            Self::Uint8Clamped => "Uint8ClampedArray",
+            Self::Int16 => "Int16Array",
+            Self::Uint16 => "Uint16Array",
+            Self::Int32 => "Int32Array",
+            Self::Uint32 => "Uint32Array",
+            Self::Float16 => "Float16Array",
+            Self::Float32 => "Float32Array",
+            Self::Float64 => "Float64Array",
+            Self::BigInt64 => "BigInt64Array",
+            Self::BigUint64 => "BigUint64Array",
+        }
+    }
+
+    /// `log2` of the element size.
+    pub(crate) fn shift(self) -> u8 {
+        match self {
+            Self::Int8 | Self::Uint8 | Self::Uint8Clamped => 0,
+            Self::Int16 | Self::Uint16 | Self::Float16 => 1,
+            Self::Int32 | Self::Uint32 | Self::Float32 => 2,
+            Self::Float64 | Self::BigInt64 | Self::BigUint64 => 3,
+        }
+    }
+
+    /// The element size in bytes (`BYTES_PER_ELEMENT`).
+    pub(crate) fn size(self) -> u32 {
+        1 << self.shift()
+    }
+
+    /// Whether the kind has the `BigInt` content type (DESIGN.md §6.2).
+    pub(crate) fn is_bigint(self) -> bool {
+        matches!(self, Self::BigInt64 | Self::BigUint64)
+    }
 }
 
 impl BuiltinCtor {
     /// Every constructor, in realm-image order.
-    pub(crate) const ALL: [BuiltinCtor; 24] = [
+    pub(crate) const ALL: [BuiltinCtor; 40] = [
         Self::Object,
         Self::Function,
         Self::Array,
@@ -592,6 +722,22 @@ impl BuiltinCtor {
         Self::WeakSet,
         Self::WeakRef,
         Self::FinalizationRegistry,
+        Self::ArrayBuffer,
+        Self::DataView,
+        Self::TypedArray,
+        Self::Typed(ElementKind::Int8),
+        Self::Typed(ElementKind::Uint8),
+        Self::Typed(ElementKind::Uint8Clamped),
+        Self::Typed(ElementKind::Int16),
+        Self::Typed(ElementKind::Uint16),
+        Self::Typed(ElementKind::Int32),
+        Self::Typed(ElementKind::Uint32),
+        Self::Typed(ElementKind::Float16),
+        Self::Typed(ElementKind::Float32),
+        Self::Typed(ElementKind::Float64),
+        Self::BigInt,
+        Self::Typed(ElementKind::BigInt64),
+        Self::Typed(ElementKind::BigUint64),
     ];
 
     /// The constructor's global name (also its `name`).
@@ -614,12 +760,20 @@ impl BuiltinCtor {
             Self::WeakSet => "WeakSet",
             Self::WeakRef => "WeakRef",
             Self::FinalizationRegistry => "FinalizationRegistry",
+            Self::ArrayBuffer => "ArrayBuffer",
+            Self::DataView => "DataView",
+            Self::TypedArray => "TypedArray",
+            Self::Typed(kind) => kind.name(),
+            Self::BigInt => "BigInt",
         }
     }
 
-    /// The constructor bound to the global `name`.
+    /// The constructor bound to the global `name` (`%TypedArray%` is not a
+    /// global).
     pub(crate) fn from_name(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|c| c.name() == name)
+        Self::ALL
+            .into_iter()
+            .find(|c| *c != Self::TypedArray && c.name() == name)
     }
 }
 
@@ -879,6 +1033,13 @@ impl DateOp {
     }
 }
 
+/// The method names of the builtins whose run-time key is their second
+/// argument: `Reflect.get`, `Reflect` / `Object.getOwnPropertyDescriptor`,
+/// `Reflect` / `Object.defineProperty`. A call `o.m(a, key)` with `m` one of
+/// these and a constant `key` names no builtin for runtime shaking
+/// (DESIGN.md §4.2).
+pub const KEY_SECOND: [&str; 3] = ["get", "getOwnPropertyDescriptor", "defineProperty"];
+
 /// The receiver family of a guarded builtin-method fast path
 /// ([`IrNode::ProtoGuard`]): the kind byte (or bytes) it tests and the realm
 /// prototype the receiver's `proto` must be.
@@ -986,6 +1147,16 @@ pub enum IrNode {
     /// header, the length in UTF-16 code units, then Latin-1 bytes or (with
     /// `STR_FLAG_TWO_BYTE`) UTF-16LE units.
     Str(JsStr),
+    /// A `BigInt` literal (DESIGN.md §6.10.1) in canonical form: the magnitude as
+    /// little-endian `u32` limbs with a nonzero top limb (empty for `0n`) and
+    /// the sign (`false` for `0n`). It lowers to a heap jsval pointing at a
+    /// static `TYPE_BIGINT` block (`abi::BIGINT_ZERO` for `0n`).
+    BigInt {
+        /// The sign: `true` for a negative value.
+        neg: bool,
+        /// The magnitude limbs, least significant first.
+        limbs: Box<[u32]>,
+    },
     /// A boolean literal (`true`/`false`).
     Bool(bool),
     /// The `null` literal.
@@ -1509,7 +1680,8 @@ pub enum IrNode {
     /// `console.log(...)` with a spread argument: builds the argument array
     /// (like [`IrNode::ArraySpread`], carried by `args`) then prints its
     /// elements like [`IrNode::ConsoleLog`] prints its arguments; yields
-    /// `undefined`.
+    /// `undefined`. Every argument (the whole spread included) is evaluated
+    /// before anything is printed.
     ConsoleLogSpread {
         /// The argument array to print — an [`IrNode::ArraySpread`].
         args: Box<IrNode>,
@@ -1766,13 +1938,29 @@ pub enum IrNode {
         /// (yields the old value).
         prefix: bool,
     },
-    /// A `console.log(a0, a1, ..)` call. It is NOT a user-function call:
-    /// it lowers to a sequence of calls to the host `print` import, one per
-    /// argument, then yields the `undefined` jsval (its expression value). The
-    /// backend formats each argument's jsval on the host side (reusing
-    /// `format_value`), separating arguments with a single space and terminating
-    /// the line with a newline. `console.log()` with no arguments prints just a
-    /// newline. Arguments are evaluated left-to-right.
+    /// Unary minus `-operand` (DESIGN.md §6.10.5): `ToNumeric`, then a number
+    /// is negated (`-0 - x`) and a `BigInt` goes through `__bigint_neg`.
+    Negate(Box<IrNode>),
+    /// Bitwise NOT `~operand`: `ToNumeric`, then a number is `ToInt32(x) ^ -1`
+    /// and a `BigInt` is `-x - 1n`.
+    BitNot(Box<IrNode>),
+    /// `arg ± 1` of `arg`'s own numeric type (`arg` is already a number or a
+    /// `BigInt`, the result of a [`ConvertOp::ToNumeric`]): the update step of
+    /// a non-local `++` / `--`, and the old value of a postfix one.
+    NumericStep {
+        /// The numeric operand.
+        arg: Box<IrNode>,
+        /// `true` for `+ 1`, `false` for `- 1`.
+        inc: bool,
+    },
+    /// A `console.log(a0, a1, ..)` call. It is NOT a user-function call: the
+    /// guest renderer formats each argument's jsval into the output buffer,
+    /// separating arguments with a single space and terminating the line with
+    /// a newline, then yields the `undefined` jsval (its expression value).
+    /// `console.log()` with no arguments prints just a newline. Arguments are
+    /// evaluated left-to-right, all of them before anything is printed: a
+    /// throwing argument prints nothing, and each value renders in its state
+    /// after the last argument ran.
     ConsoleLog {
         /// The argument expressions, in source order (0..N).
         args: Vec<IrNode>,
@@ -1927,13 +2115,19 @@ pub enum IrNode {
     ProtoMethod {
         /// Whether the program is intrinsics-sealed (no dirty-bit test).
         sealed: bool,
-        /// The receiver read (a local, evaluated and nullish-checked before
-        /// this node).
+        /// The receiver read (a local, evaluated and, unless `constant_key`,
+        /// nullish-checked before this node).
         recv: Box<IrNode>,
         /// The method name.
         key: String,
         /// The receiver families of the call's fast paths, in their order.
         kinds: Vec<ProtoKind>,
+        /// Whether `key` is one of [`KEY_SECOND`] and the call's second
+        /// argument is a literal: `recv` is then not nullish-checked before
+        /// this node, which guards it first, and neither the guard nor the
+        /// read names a builtin for runtime shaking (`Reflect.get(o, 'x')`
+        /// shakes like `o.x`, DESIGN.md §4.2).
+        constant_key: bool,
     },
     /// Read the `__this` wasm global. Emitted ONLY in a function/arrow
     /// prologue to snapshot the current `this` into the function's local `this`
@@ -1993,6 +2187,12 @@ pub enum IrNode {
     /// Read the `__new_target` wasm global. Emitted ONLY in the prologue of a
     /// function that references `new.target`, guarded by the construct marker.
     NewTargetGlobal,
+    /// `GetFunctionRealm(C)` of a builtin constructor's
+    /// `GetPrototypeFromConstructor` fallback, for the constructor held in
+    /// the local (which it clobbers): a revoked proxy on its proxy chain
+    /// throws (there is one realm, so nothing else is computed); `undefined`.
+    /// A no-op in a program without proxies.
+    FunctionRealm(u32),
     /// Whether the `argc` local carries the construct marker `-(n + 1)` (its
     /// number is negative), as a boolean.
     IsConstructCall(u32),
@@ -2613,6 +2813,7 @@ impl IrNode {
         match self {
             IrNode::Num(_)
             | IrNode::Str(_)
+            | IrNode::BigInt { .. }
             | IrNode::Bool(_)
             | IrNode::Null
             | IrNode::Undefined
@@ -2624,6 +2825,7 @@ impl IrNode {
             | IrNode::ExcValue
             | IrNode::ThisGlobal
             | IrNode::NewTargetGlobal
+            | IrNode::FunctionRealm(_)
             | IrNode::IsConstructCall(_)
             | IrNode::ArgCount(_)
             | IrNode::Hole
@@ -2665,6 +2867,9 @@ impl IrNode {
             | IrNode::NullishCheck { value: inner, .. }
             | IrNode::ArrayPush { value: inner, .. }
             | IrNode::Not(inner)
+            | IrNode::Negate(inner)
+            | IrNode::BitNot(inner)
+            | IrNode::NumericStep { arg: inner, .. }
             | IrNode::Throw(inner)
             | IrNode::ObjectBuiltin { arg: inner, .. }
             | IrNode::JsonStringify { arg: inner }
@@ -2853,6 +3058,7 @@ impl IrNode {
         match self {
             IrNode::Num(_)
             | IrNode::Str(_)
+            | IrNode::BigInt { .. }
             | IrNode::Bool(_)
             | IrNode::Null
             | IrNode::Undefined
@@ -2864,6 +3070,7 @@ impl IrNode {
             | IrNode::ExcValue
             | IrNode::ThisGlobal
             | IrNode::NewTargetGlobal
+            | IrNode::FunctionRealm(_)
             | IrNode::IsConstructCall(_)
             | IrNode::ArgCount(_)
             | IrNode::Hole
@@ -2905,6 +3112,9 @@ impl IrNode {
             | IrNode::NullishCheck { value: inner, .. }
             | IrNode::ArrayPush { value: inner, .. }
             | IrNode::Not(inner)
+            | IrNode::Negate(inner)
+            | IrNode::BitNot(inner)
+            | IrNode::NumericStep { arg: inner, .. }
             | IrNode::Throw(inner)
             | IrNode::ObjectBuiltin { arg: inner, .. }
             | IrNode::JsonStringify { arg: inner }

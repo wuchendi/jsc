@@ -81,6 +81,16 @@ pub(super) enum Intrinsic {
     /// `CLASS_ERROR` object with the own non-enumerable `message` and
     /// `stack`; not reachable from the global object.
     OutOfMemoryError,
+    /// `%BigInt.prototype%` (DESIGN.md §6.10.7): the `proto` of a `BigInt`
+    /// receiver and of its `CLASS_BIGINT` wrapper, an ordinary object holding
+    /// `constructor`, the [`BigIntOp`] methods and `[@@toStringTag]`.
+    BigIntPrototype,
+    /// `%Proxy%` (DESIGN.md §6.11): a constructor without `prototype`, its
+    /// one static `revocable`.
+    Proxy,
+    /// `%Reflect%` (DESIGN.md §6.11): an ordinary namespace object holding
+    /// the thirteen `Reflect` functions and `@@toStringTag` `"Reflect"`.
+    Reflect,
 }
 
 /// A builtin iterator family: the receivers of one iterator prototype's
@@ -227,6 +237,7 @@ pub(super) fn prototype_of(ctor: BuiltinCtor) -> Intrinsic {
         BuiltinCtor::Function => Intrinsic::FunctionPrototype,
         BuiltinCtor::Error(kind) => Intrinsic::ErrorPrototype(kind),
         BuiltinCtor::Iterator => Intrinsic::IteratorPrototype,
+        BuiltinCtor::BigInt => Intrinsic::BigIntPrototype,
         _ => Intrinsic::Prototype(ctor),
     }
 }
@@ -248,6 +259,11 @@ impl Intrinsic {
     pub(super) fn proto(self) -> Option<Intrinsic> {
         match self {
             Self::ObjectPrototype | Self::SymbolRegistry | Self::ArrayUnscopables => None,
+            // The concrete typed-array prototypes inherit from
+            // `%TypedArray.prototype%` (DESIGN.md §7.9).
+            Self::Prototype(BuiltinCtor::Typed(_)) => {
+                Some(Self::Prototype(BuiltinCtor::TypedArray))
+            }
             Self::FunctionPrototype
             | Self::ErrorPrototype(ErrorKind::Error)
             | Self::Global
@@ -256,7 +272,9 @@ impl Intrinsic {
             | Self::Console
             | Self::Prototype(_)
             | Self::IteratorPrototype
-            | Self::AsyncIteratorPrototype => Some(Self::ObjectPrototype),
+            | Self::AsyncIteratorPrototype
+            | Self::BigIntPrototype
+            | Self::Reflect => Some(Self::ObjectPrototype),
             Self::IterPrototype(_)
             | Self::GeneratorPrototype
             | Self::WrapForValidIteratorPrototype
@@ -270,7 +288,10 @@ impl Intrinsic {
             Self::Ctor(BuiltinCtor::Error(kind)) if kind != ErrorKind::Error => {
                 Some(Self::Ctor(BuiltinCtor::Error(ErrorKind::Error)))
             }
-            Self::Ctor(_) => Some(Self::FunctionPrototype),
+            // The concrete typed-array constructors inherit from
+            // `%TypedArray%` (DESIGN.md §7.9).
+            Self::Ctor(BuiltinCtor::Typed(_)) => Some(Self::Ctor(BuiltinCtor::TypedArray)),
+            Self::Ctor(_) | Self::Proxy => Some(Self::FunctionPrototype),
         }
     }
 
@@ -280,17 +301,23 @@ impl Intrinsic {
         match self {
             Self::FunctionPrototype => Some(Builtin::FunctionPrototype),
             Self::Ctor(ctor) => Some(Builtin::Ctor(ctor)),
+            Self::Proxy => Some(Builtin::Proxy(ProxyOp::Ctor)),
             _ => None,
         }
     }
 
     /// The header `flags` of a callable intrinsic: a constructor is
     /// `CONSTRUCTOR`, and `SELF_ALLOC` when it allocates its own kind of
-    /// object from `new.target` (DESIGN.md §7.6, §7.7).
+    /// object from `new.target` (DESIGN.md §7.6, §7.7; the wrapper
+    /// constructors too, so the construct site does not read
+    /// `new.target.prototype` a second time, DESIGN.md §6.11).
     fn flags(self) -> u8 {
         match self {
             Self::Ctor(
                 BuiltinCtor::Array
+                | BuiltinCtor::String
+                | BuiltinCtor::Number
+                | BuiltinCtor::Boolean
                 | BuiltinCtor::Error(_)
                 | BuiltinCtor::Map
                 | BuiltinCtor::Set
@@ -299,8 +326,13 @@ impl Intrinsic {
                 | BuiltinCtor::WeakMap
                 | BuiltinCtor::WeakSet
                 | BuiltinCtor::WeakRef
-                | BuiltinCtor::FinalizationRegistry,
-            ) => abi::FUNC_FLAG_CONSTRUCTOR | abi::FUNC_FLAG_SELF_ALLOC,
+                | BuiltinCtor::FinalizationRegistry
+                | BuiltinCtor::ArrayBuffer
+                | BuiltinCtor::DataView
+                | BuiltinCtor::TypedArray
+                | BuiltinCtor::Typed(_),
+            )
+            | Self::Proxy => abi::FUNC_FLAG_CONSTRUCTOR | abi::FUNC_FLAG_SELF_ALLOC,
             Self::Ctor(_) => abi::FUNC_FLAG_CONSTRUCTOR,
             _ => 0,
         }
@@ -395,7 +427,12 @@ pub(super) fn intrinsics() -> impl Iterator<Item = Intrinsic> {
             Intrinsic::Json,
             Intrinsic::Console,
         ])
-        .chain(BuiltinCtor::ALL.map(Intrinsic::Ctor))
+        .chain(
+            BuiltinCtor::ALL
+                .into_iter()
+                .filter(|ctor| !BINARY_CTORS.contains(ctor))
+                .map(Intrinsic::Ctor),
+        )
         .chain(PLAIN_PROTOTYPES.map(Intrinsic::Prototype))
         .chain([Intrinsic::IteratorPrototype])
         .chain(IterFamily::ALL.map(Intrinsic::IterPrototype))
@@ -409,8 +446,37 @@ pub(super) fn intrinsics() -> impl Iterator<Item = Intrinsic> {
             Intrinsic::WrapForValidIteratorPrototype,
             Intrinsic::IteratorHelperPrototype,
             Intrinsic::OutOfMemoryError,
+            Intrinsic::Proxy,
+            Intrinsic::Reflect,
         ])
+        .chain(
+            BINARY_CTORS
+                .into_iter()
+                .flat_map(|ctor| [Intrinsic::Ctor(ctor), Intrinsic::Prototype(ctor)]),
+        )
+        .chain([Intrinsic::BigIntPrototype])
 }
+
+/// The binary-data constructors (DESIGN.md §7.9), whose constructor and
+/// prototype intrinsics follow every other intrinsic in the image but
+/// `%BigInt.prototype%`.
+const BINARY_CTORS: [BuiltinCtor; 15] = [
+    BuiltinCtor::ArrayBuffer,
+    BuiltinCtor::DataView,
+    BuiltinCtor::TypedArray,
+    BuiltinCtor::Typed(ElementKind::Int8),
+    BuiltinCtor::Typed(ElementKind::Uint8),
+    BuiltinCtor::Typed(ElementKind::Uint8Clamped),
+    BuiltinCtor::Typed(ElementKind::Int16),
+    BuiltinCtor::Typed(ElementKind::Uint16),
+    BuiltinCtor::Typed(ElementKind::Int32),
+    BuiltinCtor::Typed(ElementKind::Uint32),
+    BuiltinCtor::Typed(ElementKind::Float16),
+    BuiltinCtor::Typed(ElementKind::Float32),
+    BuiltinCtor::Typed(ElementKind::Float64),
+    BuiltinCtor::Typed(ElementKind::BigInt64),
+    BuiltinCtor::Typed(ElementKind::BigUint64),
+];
 
 /// A builtin function body with the uniform ABI (see [`super::builtins`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -656,6 +722,601 @@ pub(super) enum Builtin {
     /// An `Iterator` static, `%WrapForValidIteratorPrototype%` method or
     /// `%IteratorPrototype%` accessor half (DESIGN.md §7.9).
     Iterator(IteratorOp),
+    /// An `ArrayBuffer` static, `%ArrayBuffer.prototype%` method or getter
+    /// (DESIGN.md §7.9, `emit/builtins/array_buffer.rs`).
+    ArrayBuffer(ArrayBufferOp),
+    /// A `%DataView.prototype%` method or getter (DESIGN.md §7.9,
+    /// `emit/builtins/data_view.rs`).
+    DataView(DataViewOp),
+    /// A `Proxy` builtin (DESIGN.md §6.11).
+    Proxy(ProxyOp),
+    /// A `%TypedArray%` static, `%TypedArray.prototype%` getter or iterator
+    /// method (DESIGN.md §7.9, `emit/builtins/typed_array.rs`).
+    TypedArray(TypedArrayOp),
+    /// A `Reflect` function (DESIGN.md §6.11, `emit/builtins/reflect.rs`).
+    Reflect(ReflectFn),
+    /// A `BigInt` static or `%BigInt.prototype%` method (DESIGN.md §6.10.7).
+    BigInt(BigIntOp),
+    /// A `Uint8Array` base64 / hex static or prototype method (DESIGN.md
+    /// §7.9, `emit/builtins/base64.rs`).
+    Base64(Base64Op),
+}
+
+/// The `DataView` builtins of DESIGN.md §7.9 other than the constructor.
+/// A get / set method carries its element kind (§6.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DataViewOp {
+    /// The getter of `DataView.prototype.buffer`.
+    Buffer,
+    /// The getter of `DataView.prototype.byteLength`.
+    ByteLength,
+    /// The getter of `DataView.prototype.byteOffset`.
+    ByteOffset,
+    /// `DataView.prototype.get<Kind>(byteOffset, littleEndian)`.
+    Get(ElementKind),
+    /// `DataView.prototype.set<Kind>(byteOffset, value, littleEndian)`.
+    Set(ElementKind),
+}
+
+impl DataViewOp {
+    /// The element kinds with get / set methods: `(kind, getter name, setter
+    /// name)`, in §6.2 kind order (no `Uint8Clamped`).
+    pub(super) const KINDS: [(ElementKind, &'static str, &'static str); 11] = [
+        (ElementKind::Int8, "getInt8", "setInt8"),
+        (ElementKind::Uint8, "getUint8", "setUint8"),
+        (ElementKind::Int16, "getInt16", "setInt16"),
+        (ElementKind::Uint16, "getUint16", "setUint16"),
+        (ElementKind::Int32, "getInt32", "setInt32"),
+        (ElementKind::Uint32, "getUint32", "setUint32"),
+        (ElementKind::Float16, "getFloat16", "setFloat16"),
+        (ElementKind::Float32, "getFloat32", "setFloat32"),
+        (ElementKind::Float64, "getFloat64", "setFloat64"),
+        (ElementKind::BigInt64, "getBigInt64", "setBigInt64"),
+        (ElementKind::BigUint64, "getBigUint64", "setBigUint64"),
+    ];
+
+    /// The getters, with their property keys, in installation order.
+    pub(super) const GETTERS: [(DataViewOp, &'static str); 3] = [
+        (Self::Buffer, "buffer"),
+        (Self::ByteLength, "byteLength"),
+        (Self::ByteOffset, "byteOffset"),
+    ];
+
+    /// The builtin's `name`.
+    pub(super) fn name(self) -> &'static str {
+        let method = |kind: ElementKind, set: bool| {
+            Self::KINDS
+                .iter()
+                .find(|entry| entry.0 == kind)
+                .map_or("", |entry| if set { entry.2 } else { entry.1 })
+        };
+        match self {
+            Self::Buffer => "get buffer",
+            Self::ByteLength => "get byteLength",
+            Self::ByteOffset => "get byteOffset",
+            Self::Get(kind) => method(kind, false),
+            Self::Set(kind) => method(kind, true),
+        }
+    }
+
+    /// The builtin's `length`.
+    fn length(self) -> u32 {
+        match self {
+            Self::Buffer | Self::ByteLength | Self::ByteOffset => 0,
+            Self::Get(_) => 1,
+            Self::Set(_) => 2,
+        }
+    }
+
+    /// The prototype holding this builtin as a method, if any (the getters
+    /// are accessor entries).
+    fn prototype(self) -> Option<Intrinsic> {
+        match self {
+            Self::Get(_) | Self::Set(_) => Some(Intrinsic::Prototype(BuiltinCtor::DataView)),
+            Self::Buffer | Self::ByteLength | Self::ByteOffset => None,
+        }
+    }
+}
+
+/// The `%TypedArray%` builtins of DESIGN.md §7.9 other than the
+/// constructors and `get [@@species]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TypedArrayOp {
+    /// `%TypedArray%.from(source, mapFn, thisArg)`.
+    From,
+    /// `%TypedArray%.of(...items)`.
+    Of,
+    /// The getter of `%TypedArray%.prototype.buffer`.
+    Buffer,
+    /// The getter of `%TypedArray%.prototype.byteLength`.
+    ByteLength,
+    /// The getter of `%TypedArray%.prototype.byteOffset`.
+    ByteOffset,
+    /// The getter of `%TypedArray%.prototype.length`.
+    Length,
+    /// The getter of `%TypedArray%.prototype[@@toStringTag]`.
+    ToStringTag,
+    /// `%TypedArray%.prototype.keys()`.
+    Keys,
+    /// `%TypedArray%.prototype.values()` (also `[@@iterator]`).
+    Values,
+    /// `%TypedArray%.prototype.entries()`.
+    Entries,
+    /// `%TypedArray%.prototype.at`.
+    At,
+    /// `%TypedArray%.prototype.copyWithin`.
+    CopyWithin,
+    /// `%TypedArray%.prototype.every`.
+    Every,
+    /// `%TypedArray%.prototype.fill`.
+    Fill,
+    /// `%TypedArray%.prototype.filter`.
+    Filter,
+    /// `%TypedArray%.prototype.find`.
+    Find,
+    /// `%TypedArray%.prototype.findIndex`.
+    FindIndex,
+    /// `%TypedArray%.prototype.findLast`.
+    FindLast,
+    /// `%TypedArray%.prototype.findLastIndex`.
+    FindLastIndex,
+    /// `%TypedArray%.prototype.forEach`.
+    ForEach,
+    /// `%TypedArray%.prototype.includes`.
+    Includes,
+    /// `%TypedArray%.prototype.indexOf`.
+    IndexOf,
+    /// `%TypedArray%.prototype.join`.
+    Join,
+    /// `%TypedArray%.prototype.lastIndexOf`.
+    LastIndexOf,
+    /// `%TypedArray%.prototype.map`.
+    Map,
+    /// `%TypedArray%.prototype.reduce`.
+    Reduce,
+    /// `%TypedArray%.prototype.reduceRight`.
+    ReduceRight,
+    /// `%TypedArray%.prototype.reverse`.
+    Reverse,
+    /// `%TypedArray%.prototype.set`.
+    Set,
+    /// `%TypedArray%.prototype.slice`.
+    Slice,
+    /// `%TypedArray%.prototype.some`.
+    Some,
+    /// `%TypedArray%.prototype.sort`.
+    Sort,
+    /// `%TypedArray%.prototype.subarray`.
+    Subarray,
+    /// `%TypedArray%.prototype.toLocaleString`.
+    ToLocaleString,
+    /// `%TypedArray%.prototype.toReversed`.
+    ToReversed,
+    /// `%TypedArray%.prototype.toSorted`.
+    ToSorted,
+    /// `%TypedArray%.prototype.with`.
+    With,
+}
+
+impl TypedArrayOp {
+    /// Every op, in [`Builtin::ALL`] order.
+    pub(super) const ALL: [TypedArrayOp; 37] = [
+        Self::From,
+        Self::Of,
+        Self::Buffer,
+        Self::ByteLength,
+        Self::ByteOffset,
+        Self::Length,
+        Self::ToStringTag,
+        Self::Keys,
+        Self::Values,
+        Self::Entries,
+        Self::At,
+        Self::CopyWithin,
+        Self::Every,
+        Self::Fill,
+        Self::Filter,
+        Self::Find,
+        Self::FindIndex,
+        Self::FindLast,
+        Self::FindLastIndex,
+        Self::ForEach,
+        Self::Includes,
+        Self::IndexOf,
+        Self::Join,
+        Self::LastIndexOf,
+        Self::Map,
+        Self::Reduce,
+        Self::ReduceRight,
+        Self::Reverse,
+        Self::Set,
+        Self::Slice,
+        Self::Some,
+        Self::Sort,
+        Self::Subarray,
+        Self::ToLocaleString,
+        Self::ToReversed,
+        Self::ToSorted,
+        Self::With,
+    ];
+
+    /// The `%TypedArray.prototype%` methods of stage T3b
+    /// (`emit/builtins/typed_array_methods.rs`), in [`Self::ALL`] order.
+    pub(super) const METHODS: [TypedArrayOp; 27] = [
+        Self::At,
+        Self::CopyWithin,
+        Self::Every,
+        Self::Fill,
+        Self::Filter,
+        Self::Find,
+        Self::FindIndex,
+        Self::FindLast,
+        Self::FindLastIndex,
+        Self::ForEach,
+        Self::Includes,
+        Self::IndexOf,
+        Self::Join,
+        Self::LastIndexOf,
+        Self::Map,
+        Self::Reduce,
+        Self::ReduceRight,
+        Self::Reverse,
+        Self::Set,
+        Self::Slice,
+        Self::Some,
+        Self::Sort,
+        Self::Subarray,
+        Self::ToLocaleString,
+        Self::ToReversed,
+        Self::ToSorted,
+        Self::With,
+    ];
+
+    /// The string-keyed getters, with their property keys, in installation
+    /// order.
+    pub(super) const GETTERS: [(TypedArrayOp, &'static str); 4] = [
+        (Self::Buffer, "buffer"),
+        (Self::ByteLength, "byteLength"),
+        (Self::ByteOffset, "byteOffset"),
+        (Self::Length, "length"),
+    ];
+
+    /// The builtin's `name`.
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::From => "from",
+            Self::Of => "of",
+            Self::Buffer => "get buffer",
+            Self::ByteLength => "get byteLength",
+            Self::ByteOffset => "get byteOffset",
+            Self::Length => "get length",
+            Self::ToStringTag => "get [Symbol.toStringTag]",
+            Self::Keys => "keys",
+            Self::Values => "values",
+            Self::Entries => "entries",
+            Self::At => "at",
+            Self::CopyWithin => "copyWithin",
+            Self::Every => "every",
+            Self::Fill => "fill",
+            Self::Filter => "filter",
+            Self::Find => "find",
+            Self::FindIndex => "findIndex",
+            Self::FindLast => "findLast",
+            Self::FindLastIndex => "findLastIndex",
+            Self::ForEach => "forEach",
+            Self::Includes => "includes",
+            Self::IndexOf => "indexOf",
+            Self::Join => "join",
+            Self::LastIndexOf => "lastIndexOf",
+            Self::Map => "map",
+            Self::Reduce => "reduce",
+            Self::ReduceRight => "reduceRight",
+            Self::Reverse => "reverse",
+            Self::Set => "set",
+            Self::Slice => "slice",
+            Self::Some => "some",
+            Self::Sort => "sort",
+            Self::Subarray => "subarray",
+            Self::ToLocaleString => "toLocaleString",
+            Self::ToReversed => "toReversed",
+            Self::ToSorted => "toSorted",
+            Self::With => "with",
+        }
+    }
+
+    /// The builtin's `length`.
+    fn length(self) -> u32 {
+        match self {
+            Self::From
+            | Self::At
+            | Self::Every
+            | Self::Fill
+            | Self::Filter
+            | Self::Find
+            | Self::FindIndex
+            | Self::FindLast
+            | Self::FindLastIndex
+            | Self::ForEach
+            | Self::Includes
+            | Self::IndexOf
+            | Self::Join
+            | Self::LastIndexOf
+            | Self::Map
+            | Self::Reduce
+            | Self::ReduceRight
+            | Self::Set
+            | Self::Some
+            | Self::Sort
+            | Self::ToSorted => 1,
+            Self::CopyWithin | Self::Slice | Self::Subarray | Self::With => 2,
+            Self::Of
+            | Self::Reverse
+            | Self::ToLocaleString
+            | Self::ToReversed
+            | Self::Buffer
+            | Self::ByteLength
+            | Self::ByteOffset
+            | Self::Length
+            | Self::ToStringTag
+            | Self::Keys
+            | Self::Values
+            | Self::Entries => 0,
+        }
+    }
+
+    /// The prototype holding this builtin as a method, if any (the getters
+    /// are accessor entries, `from` / `of` statics).
+    fn prototype(self) -> Option<Intrinsic> {
+        match self {
+            Self::Keys | Self::Values | Self::Entries => {
+                Some(Intrinsic::Prototype(BuiltinCtor::TypedArray))
+            }
+            Self::From
+            | Self::Of
+            | Self::Buffer
+            | Self::ByteLength
+            | Self::ByteOffset
+            | Self::Length
+            | Self::ToStringTag => None,
+            // The T3b methods.
+            _ => Some(Intrinsic::Prototype(BuiltinCtor::TypedArray)),
+        }
+    }
+}
+
+/// The `ArrayBuffer` builtins of DESIGN.md §7.9 other than the
+/// constructor and `get [@@species]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ArrayBufferOp {
+    /// `ArrayBuffer.isView(arg)`.
+    IsView,
+    /// The getter of `ArrayBuffer.prototype.byteLength`.
+    ByteLength,
+    /// The getter of `ArrayBuffer.prototype.maxByteLength`.
+    MaxByteLength,
+    /// The getter of `ArrayBuffer.prototype.resizable`.
+    Resizable,
+    /// The getter of `ArrayBuffer.prototype.detached`.
+    Detached,
+    /// `ArrayBuffer.prototype.resize(newLength)`.
+    Resize,
+    /// `ArrayBuffer.prototype.slice(start, end)`.
+    Slice,
+    /// `ArrayBuffer.prototype.transfer(newLength)`.
+    Transfer,
+    /// `ArrayBuffer.prototype.transferToFixedLength(newLength)`.
+    TransferToFixedLength,
+}
+
+impl ArrayBufferOp {
+    /// Every op, in [`Builtin::ALL`] order.
+    pub(super) const ALL: [ArrayBufferOp; 9] = [
+        Self::IsView,
+        Self::ByteLength,
+        Self::MaxByteLength,
+        Self::Resizable,
+        Self::Detached,
+        Self::Resize,
+        Self::Slice,
+        Self::Transfer,
+        Self::TransferToFixedLength,
+    ];
+
+    /// The getters, with their property keys, in installation order.
+    pub(super) const GETTERS: [(ArrayBufferOp, &'static str); 4] = [
+        (Self::ByteLength, "byteLength"),
+        (Self::MaxByteLength, "maxByteLength"),
+        (Self::Resizable, "resizable"),
+        (Self::Detached, "detached"),
+    ];
+
+    /// The builtin's `name`.
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::IsView => "isView",
+            Self::ByteLength => "get byteLength",
+            Self::MaxByteLength => "get maxByteLength",
+            Self::Resizable => "get resizable",
+            Self::Detached => "get detached",
+            Self::Resize => "resize",
+            Self::Slice => "slice",
+            Self::Transfer => "transfer",
+            Self::TransferToFixedLength => "transferToFixedLength",
+        }
+    }
+
+    /// The builtin's `length`.
+    fn length(self) -> u32 {
+        match self {
+            Self::IsView | Self::Resize => 1,
+            Self::Slice => 2,
+            Self::ByteLength
+            | Self::MaxByteLength
+            | Self::Resizable
+            | Self::Detached
+            | Self::Transfer
+            | Self::TransferToFixedLength => 0,
+        }
+    }
+
+    /// The prototype holding this builtin as a method, if any (the getters
+    /// are accessor entries, `isView` a static).
+    fn prototype(self) -> Option<Intrinsic> {
+        match self {
+            Self::Resize | Self::Slice | Self::Transfer | Self::TransferToFixedLength => {
+                Some(Intrinsic::Prototype(BuiltinCtor::ArrayBuffer))
+            }
+            Self::IsView
+            | Self::ByteLength
+            | Self::MaxByteLength
+            | Self::Resizable
+            | Self::Detached => None,
+        }
+    }
+}
+
+/// The `Uint8Array` base64 / hex builtins of DESIGN.md §7.9.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Base64Op {
+    /// `Uint8Array.fromBase64(string, options)`.
+    FromBase64,
+    /// `Uint8Array.fromHex(string)`.
+    FromHex,
+    /// `Uint8Array.prototype.toBase64(options)`.
+    ToBase64,
+    /// `Uint8Array.prototype.toHex()`.
+    ToHex,
+    /// `Uint8Array.prototype.setFromBase64(string, options)`.
+    SetFromBase64,
+    /// `Uint8Array.prototype.setFromHex(string)`.
+    SetFromHex,
+}
+
+impl Base64Op {
+    /// The statics of `%Uint8Array%`, in installation order.
+    pub(super) const STATICS: [Builtin; 2] = [
+        Builtin::Base64(Self::FromBase64),
+        Builtin::Base64(Self::FromHex),
+    ];
+
+    /// The builtin's `name`.
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::FromBase64 => "fromBase64",
+            Self::FromHex => "fromHex",
+            Self::ToBase64 => "toBase64",
+            Self::ToHex => "toHex",
+            Self::SetFromBase64 => "setFromBase64",
+            Self::SetFromHex => "setFromHex",
+        }
+    }
+
+    /// The builtin's `length`.
+    fn length(self) -> u32 {
+        match self {
+            Self::ToBase64 | Self::ToHex => 0,
+            Self::FromBase64 | Self::FromHex | Self::SetFromBase64 | Self::SetFromHex => 1,
+        }
+    }
+
+    /// The prototype holding this builtin as a method (`None` for the
+    /// statics).
+    fn prototype(self) -> Option<Intrinsic> {
+        match self {
+            Self::FromBase64 | Self::FromHex => None,
+            Self::ToBase64 | Self::ToHex | Self::SetFromBase64 | Self::SetFromHex => {
+                Some(Intrinsic::Prototype(BuiltinCtor::Typed(ElementKind::Uint8)))
+            }
+        }
+    }
+}
+
+/// The `Proxy` builtins of DESIGN.md §6.11.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ProxyOp {
+    /// `%Proxy%` itself: `ProxyCreate`.
+    Ctor,
+    /// `Proxy.revocable`.
+    Revocable,
+    /// The revoke function `Proxy.revocable` makes (`env` is the proxy). Not
+    /// installed on any intrinsic.
+    Revoke,
+    /// The `[[Call]]` / `[[Construct]]` trampoline in a callable proxy's
+    /// `func_idx` (its `env` is the proxy). Not installed on any intrinsic.
+    Call,
+}
+
+/// The thirteen `Reflect` functions of DESIGN.md §6.11 (distinct from
+/// [`ReflectOp`], which names `Object` statics).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReflectFn {
+    Apply,
+    Construct,
+    DefineProperty,
+    DeleteProperty,
+    Get,
+    GetOwnPropertyDescriptor,
+    GetPrototypeOf,
+    Has,
+    IsExtensible,
+    OwnKeys,
+    PreventExtensions,
+    Set,
+    SetPrototypeOf,
+}
+
+impl ReflectFn {
+    /// Every function, in [`Builtin::ALL`] and slot order.
+    pub(super) const ALL: [ReflectFn; 13] = [
+        Self::Apply,
+        Self::Construct,
+        Self::DefineProperty,
+        Self::DeleteProperty,
+        Self::Get,
+        Self::GetOwnPropertyDescriptor,
+        Self::GetPrototypeOf,
+        Self::Has,
+        Self::IsExtensible,
+        Self::OwnKeys,
+        Self::PreventExtensions,
+        Self::Set,
+        Self::SetPrototypeOf,
+    ];
+
+    /// The function's name.
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Apply => "apply",
+            Self::Construct => "construct",
+            Self::DefineProperty => "defineProperty",
+            Self::DeleteProperty => "deleteProperty",
+            Self::Get => "get",
+            Self::GetOwnPropertyDescriptor => "getOwnPropertyDescriptor",
+            Self::GetPrototypeOf => "getPrototypeOf",
+            Self::Has => "has",
+            Self::IsExtensible => "isExtensible",
+            Self::OwnKeys => "ownKeys",
+            Self::PreventExtensions => "preventExtensions",
+            Self::Set => "set",
+            Self::SetPrototypeOf => "setPrototypeOf",
+        }
+    }
+
+    /// The function's `length`.
+    fn length(self) -> u32 {
+        match self {
+            Self::Apply | Self::DefineProperty | Self::Set => 3,
+            Self::Construct
+            | Self::DeleteProperty
+            | Self::Get
+            | Self::GetOwnPropertyDescriptor
+            | Self::Has
+            | Self::SetPrototypeOf => 2,
+            Self::GetPrototypeOf | Self::IsExtensible | Self::OwnKeys | Self::PreventExtensions => {
+                1
+            }
+        }
+    }
 }
 
 /// The `Iterator` builtins of DESIGN.md §7.9.
@@ -1336,6 +1997,42 @@ impl SymbolOp {
     }
 }
 
+/// A `BigInt` static or `%BigInt.prototype%` method (DESIGN.md §6.10.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BigIntOp {
+    /// `BigInt.asIntN`.
+    AsIntN,
+    /// `BigInt.asUintN`.
+    AsUintN,
+    /// `BigInt.prototype.toString`.
+    ToString,
+    /// `BigInt.prototype.toLocaleString`.
+    ToLocaleString,
+    /// `BigInt.prototype.valueOf`.
+    ValueOf,
+}
+
+impl BigIntOp {
+    /// The builtin's `name`.
+    fn name(self) -> &'static str {
+        match self {
+            Self::AsIntN => "asIntN",
+            Self::AsUintN => "asUintN",
+            Self::ToString => "toString",
+            Self::ToLocaleString => "toLocaleString",
+            Self::ValueOf => "valueOf",
+        }
+    }
+
+    /// The builtin's `length`.
+    fn length(self) -> u32 {
+        match self {
+            Self::AsIntN | Self::AsUintN => 2,
+            Self::ToString | Self::ToLocaleString | Self::ValueOf => 0,
+        }
+    }
+}
+
 /// An async generator request (`%AsyncGeneratorPrototype%` method).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum AsyncGenRequest {
@@ -1431,6 +2128,7 @@ fn math_name(op: MathOp) -> &'static str {
         MathOp::Acosh => "acosh",
         MathOp::Atanh => "atanh",
         MathOp::Random => "random",
+        MathOp::F16round => "f16round",
     }
 }
 
@@ -1693,7 +2391,7 @@ impl StringOp {
 
 impl Builtin {
     /// Every builtin, in funcref-table (and `__fn_info`) order.
-    pub(super) const ALL: [Builtin; 366] = [
+    pub(super) const ALL: [Builtin; 484] = [
         Self::FunctionPrototype,
         Self::HasOwnProperty,
         Self::ObjectToString,
@@ -2156,6 +2854,124 @@ impl Builtin {
         Self::Species(SpeciesOp::ALL[13]),
         Self::Species(SpeciesOp::ALL[14]),
         Self::MathSumPrecise,
+        Self::Ctor(BuiltinCtor::ArrayBuffer),
+        Self::ArrayBuffer(ArrayBufferOp::ALL[0]),
+        Self::ArrayBuffer(ArrayBufferOp::ALL[1]),
+        Self::ArrayBuffer(ArrayBufferOp::ALL[2]),
+        Self::ArrayBuffer(ArrayBufferOp::ALL[3]),
+        Self::ArrayBuffer(ArrayBufferOp::ALL[4]),
+        Self::ArrayBuffer(ArrayBufferOp::ALL[5]),
+        Self::ArrayBuffer(ArrayBufferOp::ALL[6]),
+        Self::ArrayBuffer(ArrayBufferOp::ALL[7]),
+        Self::ArrayBuffer(ArrayBufferOp::ALL[8]),
+        Self::Species(SpeciesOp::Getter(BuiltinCtor::ArrayBuffer)),
+        Self::Ctor(BuiltinCtor::DataView),
+        Self::DataView(DataViewOp::Buffer),
+        Self::DataView(DataViewOp::ByteLength),
+        Self::DataView(DataViewOp::ByteOffset),
+        Self::DataView(DataViewOp::Get(ElementKind::Int8)),
+        Self::DataView(DataViewOp::Set(ElementKind::Int8)),
+        Self::DataView(DataViewOp::Get(ElementKind::Uint8)),
+        Self::DataView(DataViewOp::Set(ElementKind::Uint8)),
+        Self::DataView(DataViewOp::Get(ElementKind::Int16)),
+        Self::DataView(DataViewOp::Set(ElementKind::Int16)),
+        Self::DataView(DataViewOp::Get(ElementKind::Uint16)),
+        Self::DataView(DataViewOp::Set(ElementKind::Uint16)),
+        Self::DataView(DataViewOp::Get(ElementKind::Int32)),
+        Self::DataView(DataViewOp::Set(ElementKind::Int32)),
+        Self::DataView(DataViewOp::Get(ElementKind::Uint32)),
+        Self::DataView(DataViewOp::Set(ElementKind::Uint32)),
+        Self::DataView(DataViewOp::Get(ElementKind::Float32)),
+        Self::DataView(DataViewOp::Set(ElementKind::Float32)),
+        Self::DataView(DataViewOp::Get(ElementKind::Float64)),
+        Self::DataView(DataViewOp::Set(ElementKind::Float64)),
+        Self::Proxy(ProxyOp::Ctor),
+        Self::Proxy(ProxyOp::Revocable),
+        Self::Proxy(ProxyOp::Revoke),
+        Self::Proxy(ProxyOp::Call),
+        Self::Ctor(BuiltinCtor::TypedArray),
+        Self::Ctor(BuiltinCtor::Typed(ElementKind::Int8)),
+        Self::Ctor(BuiltinCtor::Typed(ElementKind::Uint8)),
+        Self::Ctor(BuiltinCtor::Typed(ElementKind::Uint8Clamped)),
+        Self::Ctor(BuiltinCtor::Typed(ElementKind::Int16)),
+        Self::Ctor(BuiltinCtor::Typed(ElementKind::Uint16)),
+        Self::Ctor(BuiltinCtor::Typed(ElementKind::Int32)),
+        Self::Ctor(BuiltinCtor::Typed(ElementKind::Uint32)),
+        Self::Ctor(BuiltinCtor::Typed(ElementKind::Float32)),
+        Self::Ctor(BuiltinCtor::Typed(ElementKind::Float64)),
+        Self::TypedArray(TypedArrayOp::ALL[0]),
+        Self::TypedArray(TypedArrayOp::ALL[1]),
+        Self::TypedArray(TypedArrayOp::ALL[2]),
+        Self::TypedArray(TypedArrayOp::ALL[3]),
+        Self::TypedArray(TypedArrayOp::ALL[4]),
+        Self::TypedArray(TypedArrayOp::ALL[5]),
+        Self::TypedArray(TypedArrayOp::ALL[6]),
+        Self::TypedArray(TypedArrayOp::ALL[7]),
+        Self::TypedArray(TypedArrayOp::ALL[8]),
+        Self::TypedArray(TypedArrayOp::ALL[9]),
+        Self::Species(SpeciesOp::Getter(BuiltinCtor::TypedArray)),
+        Self::Reflect(ReflectFn::ALL[0]),
+        Self::Reflect(ReflectFn::ALL[1]),
+        Self::Reflect(ReflectFn::ALL[2]),
+        Self::Reflect(ReflectFn::ALL[3]),
+        Self::Reflect(ReflectFn::ALL[4]),
+        Self::Reflect(ReflectFn::ALL[5]),
+        Self::Reflect(ReflectFn::ALL[6]),
+        Self::Reflect(ReflectFn::ALL[7]),
+        Self::Reflect(ReflectFn::ALL[8]),
+        Self::Reflect(ReflectFn::ALL[9]),
+        Self::Reflect(ReflectFn::ALL[10]),
+        Self::Reflect(ReflectFn::ALL[11]),
+        Self::Reflect(ReflectFn::ALL[12]),
+        Self::Ctor(BuiltinCtor::BigInt),
+        Self::BigInt(BigIntOp::AsIntN),
+        Self::BigInt(BigIntOp::AsUintN),
+        Self::BigInt(BigIntOp::ToString),
+        Self::BigInt(BigIntOp::ToLocaleString),
+        Self::BigInt(BigIntOp::ValueOf),
+        Self::TypedArray(TypedArrayOp::ALL[10]),
+        Self::TypedArray(TypedArrayOp::ALL[11]),
+        Self::TypedArray(TypedArrayOp::ALL[12]),
+        Self::TypedArray(TypedArrayOp::ALL[13]),
+        Self::TypedArray(TypedArrayOp::ALL[14]),
+        Self::TypedArray(TypedArrayOp::ALL[15]),
+        Self::TypedArray(TypedArrayOp::ALL[16]),
+        Self::TypedArray(TypedArrayOp::ALL[17]),
+        Self::TypedArray(TypedArrayOp::ALL[18]),
+        Self::TypedArray(TypedArrayOp::ALL[19]),
+        Self::TypedArray(TypedArrayOp::ALL[20]),
+        Self::TypedArray(TypedArrayOp::ALL[21]),
+        Self::TypedArray(TypedArrayOp::ALL[22]),
+        Self::TypedArray(TypedArrayOp::ALL[23]),
+        Self::TypedArray(TypedArrayOp::ALL[24]),
+        Self::TypedArray(TypedArrayOp::ALL[25]),
+        Self::TypedArray(TypedArrayOp::ALL[26]),
+        Self::TypedArray(TypedArrayOp::ALL[27]),
+        Self::TypedArray(TypedArrayOp::ALL[28]),
+        Self::TypedArray(TypedArrayOp::ALL[29]),
+        Self::TypedArray(TypedArrayOp::ALL[30]),
+        Self::TypedArray(TypedArrayOp::ALL[31]),
+        Self::TypedArray(TypedArrayOp::ALL[32]),
+        Self::TypedArray(TypedArrayOp::ALL[33]),
+        Self::TypedArray(TypedArrayOp::ALL[34]),
+        Self::TypedArray(TypedArrayOp::ALL[35]),
+        Self::TypedArray(TypedArrayOp::ALL[36]),
+        Self::Ctor(BuiltinCtor::Typed(ElementKind::BigInt64)),
+        Self::Ctor(BuiltinCtor::Typed(ElementKind::BigUint64)),
+        Self::DataView(DataViewOp::Get(ElementKind::BigInt64)),
+        Self::DataView(DataViewOp::Set(ElementKind::BigInt64)),
+        Self::DataView(DataViewOp::Get(ElementKind::BigUint64)),
+        Self::DataView(DataViewOp::Set(ElementKind::BigUint64)),
+        Self::Ctor(BuiltinCtor::Typed(ElementKind::Float16)),
+        Self::DataView(DataViewOp::Get(ElementKind::Float16)),
+        Self::DataView(DataViewOp::Set(ElementKind::Float16)),
+        Self::Math(MathOp::F16round),
+        Self::Base64(Base64Op::FromBase64),
+        Self::Base64(Base64Op::FromHex),
+        Self::Base64(Base64Op::ToBase64),
+        Self::Base64(Base64Op::ToHex),
+        Self::Base64(Base64Op::SetFromBase64),
+        Self::Base64(Base64Op::SetFromHex),
     ];
 
     /// The function's `name`.
@@ -2168,12 +2984,17 @@ impl Builtin {
             | Self::Protocol(_)
             | Self::AsyncGeneratorDrain
             | Self::AsyncGeneratorStep
-            | Self::AsyncGeneratorReaction(_) => "",
+            | Self::AsyncGeneratorReaction(_)
+            | Self::Proxy(ProxyOp::Revoke | ProxyOp::Call) => "",
             Self::ProtoGet => "get __proto__",
             Self::ProtoSet => "set __proto__",
             Self::CollectionSize { .. } => "get size",
             Self::Species(op) => op.name(),
             Self::Iterator(op) => op.name(),
+            Self::ArrayBuffer(op) => op.name(),
+            Self::DataView(op) => op.name(),
+            Self::TypedArray(op) => op.name(),
+            Self::Reflect(op) => op.name(),
             method => method.method_name(),
         }
     }
@@ -2200,6 +3021,8 @@ impl Builtin {
                 "valueOf"
             }
             Self::Symbol(op) => op.name(),
+            Self::BigInt(op) => op.name(),
+            Self::Base64(op) => op.name(),
             Self::DateMethod(op) => op.name(),
             Self::DateBody(op) => op.name(),
             Self::CollectionOp { op, .. } | Self::WeakOp { op, .. } => op.name(),
@@ -2243,6 +3066,8 @@ impl Builtin {
             Self::ArrayFrom => "from",
             Self::PromiseStatic(op) => op.name(),
             Self::MathSumPrecise => "sumPrecise",
+            Self::Proxy(ProxyOp::Ctor) => "Proxy",
+            Self::Proxy(ProxyOp::Revocable) => "revocable",
             Self::DateNow => "now",
             Self::ArrayPush => "push",
             Self::ArrayPop => "pop",
@@ -2286,6 +3111,7 @@ impl Builtin {
             | Self::Protocol(_)
             | Self::AsyncGeneratorDrain
             | Self::AsyncGeneratorStep
+            | Self::Proxy(ProxyOp::Revoke | ProxyOp::Call)
             | Self::FunctionToString
             | Self::StringToString
             | Self::StringValueOf
@@ -2321,7 +3147,8 @@ impl Builtin {
                 | BuiltinCtor::Symbol
                 | BuiltinCtor::Iterator
                 | BuiltinCtor::WeakMap
-                | BuiltinCtor::WeakSet,
+                | BuiltinCtor::WeakSet
+                | BuiltinCtor::TypedArray,
             ) => 0,
             Self::Iter(op) => op.length(),
             Self::Ctor(BuiltinCtor::Date) | Self::DateBody(DateBodyOp::Utc) => 7,
@@ -2346,13 +3173,20 @@ impl Builtin {
             | Self::WeakOp { op: MapOp::Set, .. }
             | Self::WeakCell(WeakCellOp::Register)
             | Self::PromiseThen
-            | Self::DefineAccessor { .. } => 2,
+            | Self::DefineAccessor { .. }
+            | Self::Proxy(ProxyOp::Ctor | ProxyOp::Revocable) => 2,
             Self::StringMethod(op) => op.length(),
             Self::ObjectReflect(op) => op.length(),
             Self::Symbol(op) => op.length(),
+            Self::BigInt(op) => op.length(),
+            Self::Base64(op) => op.length(),
             Self::Species(op) => op.length(),
             Self::Iterator(op) => op.length(),
-            Self::JsonStringify => 3,
+            Self::ArrayBuffer(op) => op.length(),
+            Self::DataView(op) => op.length(),
+            Self::TypedArray(op) => op.length(),
+            Self::Reflect(op) => op.length(),
+            Self::JsonStringify | Self::Ctor(BuiltinCtor::Typed(_)) => 3,
             // Every other builtin takes one argument.
             _ => 1,
         }
@@ -2415,6 +3249,13 @@ impl Builtin {
             Self::AsyncGeneratorMethod(_) => return Some(Intrinsic::AsyncGeneratorPrototype),
             Self::Iter(op) => return op.prototype(),
             Self::Iterator(op) => return op.prototype(),
+            Self::ArrayBuffer(op) => return op.prototype(),
+            Self::DataView(op) => return op.prototype(),
+            Self::TypedArray(op) => return op.prototype(),
+            Self::Base64(op) => return op.prototype(),
+            Self::BigInt(BigIntOp::ToString | BigIntOp::ToLocaleString | BigIntOp::ValueOf) => {
+                return Some(Intrinsic::BigIntPrototype);
+            }
             _ => None,
         };
         ctor.map(Intrinsic::Prototype)
@@ -2479,6 +3320,68 @@ pub(super) struct Entry {
     pub(super) value: Value,
 }
 
+impl Entry {
+    /// Whether the entry belongs to binary data (DESIGN.md §6.4): it is an
+    /// own property of a binary-data constructor or prototype, or its value
+    /// is one, or a builtin of a binary-data family. Runtime shaking ignores
+    /// such an entry in a program that cannot reach binary data.
+    pub(super) fn is_binary(&self) -> bool {
+        self.intrinsic.is_binary()
+            || match self.value {
+                Value::Method(builtin) => builtin.is_binary(),
+                Value::Intrinsic(intrinsic) => intrinsic.is_binary(),
+                Value::Accessor { get, set } => {
+                    get.is_binary() || set.is_some_and(Builtin::is_binary)
+                }
+                Value::Str(_)
+                | Value::Num(_)
+                | Value::Undefined
+                | Value::Bool(_)
+                | Value::Symbol(_) => false,
+            }
+    }
+}
+
+/// Whether `ctor` is a binary-data constructor: `ArrayBuffer`, `DataView`,
+/// `%TypedArray%` or a typed-array constructor of any element kind.
+fn is_binary_ctor(ctor: BuiltinCtor) -> bool {
+    matches!(
+        ctor,
+        BuiltinCtor::ArrayBuffer
+            | BuiltinCtor::DataView
+            | BuiltinCtor::TypedArray
+            | BuiltinCtor::Typed(_)
+    )
+}
+
+impl Intrinsic {
+    /// Whether this is a binary-data constructor or its prototype.
+    pub(super) fn is_binary(self) -> bool {
+        matches!(self, Self::Ctor(ctor) | Self::Prototype(ctor) if is_binary_ctor(ctor))
+    }
+}
+
+impl Builtin {
+    /// Whether this belongs to a binary-data family: an `ArrayBuffer`,
+    /// `DataView`, typed-array or `Uint8Array` base64 / hex builtin, a
+    /// binary-data constructor, or the `get [@@species]` of one.
+    pub(super) fn is_binary(self) -> bool {
+        match self {
+            Self::ArrayBuffer(_) | Self::DataView(_) | Self::TypedArray(_) | Self::Base64(_) => {
+                true
+            }
+            Self::Ctor(ctor) | Self::Species(SpeciesOp::Getter(ctor)) => is_binary_ctor(ctor),
+            _ => false,
+        }
+    }
+
+    /// Whether this is the `BigInt` constructor, a `BigInt` static or a
+    /// `%BigInt.prototype%` method (DESIGN.md §6.10.7, §6.10.9).
+    pub(super) fn is_bigint(self) -> bool {
+        matches!(self, Self::BigInt(_) | Self::Ctor(BuiltinCtor::BigInt))
+    }
+}
+
 /// Builtin methods and error `name`/`message`: writable, configurable, not
 /// enumerable.
 const METHOD_ATTRS: u32 = abi::ATTR_WRITABLE | abi::ATTR_CONFIGURABLE;
@@ -2539,7 +3442,7 @@ const NUMBER_CONSTANTS: [(&str, f64); 8] = [
 
 /// The global object's own properties, one line per global binding (design
 /// 4.2).
-const GLOBALS: [(&str, u32, Value); 35] = [
+const GLOBALS: [(&str, u32, Value); 52] = [
     (
         "globalThis",
         METHOD_ATTRS,
@@ -2687,6 +3590,89 @@ const GLOBALS: [(&str, u32, Value); 35] = [
         Value::Method(Builtin::ParseFloat),
     ),
     ("parseInt", METHOD_ATTRS, Value::Method(Builtin::ParseInt)),
+    (
+        "ArrayBuffer",
+        METHOD_ATTRS,
+        Value::Intrinsic(Intrinsic::Ctor(BuiltinCtor::ArrayBuffer)),
+    ),
+    (
+        "DataView",
+        METHOD_ATTRS,
+        Value::Intrinsic(Intrinsic::Ctor(BuiltinCtor::DataView)),
+    ),
+    ("Proxy", METHOD_ATTRS, Value::Intrinsic(Intrinsic::Proxy)),
+    (
+        "Int8Array",
+        METHOD_ATTRS,
+        Value::Intrinsic(Intrinsic::Ctor(BuiltinCtor::Typed(ElementKind::Int8))),
+    ),
+    (
+        "Uint8Array",
+        METHOD_ATTRS,
+        Value::Intrinsic(Intrinsic::Ctor(BuiltinCtor::Typed(ElementKind::Uint8))),
+    ),
+    (
+        "Uint8ClampedArray",
+        METHOD_ATTRS,
+        Value::Intrinsic(Intrinsic::Ctor(BuiltinCtor::Typed(
+            ElementKind::Uint8Clamped,
+        ))),
+    ),
+    (
+        "Int16Array",
+        METHOD_ATTRS,
+        Value::Intrinsic(Intrinsic::Ctor(BuiltinCtor::Typed(ElementKind::Int16))),
+    ),
+    (
+        "Uint16Array",
+        METHOD_ATTRS,
+        Value::Intrinsic(Intrinsic::Ctor(BuiltinCtor::Typed(ElementKind::Uint16))),
+    ),
+    (
+        "Int32Array",
+        METHOD_ATTRS,
+        Value::Intrinsic(Intrinsic::Ctor(BuiltinCtor::Typed(ElementKind::Int32))),
+    ),
+    (
+        "Uint32Array",
+        METHOD_ATTRS,
+        Value::Intrinsic(Intrinsic::Ctor(BuiltinCtor::Typed(ElementKind::Uint32))),
+    ),
+    (
+        "Float16Array",
+        METHOD_ATTRS,
+        Value::Intrinsic(Intrinsic::Ctor(BuiltinCtor::Typed(ElementKind::Float16))),
+    ),
+    (
+        "Float32Array",
+        METHOD_ATTRS,
+        Value::Intrinsic(Intrinsic::Ctor(BuiltinCtor::Typed(ElementKind::Float32))),
+    ),
+    (
+        "Float64Array",
+        METHOD_ATTRS,
+        Value::Intrinsic(Intrinsic::Ctor(BuiltinCtor::Typed(ElementKind::Float64))),
+    ),
+    (
+        "Reflect",
+        METHOD_ATTRS,
+        Value::Intrinsic(Intrinsic::Reflect),
+    ),
+    (
+        "BigInt",
+        METHOD_ATTRS,
+        Value::Intrinsic(Intrinsic::Ctor(BuiltinCtor::BigInt)),
+    ),
+    (
+        "BigInt64Array",
+        METHOD_ATTRS,
+        Value::Intrinsic(Intrinsic::Ctor(BuiltinCtor::Typed(ElementKind::BigInt64))),
+    ),
+    (
+        "BigUint64Array",
+        METHOD_ATTRS,
+        Value::Intrinsic(Intrinsic::Ctor(BuiltinCtor::Typed(ElementKind::BigUint64))),
+    ),
 ];
 
 /// The `%Object.prototype%` methods, in slot order.
@@ -2794,6 +3780,12 @@ pub(super) fn registry() -> Vec<Entry> {
         entries.push(entry(namespace, builtin.name(), METHOD_ATTRS, method));
     }
     constructor_entries(&mut entries);
+    array_buffer_entries(&mut entries);
+    data_view_entries(&mut entries);
+    proxy_entries(&mut entries);
+    typed_array_entries(&mut entries);
+    reflect_entries(&mut entries);
+    bigint_entries(&mut entries);
     entries.extend(GLOBALS.map(|(key, attrs, value)| entry(Intrinsic::Global, key, attrs, value)));
     entries
 }
@@ -2906,6 +3898,154 @@ fn constructor_entries(entries: &mut Vec<Entry>) {
     species_entries(entries);
 }
 
+/// The own properties of `%Proxy%` (DESIGN.md §6.11).
+fn proxy_entries(entries: &mut Vec<Entry>) {
+    let entry = |key, attrs, value| Entry {
+        intrinsic: Intrinsic::Proxy,
+        key: Key::Str(key),
+        attrs,
+        value,
+    };
+    entries.extend([
+        entry("length", FN_FACT_ATTRS, Value::Num(2.0)),
+        entry("name", FN_FACT_ATTRS, Value::Str("Proxy")),
+        entry(
+            "revocable",
+            METHOD_ATTRS,
+            Value::Method(Builtin::Proxy(ProxyOp::Revocable)),
+        ),
+    ]);
+}
+
+/// The own properties of `%Reflect%` (DESIGN.md §6.11): the thirteen
+/// functions, then `@@toStringTag` `"Reflect"` (configurable only).
+fn reflect_entries(entries: &mut Vec<Entry>) {
+    entries.extend(ReflectFn::ALL.map(|op| Entry {
+        intrinsic: Intrinsic::Reflect,
+        key: Key::Str(op.name()),
+        attrs: METHOD_ATTRS,
+        value: Value::Method(Builtin::Reflect(op)),
+    }));
+    entries.push(Entry {
+        intrinsic: Intrinsic::Reflect,
+        key: Key::Symbol(WellKnown::ToStringTag),
+        attrs: FN_FACT_ATTRS,
+        value: Value::Str("Reflect"),
+    });
+}
+
+/// `ArrayBuffer.isView` and the `%ArrayBuffer.prototype%` getters
+/// (configurable, non-enumerable accessors without a setter).
+fn array_buffer_entries(entries: &mut Vec<Entry>) {
+    let is_view = Builtin::ArrayBuffer(ArrayBufferOp::IsView);
+    entries.push(Entry {
+        intrinsic: Intrinsic::Ctor(BuiltinCtor::ArrayBuffer),
+        key: Key::Str(is_view.name()),
+        attrs: METHOD_ATTRS,
+        value: Value::Method(is_view),
+    });
+    entries.extend(ArrayBufferOp::GETTERS.map(|(op, key)| Entry {
+        intrinsic: Intrinsic::Prototype(BuiltinCtor::ArrayBuffer),
+        key: Key::Str(key),
+        attrs: ACCESSOR_ATTRS,
+        value: Value::Accessor {
+            get: Builtin::ArrayBuffer(op),
+            set: None,
+        },
+    }));
+}
+
+/// The `%TypedArray%` entries past [`constructor_entries`] (DESIGN.md
+/// §7.9): its statics `from` / `of` and `get [@@species]`; the `%TypedArray.prototype%` getters,
+/// `get [@@toStringTag]` (configurable, non-enumerable accessors without a
+/// setter) and `[@@iterator]` (the `values` function object); the
+/// `Uint8Array` base64 / hex statics; and each concrete constructor's and
+/// prototype's constant `BYTES_PER_ELEMENT`.
+fn typed_array_entries(entries: &mut Vec<Entry>) {
+    let (ctor, proto) = (
+        Intrinsic::Ctor(BuiltinCtor::TypedArray),
+        Intrinsic::Prototype(BuiltinCtor::TypedArray),
+    );
+    let getter = |op| Value::Accessor {
+        get: Builtin::TypedArray(op),
+        set: None,
+    };
+    for op in [TypedArrayOp::From, TypedArrayOp::Of] {
+        let builtin = Builtin::TypedArray(op);
+        entries.push(Entry {
+            intrinsic: ctor,
+            key: Key::Str(builtin.name()),
+            attrs: METHOD_ATTRS,
+            value: Value::Method(builtin),
+        });
+    }
+    entries.push(Entry {
+        intrinsic: ctor,
+        key: Key::Symbol(WellKnown::Species),
+        attrs: ACCESSOR_ATTRS,
+        value: Value::Accessor {
+            get: Builtin::Species(SpeciesOp::Getter(BuiltinCtor::TypedArray)),
+            set: None,
+        },
+    });
+    entries.extend(TypedArrayOp::GETTERS.map(|(op, key)| Entry {
+        intrinsic: proto,
+        key: Key::Str(key),
+        attrs: ACCESSOR_ATTRS,
+        value: getter(op),
+    }));
+    entries.push(Entry {
+        intrinsic: proto,
+        key: Key::Symbol(WellKnown::ToStringTag),
+        attrs: ACCESSOR_ATTRS,
+        value: getter(TypedArrayOp::ToStringTag),
+    });
+    entries.push(Entry {
+        intrinsic: proto,
+        key: Key::Symbol(WellKnown::Iterator),
+        attrs: METHOD_ATTRS,
+        value: Value::Method(Builtin::TypedArray(TypedArrayOp::Values)),
+    });
+    // `%TypedArray%.prototype.toString` is `%Array.prototype.toString%`.
+    entries.push(Entry {
+        intrinsic: proto,
+        key: Key::Str("toString"),
+        attrs: METHOD_ATTRS,
+        value: Value::Method(Builtin::ArrayToString),
+    });
+    entries.extend(Base64Op::STATICS.map(|builtin| Entry {
+        intrinsic: Intrinsic::Ctor(BuiltinCtor::Typed(ElementKind::Uint8)),
+        key: Key::Str(builtin.name()),
+        attrs: METHOD_ATTRS,
+        value: Value::Method(builtin),
+    }));
+    for kind in ElementKind::ALL {
+        let ctor = BuiltinCtor::Typed(kind);
+        for intrinsic in [Intrinsic::Ctor(ctor), Intrinsic::Prototype(ctor)] {
+            entries.push(Entry {
+                intrinsic,
+                key: Key::Str("BYTES_PER_ELEMENT"),
+                attrs: CONST_ATTRS,
+                value: Value::Num(f64::from(kind.size())),
+            });
+        }
+    }
+}
+
+/// The `%DataView.prototype%` getters (configurable, non-enumerable
+/// accessors without a setter).
+fn data_view_entries(entries: &mut Vec<Entry>) {
+    entries.extend(DataViewOp::GETTERS.map(|(op, key)| Entry {
+        intrinsic: Intrinsic::Prototype(BuiltinCtor::DataView),
+        key: Key::Str(key),
+        attrs: ACCESSOR_ATTRS,
+        value: Value::Accessor {
+            get: Builtin::DataView(op),
+            set: None,
+        },
+    }));
+}
+
 /// The method names `Array.prototype[@@unscopables]` lists.
 const UNSCOPABLES: [&str; 16] = [
     "at",
@@ -2927,7 +4067,7 @@ const UNSCOPABLES: [&str; 16] = [
 ];
 
 /// The `get [@@species]` accessors (configurable only) of `%Array%`,
-/// `%Map%`, `%Set%` and `%Promise%`, and `Array.prototype[@@unscopables]`
+/// `%Map%`, `%Set%`, `%Promise%` and `%ArrayBuffer%`, and `Array.prototype[@@unscopables]`
 /// (configurable only) with its `null`-prototype list object (each entry a
 /// writable, enumerable, configurable `true`).
 fn species_entries(entries: &mut Vec<Entry>) {
@@ -2936,6 +4076,7 @@ fn species_entries(entries: &mut Vec<Entry>) {
         BuiltinCtor::Map,
         BuiltinCtor::Set,
         BuiltinCtor::Promise,
+        BuiltinCtor::ArrayBuffer,
     ];
     entries.extend(ctors.map(|ctor| Entry {
         intrinsic: Intrinsic::Ctor(ctor),
@@ -3004,6 +4145,11 @@ fn well_known_entries(entries: &mut Vec<Entry>) {
         (Intrinsic::IterPrototype(IterFamily::Map), "Map Iterator"),
         (Intrinsic::IterPrototype(IterFamily::Set), "Set Iterator"),
         (Intrinsic::IteratorHelperPrototype, "Iterator Helper"),
+        (
+            Intrinsic::Prototype(BuiltinCtor::ArrayBuffer),
+            "ArrayBuffer",
+        ),
+        (Intrinsic::Prototype(BuiltinCtor::DataView), "DataView"),
     ];
     entries.extend(tags.map(|(intrinsic, tag)| Entry {
         intrinsic,
@@ -3130,6 +4276,25 @@ fn symbol_prototype_entries(entries: &mut Vec<Entry>) {
             value: Value::Str("Symbol"),
         },
     ]);
+}
+
+/// The `BigInt` statics `asIntN` / `asUintN` and `%BigInt.prototype%`'s
+/// `[@@toStringTag]` `"BigInt"` (configurable only), past the entries
+/// [`constructor_entries`] gives every constructor (DESIGN.md §6.10.7).
+fn bigint_entries(entries: &mut Vec<Entry>) {
+    let ctor = Intrinsic::Ctor(BuiltinCtor::BigInt);
+    entries.extend([BigIntOp::AsIntN, BigIntOp::AsUintN].map(|op| Entry {
+        intrinsic: ctor,
+        key: Key::Str(op.name()),
+        attrs: METHOD_ATTRS,
+        value: Value::Method(Builtin::BigInt(op)),
+    }));
+    entries.push(Entry {
+        intrinsic: Intrinsic::BigIntPrototype,
+        key: Key::Symbol(WellKnown::ToStringTag),
+        attrs: FN_FACT_ATTRS,
+        value: Value::Str("BigInt"),
+    });
 }
 
 /// The statics of `Object`, in slot order.
@@ -3602,8 +4767,16 @@ mod tests {
                         | BuiltinCtor::FinalizationRegistry
                         | BuiltinCtor::Promise
                         | BuiltinCtor::Date
+                        | BuiltinCtor::ArrayBuffer
+                        | BuiltinCtor::DataView
+                        | BuiltinCtor::TypedArray
                 ) | Intrinsic::Ctor(
-                    BuiltinCtor::Array | BuiltinCtor::Map | BuiltinCtor::Set | BuiltinCtor::Promise
+                    BuiltinCtor::Array
+                        | BuiltinCtor::Map
+                        | BuiltinCtor::Set
+                        | BuiltinCtor::Promise
+                        | BuiltinCtor::ArrayBuffer
+                        | BuiltinCtor::TypedArray
                 ) | Intrinsic::FunctionPrototype
                     | Intrinsic::IteratorPrototype
                     | Intrinsic::AsyncIteratorPrototype
@@ -3613,6 +4786,8 @@ mod tests {
                     | Intrinsic::AsyncGeneratorPrototype
                     | Intrinsic::Math
                     | Intrinsic::Json
+                    | Intrinsic::Reflect
+                    | Intrinsic::BigIntPrototype
             );
             assert_eq!(
                 tflags & abi::PROPS_HAS_SYMBOL_KEYS != 0,
@@ -3744,6 +4919,393 @@ mod tests {
                 kind: IterKind::Entries,
             })))
         );
+    }
+
+    #[test]
+    fn array_buffer_intrinsics_follow_every_other() {
+        // DESIGN.md §7.9: `%ArrayBuffer%` and its prototype are appended
+        // to the image; the constructor is `SELF_ALLOC`, `length` 1.
+        let all: Vec<Intrinsic> = intrinsics().collect();
+        let ctor = Intrinsic::Ctor(BuiltinCtor::ArrayBuffer);
+        let proto = Intrinsic::Prototype(BuiltinCtor::ArrayBuffer);
+        // The binary pairs, then `%BigInt.prototype%`, close the image.
+        let binary = all.len() - 1 - 2 * BINARY_CTORS.len();
+        assert_eq!(all[binary..binary + 2], [ctor, proto]);
+        assert_eq!(all.iter().filter(|i| **i == ctor).count(), 1);
+        assert_eq!(
+            ctor.flags(),
+            abi::FUNC_FLAG_CONSTRUCTOR | abi::FUNC_FLAG_SELF_ALLOC
+        );
+        assert_eq!(Builtin::Ctor(BuiltinCtor::ArrayBuffer).length(), 1);
+        assert_eq!(proto.proto(), Some(Intrinsic::ObjectPrototype));
+        assert_eq!(ctor.proto(), Some(Intrinsic::FunctionPrototype));
+        let registry = registry();
+        let own = |intrinsic, key| {
+            registry
+                .iter()
+                .filter(|e| e.intrinsic == intrinsic && e.key == key)
+                .map(|e| (e.attrs, e.value))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            own(ctor, Key::Str("isView")),
+            [(
+                METHOD_ATTRS,
+                Value::Method(Builtin::ArrayBuffer(ArrayBufferOp::IsView))
+            )]
+        );
+        assert_eq!(
+            own(ctor, Key::Symbol(WellKnown::Species)),
+            [(
+                ACCESSOR_ATTRS,
+                Value::Accessor {
+                    get: Builtin::Species(SpeciesOp::Getter(BuiltinCtor::ArrayBuffer)),
+                    set: None,
+                }
+            )]
+        );
+        for (op, key) in ArrayBufferOp::GETTERS {
+            assert_eq!(
+                own(proto, Key::Str(key)),
+                [(
+                    ACCESSOR_ATTRS,
+                    Value::Accessor {
+                        get: Builtin::ArrayBuffer(op),
+                        set: None,
+                    }
+                )]
+            );
+            assert_eq!(Builtin::ArrayBuffer(op).name(), format!("get {key}"));
+            assert_eq!(Builtin::ArrayBuffer(op).length(), 0);
+        }
+        for (op, length) in [
+            (ArrayBufferOp::Resize, 1),
+            (ArrayBufferOp::Slice, 2),
+            (ArrayBufferOp::Transfer, 0),
+            (ArrayBufferOp::TransferToFixedLength, 0),
+        ] {
+            let builtin = Builtin::ArrayBuffer(op);
+            assert_eq!(method_of(proto, builtin.name()), Some(builtin));
+            assert_eq!(builtin.length(), length);
+        }
+        assert_eq!(
+            own(proto, Key::Symbol(WellKnown::ToStringTag)),
+            [(FN_FACT_ATTRS, Value::Str("ArrayBuffer"))]
+        );
+        assert_eq!(
+            own(Intrinsic::Global, Key::Str("ArrayBuffer")),
+            [(METHOD_ATTRS, Value::Intrinsic(ctor))]
+        );
+        assert_eq!(ctor.watch_bit(), None);
+        assert_eq!(proto.watch_bit(), None);
+    }
+
+    #[test]
+    fn data_view_intrinsics_follow_array_buffer() {
+        // DESIGN.md §7.9: `%DataView%` and its prototype follow the
+        // `ArrayBuffer` pair; the constructor is `SELF_ALLOC`, `length` 1.
+        let all: Vec<Intrinsic> = intrinsics().collect();
+        let ctor = Intrinsic::Ctor(BuiltinCtor::DataView);
+        let proto = Intrinsic::Prototype(BuiltinCtor::DataView);
+        let binary = all.len() - 1 - 2 * BINARY_CTORS.len();
+        assert_eq!(
+            all[binary..binary + 4],
+            [
+                Intrinsic::Ctor(BuiltinCtor::ArrayBuffer),
+                Intrinsic::Prototype(BuiltinCtor::ArrayBuffer),
+                ctor,
+                proto
+            ]
+        );
+        assert_eq!(all.iter().filter(|i| **i == ctor).count(), 1);
+        assert_eq!(
+            ctor.flags(),
+            abi::FUNC_FLAG_CONSTRUCTOR | abi::FUNC_FLAG_SELF_ALLOC
+        );
+        assert_eq!(Builtin::Ctor(BuiltinCtor::DataView).length(), 1);
+        assert_eq!(proto.proto(), Some(Intrinsic::ObjectPrototype));
+        let registry = registry();
+        let own = |intrinsic, key| {
+            registry
+                .iter()
+                .filter(|e| e.intrinsic == intrinsic && e.key == key)
+                .map(|e| (e.attrs, e.value))
+                .collect::<Vec<_>>()
+        };
+        for (op, key) in DataViewOp::GETTERS {
+            assert_eq!(
+                own(proto, Key::Str(key)),
+                [(
+                    ACCESSOR_ATTRS,
+                    Value::Accessor {
+                        get: Builtin::DataView(op),
+                        set: None,
+                    }
+                )]
+            );
+            assert_eq!(Builtin::DataView(op).name(), format!("get {key}"));
+            assert_eq!(Builtin::DataView(op).length(), 0);
+        }
+        for (kind, get, set) in DataViewOp::KINDS {
+            for (builtin, name, length) in [
+                (Builtin::DataView(DataViewOp::Get(kind)), get, 1),
+                (Builtin::DataView(DataViewOp::Set(kind)), set, 2),
+            ] {
+                assert_eq!(builtin.name(), name);
+                assert_eq!(method_of(proto, name), Some(builtin));
+                assert_eq!(builtin.length(), length);
+            }
+        }
+        assert_eq!(
+            own(proto, Key::Symbol(WellKnown::ToStringTag)),
+            [(FN_FACT_ATTRS, Value::Str("DataView"))]
+        );
+        assert_eq!(
+            own(Intrinsic::Global, Key::Str("DataView")),
+            [(METHOD_ATTRS, Value::Intrinsic(ctor))]
+        );
+        assert_eq!(ctor.watch_bit(), None);
+        assert_eq!(proto.watch_bit(), None);
+    }
+
+    #[test]
+    fn typed_array_intrinsics_follow_array_buffer() {
+        // DESIGN.md §7.9: `%TypedArray%`, its prototype, then each concrete
+        // constructor and prototype in kind order, after `%ArrayBuffer%` and
+        // `%DataView%`, before `%BigInt.prototype%`.
+        let all: Vec<Intrinsic> = intrinsics().collect();
+        let tail: Vec<Intrinsic> = BINARY_CTORS
+            .into_iter()
+            .flat_map(|c| [Intrinsic::Ctor(c), Intrinsic::Prototype(c)])
+            .chain([Intrinsic::BigIntPrototype])
+            .collect();
+        assert_eq!(all[all.len() - tail.len()..], tail[..]);
+        assert_eq!(BINARY_CTORS[2], BuiltinCtor::TypedArray);
+        let ta = Intrinsic::Ctor(BuiltinCtor::TypedArray);
+        let ta_proto = Intrinsic::Prototype(BuiltinCtor::TypedArray);
+        assert_eq!(ta.proto(), Some(Intrinsic::FunctionPrototype));
+        assert_eq!(ta_proto.proto(), Some(Intrinsic::ObjectPrototype));
+        assert_eq!(Builtin::Ctor(BuiltinCtor::TypedArray).length(), 0);
+        assert_eq!(BuiltinCtor::from_name("TypedArray"), None);
+        let registry = registry();
+        let own = |intrinsic, key| {
+            registry
+                .iter()
+                .filter(|e| e.intrinsic == intrinsic && e.key == key)
+                .map(|e| (e.attrs, e.value))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            own(ta, Key::Str("name")),
+            [(FN_FACT_ATTRS, Value::Str("TypedArray"))]
+        );
+        for op in [TypedArrayOp::From, TypedArrayOp::Of] {
+            let builtin = Builtin::TypedArray(op);
+            assert_eq!(
+                own(ta, Key::Str(builtin.name())),
+                [(METHOD_ATTRS, Value::Method(builtin))]
+            );
+        }
+        assert_eq!(Builtin::TypedArray(TypedArrayOp::From).length(), 1);
+        assert_eq!(Builtin::TypedArray(TypedArrayOp::Of).length(), 0);
+        assert_eq!(
+            own(ta, Key::Symbol(WellKnown::Species)),
+            [(
+                ACCESSOR_ATTRS,
+                Value::Accessor {
+                    get: Builtin::Species(SpeciesOp::Getter(BuiltinCtor::TypedArray)),
+                    set: None,
+                }
+            )]
+        );
+        for (op, key) in TypedArrayOp::GETTERS {
+            assert_eq!(
+                own(ta_proto, Key::Str(key)),
+                [(
+                    ACCESSOR_ATTRS,
+                    Value::Accessor {
+                        get: Builtin::TypedArray(op),
+                        set: None,
+                    }
+                )]
+            );
+            assert_eq!(Builtin::TypedArray(op).name(), format!("get {key}"));
+        }
+        assert_eq!(
+            own(ta_proto, Key::Symbol(WellKnown::ToStringTag)),
+            [(
+                ACCESSOR_ATTRS,
+                Value::Accessor {
+                    get: Builtin::TypedArray(TypedArrayOp::ToStringTag),
+                    set: None,
+                }
+            )]
+        );
+    }
+
+    #[test]
+    fn typed_array_prototype_entries() {
+        // DESIGN.md §7.9: the `%TypedArray.prototype%` iterator methods
+        // (`[@@iterator]` is `values`), and each concrete constructor's facts.
+        let ta = Intrinsic::Ctor(BuiltinCtor::TypedArray);
+        let ta_proto = Intrinsic::Prototype(BuiltinCtor::TypedArray);
+        let registry = registry();
+        let own = |intrinsic, key| {
+            registry
+                .iter()
+                .filter(|e| e.intrinsic == intrinsic && e.key == key)
+                .map(|e| (e.attrs, e.value))
+                .collect::<Vec<_>>()
+        };
+        let values = Builtin::TypedArray(TypedArrayOp::Values);
+        assert_eq!(method_of(ta_proto, "values"), Some(values));
+        assert_eq!(
+            own(ta_proto, Key::Symbol(WellKnown::Iterator)),
+            [(METHOD_ATTRS, Value::Method(values))]
+        );
+        for op in [TypedArrayOp::Keys, TypedArrayOp::Entries] {
+            assert_eq!(
+                method_of(ta_proto, Builtin::TypedArray(op).name()),
+                Some(Builtin::TypedArray(op))
+            );
+        }
+        assert_eq!(
+            own(ta_proto, Key::Str("constructor")),
+            [(METHOD_ATTRS, Value::Intrinsic(ta))]
+        );
+        for kind in ElementKind::ALL {
+            let ctor = BuiltinCtor::Typed(kind);
+            let (c, p) = (Intrinsic::Ctor(ctor), Intrinsic::Prototype(ctor));
+            assert_eq!(c.proto(), Some(ta));
+            assert_eq!(p.proto(), Some(ta_proto));
+            assert_eq!(
+                c.flags(),
+                abi::FUNC_FLAG_CONSTRUCTOR | abi::FUNC_FLAG_SELF_ALLOC
+            );
+            assert_eq!(Builtin::Ctor(ctor).length(), 3);
+            assert_eq!(BuiltinCtor::from_name(kind.name()), Some(ctor));
+            let bytes = Value::Num(f64::from(kind.size()));
+            assert_eq!(
+                own(c, Key::Str("BYTES_PER_ELEMENT")),
+                [(CONST_ATTRS, bytes)]
+            );
+            assert_eq!(
+                own(p, Key::Str("BYTES_PER_ELEMENT")),
+                [(CONST_ATTRS, bytes)]
+            );
+            assert_eq!(
+                own(p, Key::Str("constructor")),
+                [(METHOD_ATTRS, Value::Intrinsic(c))]
+            );
+            assert_eq!(
+                own(Intrinsic::Global, Key::Str(kind.name())),
+                [(METHOD_ATTRS, Value::Intrinsic(c))]
+            );
+            assert_eq!(c.watch_bit(), None);
+        }
+    }
+
+    #[test]
+    fn typed_array_prototype_methods() {
+        // DESIGN.md §7.9, stage T3b: every method on `%TypedArray.prototype%`
+        // under its name with its spec `length`, and `toString` the very
+        // function object of `Array.prototype.toString`.
+        let ta_proto = Intrinsic::Prototype(BuiltinCtor::TypedArray);
+        let lengths = [
+            ("at", 1),
+            ("copyWithin", 2),
+            ("every", 1),
+            ("fill", 1),
+            ("filter", 1),
+            ("find", 1),
+            ("findIndex", 1),
+            ("findLast", 1),
+            ("findLastIndex", 1),
+            ("forEach", 1),
+            ("includes", 1),
+            ("indexOf", 1),
+            ("join", 1),
+            ("lastIndexOf", 1),
+            ("map", 1),
+            ("reduce", 1),
+            ("reduceRight", 1),
+            ("reverse", 0),
+            ("set", 1),
+            ("slice", 2),
+            ("some", 1),
+            ("sort", 1),
+            ("subarray", 2),
+            ("toLocaleString", 0),
+            ("toReversed", 0),
+            ("toSorted", 1),
+            ("with", 2),
+        ];
+        assert_eq!(TypedArrayOp::METHODS.len(), lengths.len());
+        for (op, (key, length)) in TypedArrayOp::METHODS.into_iter().zip(lengths) {
+            let builtin = Builtin::TypedArray(op);
+            assert_eq!(builtin.name(), key);
+            assert_eq!(builtin.length(), length, "{key}");
+            assert_eq!(method_of(ta_proto, key), Some(builtin));
+            assert!(Builtin::ALL.contains(&builtin));
+        }
+        let registry = registry();
+        let to_string: Vec<_> = registry
+            .iter()
+            .filter(|e| e.intrinsic == ta_proto && e.key == Key::Str("toString"))
+            .map(|e| (e.attrs, e.value))
+            .collect();
+        assert_eq!(
+            to_string,
+            [(METHOD_ATTRS, Value::Method(Builtin::ArrayToString))]
+        );
+        assert_eq!(
+            method_of(Intrinsic::Prototype(BuiltinCtor::Array), "toString"),
+            Some(Builtin::ArrayToString)
+        );
+    }
+
+    #[test]
+    fn float16_and_base64_entries() {
+        // DESIGN.md §7.9, stage T5a: the base64 / hex statics on
+        // `%Uint8Array%` and methods on its prototype (binary builtins), the
+        // Float16 `DataView` pair, and `Math.f16round` (not binary).
+        let uint8 = BuiltinCtor::Typed(ElementKind::Uint8);
+        let float16 = BuiltinCtor::Typed(ElementKind::Float16);
+        for (op, owner, length) in [
+            (Base64Op::FromBase64, Intrinsic::Ctor(uint8), 1),
+            (Base64Op::FromHex, Intrinsic::Ctor(uint8), 1),
+            (Base64Op::ToBase64, Intrinsic::Prototype(uint8), 0),
+            (Base64Op::ToHex, Intrinsic::Prototype(uint8), 0),
+            (Base64Op::SetFromBase64, Intrinsic::Prototype(uint8), 1),
+            (Base64Op::SetFromHex, Intrinsic::Prototype(uint8), 1),
+        ] {
+            let builtin = Builtin::Base64(op);
+            assert_eq!(builtin.name(), op.name());
+            assert_eq!(builtin.length(), length, "{}", op.name());
+            assert_eq!(method_of(owner, op.name()), Some(builtin));
+            assert!(Builtin::ALL.contains(&builtin) && builtin.is_binary());
+        }
+        assert_eq!(
+            method_of(
+                Intrinsic::Ctor(BuiltinCtor::Typed(ElementKind::Int8)),
+                "fromHex"
+            ),
+            None
+        );
+        let dv = Intrinsic::Prototype(BuiltinCtor::DataView);
+        let get = Builtin::DataView(DataViewOp::Get(ElementKind::Float16));
+        let set = Builtin::DataView(DataViewOp::Set(ElementKind::Float16));
+        assert_eq!(method_of(dv, "getFloat16"), Some(get));
+        assert_eq!(method_of(dv, "setFloat16"), Some(set));
+        assert_eq!((get.length(), set.length()), (1, 2));
+        let f16round = Builtin::Math(MathOp::F16round);
+        assert_eq!(method_of(Intrinsic::Math, "f16round"), Some(f16round));
+        assert_eq!(f16round.length(), 1);
+        assert!(!f16round.is_binary());
+        assert_eq!(BuiltinCtor::from_name("Float16Array"), Some(float16));
+        assert_eq!(ElementKind::Float16.kind(), 7);
+        assert_eq!(ElementKind::Float16.size(), 2);
+        assert!(Intrinsic::Ctor(float16).is_binary());
     }
 
     #[test]

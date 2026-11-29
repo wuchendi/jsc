@@ -149,6 +149,20 @@ fn set(o: u32, key: IrNode, v: u32) -> IrNode {
     }
 }
 
+/// Emit [`set`] and drop its value: `o` is an Object (the spec's `Set`
+/// target), so the store carries no primitive-receiver arm.
+fn emit_set(
+    function: &mut FnBuilder<'_>,
+    frame: Frame,
+    (o, key, v): (u32, IrNode, u32),
+    strings: &StrOffsets,
+    helpers: Helpers<'_>,
+) {
+    crate::emit::object::with_object_local(o, || {
+        emit_drop(function, frame, &set(o, key, v), strings, helpers);
+    });
+}
+
 /// `DeletePropertyOrThrow(O, key)` (i64 locals).
 fn delete(o: u32, key: u32) -> IrNode {
     IrNode::ObjectDelete {
@@ -320,20 +334,14 @@ pub(super) fn emit_push(
         wasm!(function; LocalGet(flen), LocalGet(i), F64ConvertI32U, F64Add);
         wasm!(function; I64ReinterpretF64, LocalSet(kv));
         arg_at(function, frame, i, spread, v);
-        emit_drop(
-            function,
-            frame,
-            &set(o, IrNode::Local(kv), v),
-            strings,
-            helpers,
-        );
+        emit_set(function, frame, (o, IrNode::Local(kv), v), strings, helpers);
     });
     wasm!(function;
         LocalGet(flen), LocalGet(n), F64ConvertI32U, F64Add,
         I64ReinterpretF64, LocalSet(kv),
     );
     let length = IrNode::Str(INDEX_LENGTH_KEY.into());
-    emit_drop(function, frame, &set(o, length, kv), strings, helpers);
+    emit_set(function, frame, (o, length, kv), strings, helpers);
     wasm!(function; LocalGet(kv));
 }
 
@@ -366,7 +374,7 @@ pub(super) fn emit_pop(
         If(BlockType::Empty),
         I64Const(0.0f64.to_bits().cast_signed()), LocalSet(kv),
     );
-    emit_drop(function, frame, &set(o, length(), kv), strings, helpers);
+    emit_set(function, frame, (o, length(), kv), strings, helpers);
     wasm!(function; I64Const(UNDEFINED_BITS), Return, End);
     wasm!(function;
         LocalGet(len), F64Const(Ieee64::from(1.0)), F64Sub, I64ReinterpretF64, LocalSet(kv),
@@ -378,7 +386,7 @@ pub(super) fn emit_pop(
     emit_node(&read, function, frame.scratch(), strings, helpers);
     wasm!(function; LocalSet(v));
     emit_drop(function, frame, &delete(o, kv), strings, helpers);
-    emit_drop(function, frame, &set(o, length(), kv), strings, helpers);
+    emit_set(function, frame, (o, length(), kv), strings, helpers);
     wasm!(function; LocalGet(v));
 }
 
@@ -972,32 +980,50 @@ pub(super) fn emit_to_locale_string(
             End,
         );
         get_index(function, o, k, key, v, helpers);
-        emit_is_nullish(function, v);
-        wasm!(function;
-            I32Eqz,
-            If(BlockType::Empty),
-            LocalGet(v), I32Const(static_key(strings, TO_LOCALE_STRING_KEY)), Call(helpers.get),
-            LocalSet(f),
-        );
-        return_if_pending(function);
-        emit_is_function(function, f);
-        wasm!(function; I32Eqz, If(BlockType::Empty));
-        throw_type_error(
+        locale_element(
             function,
             frame,
+            (v, f, acc, base),
             TO_LOCALE_STRING.not_callable,
             strings,
             helpers,
         );
-        wasm!(function; End);
-        emit_accessor_call(function, f, v, None, base, helpers);
-        wasm!(function; LocalSet(v));
-        return_if_pending(function);
-        wasm!(function; LocalGet(acc), LocalGet(v), Call(helpers.to_str()), Call(helpers.concat), LocalSet(acc));
-        return_if_pending(function);
-        wasm!(function; End);
     });
     wasm!(function; LocalGet(acc), I64ExtendI32U, I64Const(HEAP_BITS), I64Or);
+}
+
+/// The element step of `Array.prototype.toLocaleString` (also
+/// `%TypedArray%.prototype.toLocaleString`'s): unless the element in i64 `v`
+/// is `undefined` / `null`, append `ToString(Invoke(v, "toLocaleString"))`
+/// to the string in rooted i32 `acc` (`f` an i64 temp, `base` a rooted i32
+/// temp); a non-callable `toLocaleString` throws `not_callable`, and any
+/// throw returns.
+pub(super) fn locale_element(
+    function: &mut FnBuilder<'_>,
+    frame: Frame,
+    (v, f, acc, base): (u32, u32, u32, u32),
+    not_callable: CalleeErrorText<'static>,
+    strings: &StrOffsets,
+    helpers: Helpers<'_>,
+) {
+    emit_is_nullish(function, v);
+    wasm!(function;
+        I32Eqz,
+        If(BlockType::Empty),
+        LocalGet(v), I32Const(static_key(strings, TO_LOCALE_STRING_KEY)), Call(helpers.get),
+        LocalSet(f),
+    );
+    return_if_pending(function);
+    emit_is_function(function, f, helpers);
+    wasm!(function; I32Eqz, If(BlockType::Empty));
+    throw_type_error(function, frame, not_callable, strings, helpers);
+    wasm!(function; End);
+    emit_accessor_call(function, f, v, None, base, helpers);
+    wasm!(function; LocalSet(v));
+    return_if_pending(function);
+    wasm!(function; LocalGet(acc), LocalGet(v), Call(helpers.to_str()), Call(helpers.concat), LocalSet(acc));
+    return_if_pending(function);
+    wasm!(function; End);
 }
 
 /// `Array.prototype.slice(start, end)`: `k` and `final` from the relative
@@ -1104,7 +1130,7 @@ pub(super) fn emit_to_string(
     object::require_object_coercible(function, frame, this, strings, helpers);
     wasm!(function; LocalGet(this), I32Const(static_key(strings, JOIN)), Call(helpers.get), LocalSet(join));
     return_if_pending(function);
-    emit_is_function(function, join);
+    emit_is_function(function, join, helpers);
     wasm!(function; If(BlockType::Result(ValType::I64)));
     emit_accessor_call(function, join, this, None, base, helpers);
     wasm!(function; Else);
@@ -1232,7 +1258,7 @@ fn construct(frame: Frame, c: u32, len: Option<u32>, what: &str) -> IrNode {
 
 /// One argument of a [`call_fn`] call.
 #[derive(Clone, Copy)]
-pub(super) enum CallArg {
+pub(in crate::emit) enum CallArg {
     /// The jsval in an i64 local.
     Val(u32),
     /// The i32 index in a local, as a number.
@@ -1262,7 +1288,7 @@ pub(super) fn push_call(
 /// for the callee; when that allocation runs out of memory the callee is
 /// not called and `undefined` is left with the `RangeError` pending. With at
 /// most `k`, only the positional slots are pushed.
-pub(super) fn call_spilling(
+pub(in crate::emit) fn call_spilling(
     function: &mut FnBuilder<'_>,
     k: u32,
     spread: u32,
@@ -1338,7 +1364,7 @@ fn require_callable(
     strings: &StrOffsets,
     helpers: Helpers<'_>,
 ) {
-    emit_is_function(function, local);
+    emit_is_function(function, local, helpers);
     wasm!(function; I32Eqz, If(BlockType::Empty));
     throw_type_error(function, frame, text, strings, helpers);
     wasm!(function; End);
@@ -1359,7 +1385,7 @@ fn array_create(
         LocalSet(out),
     );
     let length = IrNode::Str(INDEX_LENGTH_KEY.into());
-    emit_drop(function, frame, &set(out, length, len), strings, helpers);
+    emit_set(function, frame, (out, length, len), strings, helpers);
 }
 
 /// `IsConstructor(c) ? Construct(c, args) : ArrayCreate(len)` into i64
@@ -1376,7 +1402,7 @@ fn construct_or_create(
 ) {
     let array = intrinsic_bits(Intrinsic::Ctor(BuiltinCtor::Array), helpers);
     wasm!(function; LocalGet(c), I64Const(array), I64Ne);
-    emit_is_constructor(function, c);
+    emit_is_constructor(function, c, helpers);
     wasm!(function; I32Const(0), I32Ne, I32And, If(BlockType::Empty));
     let node = construct(frame, c, len, THIS_NOT_CTOR);
     emit_node(&node, function, frame.scratch(), strings, helpers);
@@ -1411,12 +1437,20 @@ fn species_ctor(
 ) {
     let array = intrinsic_bits(Intrinsic::Ctor(BuiltinCtor::Array), helpers);
     wasm!(function; I64Const(UNDEFINED_BITS), LocalSet(c));
-    emit_is_pointer(function, o);
-    wasm!(function; If(BlockType::Result(ValType::I32)));
-    emit_load_type_byte(function, o);
+    if helpers.proxies() {
+        // `IsArray(o)`: a proxy answers for its target; a revoked one throws.
+        wasm!(function; LocalGet(o), Call(helpers.is_array()));
+        return_if_pending(function);
+    } else {
+        emit_is_pointer(function, o);
+        wasm!(function; If(BlockType::Result(ValType::I32)));
+        emit_load_type_byte(function, o);
+        wasm!(function;
+            I32Const(TYPE_ARRAY), I32Eq,
+            Else, I32Const(0), End,
+        );
+    }
     wasm!(function;
-        I32Const(TYPE_ARRAY), I32Eq,
-        Else, I32Const(0), End,
         If(BlockType::Empty),
         LocalGet(o), I32Const(static_key(strings, CONSTRUCTOR)), Call(helpers.get), LocalSet(c),
     );
@@ -1512,6 +1546,31 @@ fn create_data_property(
     wasm!(function;
         Else,
         LocalGet(key), I32Const(1), Call(helpers.to_key), LocalSet(k),
+    );
+    // A proxy defines through its `defineProperty` trap (DESIGN.md §6.11).
+    let proxies = helpers.proxies();
+    if proxies {
+        wasm!(function;
+            LocalGet(a), I32WrapI64, I32Load8U(MemArg { offset: 0, align: 0, memory_index: 0 }),
+            I32Const(TYPE_PROXY), I32Eq,
+            If(BlockType::Empty),
+            LocalGet(a), I32WrapI64, LocalGet(k), I32Const(DESC_DATA_DEFAULT), LocalGet(v),
+            I64Const(UNDEFINED_BITS), I64Const(UNDEFINED_BITS), Call(helpers.define_own()),
+            LocalSet(entry),
+        );
+        enter_frame(helpers);
+        enter_frame(helpers);
+        emit_propagate_if_pending(function, helpers);
+        wasm!(function; LocalGet(entry), I32Const(DEFINE_OK), I32Ne, If(BlockType::Empty));
+        enter_frame(helpers);
+        throw_type_error(function, frame, CANNOT_DEFINE, strings, helpers);
+        leave_frame(helpers);
+        leave_frame(helpers);
+        leave_frame(helpers);
+        wasm!(function; End, Else);
+        enter_frame(helpers);
+    }
+    wasm!(function;
         LocalGet(a), I32WrapI64, LocalGet(k), Call(helpers.prop_find), LocalTee(entry),
         If(BlockType::Result(ValType::I32)),
         LocalGet(entry),
@@ -1534,8 +1593,12 @@ fn create_data_property(
         End,
         LocalGet(a), I32WrapI64, LocalGet(k), LocalGet(v),
         I32Const(abi::ATTRS_DEFAULT.cast_signed()), Call(helpers.define),
-        End,
     );
+    if proxies {
+        leave_frame(helpers);
+        wasm!(function; End);
+    }
+    wasm!(function; End);
 }
 
 /// `Set(a, "length", len, true)` over i64 locals.
@@ -1548,7 +1611,7 @@ fn set_length(
     helpers: Helpers<'_>,
 ) {
     let length = IrNode::Str(INDEX_LENGTH_KEY.into());
-    emit_drop(function, frame, &set(a, length, len), strings, helpers);
+    emit_set(function, frame, (a, length, len), strings, helpers);
 }
 
 /// `while k > 0 { k -= 1; body }` over the f64 local `k`.
@@ -2234,7 +2297,7 @@ impl<'a> Run<'a> {
     fn start_iterator(self, function: &mut FnBuilder<'_>) {
         let (frame, strings, helpers) = (self.frame, self.strings, self.helpers);
         let (method, result, next) = (self.method, self.result, self.next);
-        emit_is_function(function, method);
+        emit_is_function(function, method, helpers);
         wasm!(function; I32Eqz, If(BlockType::Empty));
         let error = iter::not_a_function(method, result);
         iter::throw_and_return(function, frame, &error, strings, helpers);
@@ -2661,8 +2724,14 @@ pub(super) fn emit_concat(
     );
     return_if_pending(function);
     wasm!(function; LocalGet(v), I64Const(UNDEFINED_BITS), I64Eq, If(BlockType::Empty));
-    emit_load_type_byte(function, item);
-    wasm!(function; I32Const(TYPE_ARRAY), I32Eq, LocalSet(len), Else);
+    if helpers.proxies() {
+        wasm!(function; LocalGet(item), Call(helpers.is_array()), LocalSet(len));
+        return_if_pending(function);
+    } else {
+        emit_load_type_byte(function, item);
+        wasm!(function; I32Const(TYPE_ARRAY), I32Eq, LocalSet(len));
+    }
+    wasm!(function; Else);
     emit_cond(
         &IrNode::Local(v),
         function,
@@ -2793,10 +2862,22 @@ pub(super) fn emit_flat(
         call_fn(function, frame, mapper, this_arg, &args, el, helpers);
         wasm!(function; End);
     }
-    wasm!(function; LocalGet(depth), F64Const(Ieee64::from(0.0)), F64Gt);
-    is_array(function, el);
+    if helpers.proxies() {
+        // `depth > 0` and `IsArray(element)` (only then: a revoked proxy
+        // element throws).
+        wasm!(function;
+            LocalGet(depth), F64Const(Ieee64::from(0.0)), F64Gt,
+            If(BlockType::Result(ValType::I32)),
+            LocalGet(el), Call(helpers.is_array()),
+            Else, I32Const(0), End,
+        );
+        return_if_pending(function);
+    } else {
+        wasm!(function; LocalGet(depth), F64Const(Ieee64::from(0.0)), F64Gt);
+        is_array(function, el);
+        wasm!(function; I32And);
+    }
     wasm!(function;
-        I32And,
         If(BlockType::Empty),
         LocalGet(stack), LocalGet(cur), Call(helpers.array_push), Drop,
         LocalGet(stack),
@@ -2976,13 +3057,7 @@ fn set_at(
 ) {
     num(function, f);
     wasm!(function; LocalSet(kv));
-    emit_drop(
-        function,
-        frame,
-        &set(o, IrNode::Local(kv), v),
-        strings,
-        helpers,
-    );
+    emit_set(function, frame, (o, IrNode::Local(kv), v), strings, helpers);
 }
 
 /// `DeletePropertyOrThrow(o, f)` for the f64 index in local `f` (`kv` an i64
@@ -3443,7 +3518,7 @@ pub(super) fn emit_copy_within(
 /// Push the address of pair `p` (an i32 local) of the sort buffer whose array
 /// handle base is in i32 `buf`: its sort key at [`elem_slot`] 0, its value at
 /// slot 1.
-fn pair_at(function: &mut FnBuilder<'_>, buf: u32, p: u32) {
+pub(super) fn pair_at(function: &mut FnBuilder<'_>, buf: u32, p: u32) {
     wasm!(function; LocalGet(buf));
     emit_array_elems(function);
     wasm!(function; LocalGet(p), I32Const(4), I32Shl, I32Add);
@@ -3572,6 +3647,96 @@ pub(super) fn emit_sort(
             End,
         );
     };
+    let merge = MergeLocals {
+        src,
+        dst,
+        pairs,
+        width,
+        lo,
+        mid,
+        hi,
+        left,
+        right,
+        out,
+    };
+    merge_pairs(function, merge, less);
+    // Write back the values, the `undefined`s, then delete up to `len`.
+    let put = |function: &mut FnBuilder<'_>| {
+        if copy {
+            put_at(function, frame, (target, k, v, kv), strings, helpers);
+        } else {
+            set_at(function, frame, (o, k, v, kv), strings, helpers);
+        }
+    };
+    wasm!(function; F64Const(Ieee64::from(0.0)), LocalSet(k), I32Const(0), LocalSet(left));
+    count_loop(function, left, pairs, |function| {
+        pair_at(function, src, left);
+        wasm!(function; I64Load(elem_slot(1)), LocalSet(v));
+        put(function);
+        bump(function, k, 1.0);
+    });
+    wasm!(function; I64Const(UNDEFINED_BITS), LocalSet(v));
+    while_loop(
+        function,
+        |function| wasm!(function; LocalGet(undefs), F64Const(Ieee64::from(0.0)), F64Gt),
+        |function| {
+            put(function);
+            bump(function, k, 1.0);
+            bump(function, undefs, -1.0);
+        },
+    );
+    if !copy {
+        while_loop(
+            function,
+            |function| wasm!(function; LocalGet(k), LocalGet(len), F64Lt),
+            |function| {
+                delete_at(function, frame, (o, k, kv), strings, helpers);
+                bump(function, k, 1.0);
+            },
+        );
+    }
+    wasm!(function; LocalGet(target));
+}
+
+/// The locals of [`merge_pairs`]: the rooted i32 array bases `src` / `dst`
+/// (swapped after each pass, so the sorted pairs end in `src`), the i32 pair
+/// count `pairs` and the raw i32 temps of the passes.
+#[derive(Clone, Copy)]
+pub(super) struct MergeLocals {
+    pub(super) src: u32,
+    pub(super) dst: u32,
+    pub(super) pairs: u32,
+    pub(super) width: u32,
+    pub(super) lo: u32,
+    pub(super) mid: u32,
+    pub(super) hi: u32,
+    pub(super) left: u32,
+    pub(super) right: u32,
+    pub(super) out: u32,
+}
+
+/// The stable bottom-up merge sort of `Array.prototype.sort` over the
+/// `(key, value)` pairs ([`pair_at`]) of the array in `src`, through the
+/// equally long array in `dst`: `less` pushes i32 `1` when pair `right` of
+/// `src` sorts strictly before pair `left` (it may call user code and
+/// return on a throw). The sorted pairs end in `src`.
+pub(super) fn merge_pairs(
+    function: &mut FnBuilder<'_>,
+    merge: MergeLocals,
+    less: impl Fn(&mut FnBuilder<'_>),
+) {
+    let MergeLocals {
+        src,
+        dst,
+        pairs,
+        width,
+        lo,
+        mid,
+        hi,
+        left,
+        right,
+        out,
+    } = merge;
     // dst[out] = src[pair], then pair += 1 and out += 1.
     let take = |function: &mut FnBuilder<'_>, pair: u32| {
         for slot in 0..2 {
@@ -3636,42 +3801,6 @@ pub(super) fn emit_sort(
             );
         },
     );
-    // Write back the values, the `undefined`s, then delete up to `len`.
-    let put = |function: &mut FnBuilder<'_>| {
-        if copy {
-            put_at(function, frame, (target, k, v, kv), strings, helpers);
-        } else {
-            set_at(function, frame, (o, k, v, kv), strings, helpers);
-        }
-    };
-    wasm!(function; F64Const(Ieee64::from(0.0)), LocalSet(k), I32Const(0), LocalSet(left));
-    count_loop(function, left, pairs, |function| {
-        pair_at(function, src, left);
-        wasm!(function; I64Load(elem_slot(1)), LocalSet(v));
-        put(function);
-        bump(function, k, 1.0);
-    });
-    wasm!(function; I64Const(UNDEFINED_BITS), LocalSet(v));
-    while_loop(
-        function,
-        |function| wasm!(function; LocalGet(undefs), F64Const(Ieee64::from(0.0)), F64Gt),
-        |function| {
-            put(function);
-            bump(function, k, 1.0);
-            bump(function, undefs, -1.0);
-        },
-    );
-    if !copy {
-        while_loop(
-            function,
-            |function| wasm!(function; LocalGet(k), LocalGet(len), F64Lt),
-            |function| {
-                delete_at(function, frame, (o, k, kv), strings, helpers);
-                bump(function, k, 1.0);
-            },
-        );
-    }
-    wasm!(function; LocalGet(target));
 }
 
 // --- with / toReversed / toSpliced ----------------------------------------------------

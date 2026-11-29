@@ -37,7 +37,7 @@ use roots::LeafSet;
 
 use crate::abi;
 use crate::ir::{
-    ArrayHofOp, BinOp, BuiltinCtor, CalleeError, ConvertOp, DateOp, ErrorKind, FnKind,
+    ArrayHofOp, BinOp, BuiltinCtor, CalleeError, ConvertOp, DateOp, ElementKind, ErrorKind, FnKind,
     GlobalIntrinsic, GlobalRef, InstanceOfKind, IrCase, IrFunction, IrNode, IrProgram, IrStmt,
     IterRecord, JsStr, LogicalOp, MapOp, MathOp, MethodOp, ObjectBuiltinOp, OpSetKind,
     PrivateError, PropKey, ProtoKind, SpreadCallee, SpreadElem,
@@ -399,6 +399,8 @@ const DATE_BLOCK_SIZE: i32 = abi::DATE_BLOCK_SIZE.cast_signed();
 /// The TYPE BYTE of a Symbol primitive block. Maps to `typeof` "symbol". See
 /// [`abi::TYPE_SYMBOL`] for the full layout.
 const TYPE_SYMBOL: i32 = abi::TYPE_SYMBOL as i32;
+/// TYPE BYTE of a `BigInt` primitive; see [`abi::TYPE_BIGINT`].
+const TYPE_BIGINT: i32 = abi::TYPE_BIGINT as i32;
 const SYMBOL_DESCRIPTION_OFFSET: u64 = abi::SYMBOL_DESCRIPTION_OFFSET as u64;
 
 /// `%Symbol.prototype%` (DESIGN.md §7.9): where a property read
@@ -532,7 +534,7 @@ const NULLISH_ERROR_STRS: [&str; 9] = [
 
 /// The `(prefix, suffix)` fragments `__prop_throw` wraps around `String(key)`
 /// for each keyed `TypeError` mode, indexed by mode.
-const PROP_KEYED_MSGS: [(i32, &str, &str); 25] = [
+const PROP_KEYED_MSGS: [(i32, &str, &str); 35] = [
     (
         PROP_THROW_READ_ONLY,
         "Cannot assign to read only property '",
@@ -638,6 +640,52 @@ const PROP_KEYED_MSGS: [(i32, &str, &str); 25] = [
         "Cannot use 'in' operator to search for '",
         "",
     ),
+    (
+        PROP_THROW_PROXY_REVOKED,
+        "Cannot perform '",
+        "' on a proxy that has been revoked",
+    ),
+    (PROP_THROW_PROXY_TRAP, "proxy trap '", "' is not a function"),
+    (
+        PROP_THROW_PROXY_FALSISH,
+        "proxy trap returned falsish for property '",
+        "'",
+    ),
+    (
+        PROP_THROW_PROXY_INVARIANT,
+        "proxy trap result for '",
+        "' violates an invariant",
+    ),
+    (
+        PROP_THROW_PROXY_FALSISH_OP,
+        "'",
+        "' on proxy: trap returned falsish",
+    ),
+    (
+        PROP_THROW_TA_INCOMPATIBLE,
+        "Method ",
+        " called on incompatible receiver",
+    ),
+    (
+        PROP_THROW_TA_OUT_OF_BOUNDS,
+        "Cannot perform ",
+        " on a detached or out-of-bounds TypedArray",
+    ),
+    (
+        PROP_THROW_TA_PREVENT_EXTENSIONS,
+        "Cannot prevent extensions on a variable-length TypedArray",
+        "",
+    ),
+    (
+        PROP_THROW_TA_SEAL,
+        "Cannot seal array buffer views with elements",
+        "",
+    ),
+    (
+        PROP_THROW_TA_FREEZE,
+        "Cannot freeze array buffer views with elements",
+        "",
+    ),
 ];
 /// The `.message` and `.stack` of the `RangeError` `__array_set_length` raises
 /// for a `length` write whose value is not a valid array length.
@@ -737,6 +785,40 @@ const PROP_THROW_PRIVATE_METHOD_WRITE: i32 = 26;
 /// `__prop_throw`'s `mode` argument: `#x in o` on a non-object `o` (the `key`
 /// is `"#x' in " + String(o)`, built by `__private_in`).
 const PROP_THROW_PRIVATE_IN: i32 = 27;
+/// `__prop_throw`'s `mode` argument: a trap of a revoked proxy (the `key` is
+/// the trap name, DESIGN.md §6.11).
+const PROP_THROW_PROXY_REVOKED: i32 = 28;
+/// `__prop_throw`'s `mode` argument: a proxy trap that is neither callable
+/// nor `undefined` / `null` (the `key` is the trap name).
+const PROP_THROW_PROXY_TRAP: i32 = 29;
+/// `__prop_throw`'s `mode` argument: a falsish `set` / `defineProperty` /
+/// `deleteProperty` trap result where the operation must throw (the `key` is
+/// the property key).
+const PROP_THROW_PROXY_FALSISH: i32 = 30;
+/// `__prop_throw`'s `mode` argument: a proxy trap result that violates an
+/// invariant of ECMA-262 §10.5 (the `key` is the property key, or the trap
+/// name for a trap without one).
+const PROP_THROW_PROXY_INVARIANT: i32 = 31;
+/// `__prop_throw`'s `mode` argument: a falsish `setPrototypeOf` /
+/// `preventExtensions` trap result where the operation must throw (the `key`
+/// is the trap name).
+const PROP_THROW_PROXY_FALSISH_OP: i32 = 32;
+/// `__prop_throw`'s `mode` argument: a typed-array method or getter (the
+/// `key`, its name) on a receiver that is not a typed array (DESIGN.md
+/// §6.2). Modes `44..=51` belong to the binary-data workstream.
+const PROP_THROW_TA_INCOMPATIBLE: i32 = 44;
+/// `__prop_throw`'s `mode` argument: a typed-array method (the `key`, its
+/// name) on an out-of-bounds or detached typed array.
+const PROP_THROW_TA_OUT_OF_BOUNDS: i32 = 45;
+/// `__prop_throw`'s `mode` argument: `[[PreventExtensions]]` of a
+/// variable-length typed array (the `key` is the empty string).
+const PROP_THROW_TA_PREVENT_EXTENSIONS: i32 = 46;
+/// `__prop_throw`'s `mode` argument: `Object.seal` of a typed array with
+/// elements (the `key` is the empty string).
+const PROP_THROW_TA_SEAL: i32 = 47;
+/// `__prop_throw`'s `mode` argument: `Object.freeze` of a typed array with
+/// elements (the `key` is the empty string).
+const PROP_THROW_TA_FREEZE: i32 = 48;
 /// The fragment `__private_in` splices between `#x` and `String(o)`.
 const PRIVATE_IN_MID: &str = "' in ";
 
@@ -894,6 +976,52 @@ impl Unwind {
         self.finalizers.clear();
         self.labels.clear();
     }
+}
+
+/// Whether a program can reach binary data (DESIGN.md §6.4).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BinaryData {
+    /// No binary-data object can exist.
+    Unreachable,
+    /// The program names a binary-data constructor or the global object.
+    Reachable,
+}
+
+/// The DESIGN.md §6.11 reachability gate: whether the program can create a
+/// proxy — it names `Proxy` (an identifier, a member or property name, a
+/// string) or reaches the global object. When closed, the property helpers
+/// emit no proxy arm and `__to_key` keeps its lookup-only mode.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProxyGate {
+    /// No proxy can exist.
+    Closed,
+    /// A proxy may exist.
+    Open,
+}
+
+/// The DESIGN.md §6.11 `Reflect` reachability gate: whether the program can
+/// hold `%Reflect%` — it names `Reflect` (an identifier, a member or property
+/// name, a string) or reaches the global object. When closed, the thirteen
+/// `Reflect` bodies are `unreachable` stubs that record no shake uses.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReflectGate {
+    /// `%Reflect%` cannot be reached.
+    Closed,
+    /// `%Reflect%` may be reached.
+    Open,
+}
+
+/// The DESIGN.md §6.10.9 reachability gate: whether the program can produce
+/// a `BigInt` — a `BigInt` literal, a `BIGINT_NAMES` name (an identifier, a
+/// member or property name, a string) or the global object. When closed, the
+/// numeric operators emit their Number-only code and reference no `BigInt`
+/// kernel.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BigIntGate {
+    /// No `BigInt` can exist.
+    Closed,
+    /// A `BigInt` may exist.
+    Open,
 }
 
 #[derive(Clone, Copy)]
@@ -1082,13 +1210,26 @@ struct Helpers<'a> {
     /// observe more than `K` arguments, so a call passing more of them
     /// publishes the spread argument array only for a builtin callee.
     gathers_arguments: bool,
-    /// Whether the program builds any accessor ([`IrNode::MakeAccessor`]).
-    /// When `false`, `__get` / `__set` omit the getter/setter invocation and
+    /// Whether the program builds any accessor ([`IrNode::MakeAccessor`]),
+    /// can create a proxy, or can read a `BigInt` typed-array element (which
+    /// may run out of memory). When `false`, `__get` / `__set` omit the getter/setter invocation and
     /// member accesses skip the post-call exception check.
     has_accessors: bool,
     /// Whether the program tests an intrinsics dirty bit (DESIGN.md §6.4). When
     /// `false`, `__set` / `__define` / `__delete` do not set the bits.
     dirty_tracking: bool,
+    /// Whether the program can reach binary data (DESIGN.md §6.4). When
+    /// not, the collector and the renderer leave out their binary-data arms.
+    binary: BinaryData,
+    /// Whether the program can create a proxy (DESIGN.md §6.11 reachability
+    /// gate; see [`Helpers::proxies`]).
+    proxy_gate: ProxyGate,
+    /// Whether the program can hold `%Reflect%` (DESIGN.md §6.11
+    /// reachability gate; see [`Helpers::reflect`]).
+    reflect_gate: ReflectGate,
+    /// Whether the program can produce a `BigInt` (DESIGN.md §6.10.9
+    /// reachability gate; see [`Helpers::bigints`]).
+    bigint_gate: BigIntGate,
     /// Base address of the Unicode tables (see [`unicode`]).
     unicode: i32,
     /// Base address of the `__fn_info` table (see [`FnLayout`]). The static
@@ -1354,6 +1495,97 @@ impl Helpers<'_> {
         self.conv(registry::Conv::SymbolGet)
     }
 
+    /// Whether the program can reach binary data ([`Self::binary`]).
+    fn has_binary(self) -> bool {
+        self.binary == BinaryData::Reachable
+    }
+
+    /// Whether the program can produce a `BigInt` (DESIGN.md §6.10.9
+    /// reachability gate, [`Self::bigint_gate`]).
+    fn bigints(self) -> bool {
+        self.bigint_gate == BigIntGate::Open
+    }
+
+    /// `__ab_alloc(size) -> block | 0` (see [`binary`]).
+    fn ab_alloc(self) -> u32 {
+        self.group(registry::Group::Binary)
+    }
+
+    /// `__render_binary(p, depth)` (see [`binary`]).
+    fn render_binary(self) -> u32 {
+        self.group(registry::Group::Binary) + 1
+    }
+
+    /// `__dv_length(view) -> i32` (see [`binary`]).
+    fn dv_length(self) -> u32 {
+        self.group(registry::Group::Binary) + 2
+    }
+
+    /// `__ta_length(o) -> i32` (see [`binary`]).
+    fn ta_length(self) -> u32 {
+        self.group(registry::Group::Binary) + 3
+    }
+
+    /// `__ta_oob(o) -> i32` (see [`binary`]).
+    fn ta_oob(self) -> u32 {
+        self.group(registry::Group::Binary) + 4
+    }
+
+    /// `__ta_validate(o, name) -> i32` (see [`binary`]).
+    fn ta_validate(self) -> u32 {
+        self.group(registry::Group::Binary) + 5
+    }
+
+    /// `__ta_canonical(key) -> i32` (see [`binary`]).
+    fn ta_canonical(self) -> u32 {
+        self.group(registry::Group::Binary) + 6
+    }
+
+    /// `__ta_get(o, i) -> i64` (see [`binary`]).
+    fn ta_get(self) -> u32 {
+        self.group(registry::Group::Binary) + 7
+    }
+
+    /// `__ta_set(o, i, n)` (see [`binary`]).
+    fn ta_set(self) -> u32 {
+        self.group(registry::Group::Binary) + 8
+    }
+
+    /// `__ta_set_value(o, i, v)` (see [`binary`]).
+    fn ta_set_value(self) -> u32 {
+        self.group(registry::Group::Binary) + 9
+    }
+
+    /// `__ta_index_get(o, k) -> i64` (see [`binary`]).
+    fn ta_index_get(self) -> u32 {
+        self.group(registry::Group::Binary) + 10
+    }
+
+    /// `__ta_index_set(o, k, v)` (see [`binary`]).
+    fn ta_index_set(self) -> u32 {
+        self.group(registry::Group::Binary) + 11
+    }
+
+    /// `__raw_load(addr, kind, swap) -> i64` (see [`binary`]).
+    fn raw_load(self) -> u32 {
+        self.group(registry::Group::Binary) + 12
+    }
+
+    /// `__raw_store(addr, kind, n, swap)` (see [`binary`]).
+    fn raw_store(self) -> u32 {
+        self.group(registry::Group::Binary) + 13
+    }
+
+    /// `__f16_encode(x) -> i32` (see [`binary`]).
+    fn f16_encode(self) -> u32 {
+        self.group(registry::Group::Binary) + 14
+    }
+
+    /// `__f16_decode(h) -> i64` (see [`binary`]).
+    fn f16_decode(self) -> u32 {
+        self.group(registry::Group::Binary) + 15
+    }
+
     /// `__super_get(home, key, recv) -> i64` (see [`props::emit_super_get`]).
     fn super_get(self) -> u32 {
         self.conv(registry::Conv::SuperGet)
@@ -1418,7 +1650,7 @@ impl Helpers<'_> {
 
     /// `__array_reserve(base, need)`: grow the array handle's element store to
     /// hold at least `need` elements (`cap' = max(need, 4, 2 * cap)`), copying
-    /// the `len` live slots and repointing `elems`; the handle never moves. It
+    /// the `min(len, cap)` live slots and repointing `elems`; the handle never moves. It
     /// is the helper right before `__array_push`.
     fn array_reserve(self) -> u32 {
         self.core(registry::Core::ArrayReserve)
@@ -1535,6 +1767,8 @@ struct FnLayout {
 }
 
 mod array;
+mod bigint;
+mod binary;
 mod builder;
 mod builtins;
 mod convert;
@@ -1681,6 +1915,17 @@ pub fn emit(program: &IrProgram, options: CompileOptions) -> Vec<u8> {
     if options.no_stack_guard {
         helpers.stack_guard = None;
     }
+    // A program that can produce no `BigInt` (DESIGN.md §6.10.9) is emitted
+    // from its Number-only IR, with the gate published to the emitters that
+    // take no `Helpers` for the rest of this module.
+    let _bigint_scope = roots::BigIntScope::enter(helpers.bigints());
+    let number_only;
+    let program = if helpers.bigints() {
+        program
+    } else {
+        number_only = lower_number_only(program);
+        &number_only
+    };
     module.section(&types);
 
     // Import section: exactly the four WASI functions (indices 0..=3).
@@ -1801,7 +2046,13 @@ pub fn emit(program: &IrProgram, options: CompileOptions) -> Vec<u8> {
     module.section(&code);
 
     // Data section (after code): the string-literal blobs and the intern table.
-    let mut data = emit_data_section(&offsets, &intern, &program.functions, layout);
+    let mut data = emit_data_section(
+        &offsets,
+        &intern,
+        &program.functions,
+        layout,
+        helpers.bigints(),
+    );
     data.active(
         0,
         &ConstExpr::i32_const(roots_base),

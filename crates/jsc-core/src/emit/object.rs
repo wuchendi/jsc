@@ -356,20 +356,35 @@ pub(super) fn emit_object_builtin_node(
         function.instruction(&Instruction::End);
         function.instruction(&Instruction::LocalGet(scratch));
     }
+    if matches!(op, ObjectBuiltinOp::Values | ObjectBuiltinOp::Entries) {
+        shake::note_listed_values(helpers);
+    }
     let mode = match op {
         ObjectBuiltinOp::Keys => OWN_KEYS,
         ObjectBuiltinOp::Values => OWN_VALUES,
         ObjectBuiltinOp::Entries => OWN_ENTRIES,
         ObjectBuiltinOp::ForInKeys => {
             function.instruction(&Instruction::Call(helpers.for_in_keys));
+            // A proxy trap may throw (DESIGN.md §6.11).
+            if helpers.proxies() {
+                emit_propagate_if_pending(function, helpers);
+            }
             return;
         }
     };
     function.instruction(&Instruction::I32Const(mode));
     function.instruction(&Instruction::Call(helpers.own_keys));
-    if helpers.has_accessors && mode != OWN_KEYS {
+    if reads_may_throw(helpers) && (mode != OWN_KEYS || helpers.proxies()) {
         emit_propagate_if_pending(function, helpers);
     }
+}
+
+/// Whether a property read can leave an exception pending: a getter or a
+/// proxy trap may throw, or a `BigInt` typed-array element read may run out
+/// of memory allocating its value (only with binary data and the `BigInt`
+/// gate both reachable).
+fn reads_may_throw(helpers: Helpers<'_>) -> bool {
+    helpers.has_accessors || (helpers.has_binary() && helpers.bigints())
 }
 
 /// Emit a `key in obj` membership test, leaving a `true`/`false` jsval on
@@ -466,7 +481,9 @@ pub(super) fn emit_instanceof_node(
     function.instruction(&Instruction::LocalSet(tgt));
     emit_is_object(function, cur);
     function.instruction(&Instruction::If(BlockType::Result(ValType::I64)));
-    emit_proto_chain_match(function, cur, tgt);
+    enter_frame(helpers);
+    emit_proto_chain_match(function, cur, tgt, helpers);
+    leave_frame(helpers);
     function.instruction(&Instruction::Else);
     function.instruction(&Instruction::I64Const(FALSE_BITS));
     function.instruction(&Instruction::End);
@@ -579,7 +596,7 @@ pub(super) fn emit_instanceof_operator(
     function.instruction(&Instruction::Block(BlockType::Empty));
     enter_frame(helpers);
     if ordinary {
-        emit_is_function(function, tgt);
+        emit_is_function(function, tgt, helpers);
         function.instruction(&Instruction::I32Eqz);
         function.instruction(&Instruction::If(BlockType::Empty));
         function.instruction(&Instruction::I64Const(FALSE_BITS));
@@ -618,7 +635,7 @@ pub(super) fn emit_instanceof_operator(
     function.instruction(&Instruction::I64Eq);
     function.instruction(&Instruction::If(BlockType::Empty));
     enter_frame(helpers);
-    emit_is_function(function, tgt);
+    emit_is_function(function, tgt, helpers);
     function.instruction(&Instruction::I32Eqz);
     function.instruction(&Instruction::If(BlockType::Empty));
     function.instruction(&Instruction::I64Const(FALSE_BITS));
@@ -712,7 +729,7 @@ fn emit_ordinary_chain(
     );
     leave_frame(helpers);
     function.instruction(&Instruction::End);
-    emit_proto_chain_match(function, cur, tgt);
+    emit_proto_chain_match(function, cur, tgt, helpers);
     leave_frame(helpers);
     function.instruction(&Instruction::Else);
     // A non-object operand is never an instance.
@@ -720,20 +737,33 @@ fn emit_ordinary_chain(
     function.instruction(&Instruction::End);
 }
 
-/// Walk the `proto` chain of the object in i64 local `cur` for pointer
-/// identity with the object in i64 local `tgt`, leaving `true` iff some link
-/// is the SAME block (a chain ends at `null`). Clobbers `cur`.
-fn emit_proto_chain_match(function: &mut impl Sink, cur: u32, tgt: u32) {
+/// Walk the `[[GetPrototypeOf]]` chain of the object in i64 local `cur` for
+/// pointer identity with the object in i64 local `tgt`, leaving `true` iff
+/// some link is the SAME block (a chain ends at `null`). When the program can
+/// hold proxies each step is `__get_proto` (a proxy link runs its
+/// `getPrototypeOf` trap, DESIGN.md §6.11) and a thrown trap propagates;
+/// otherwise it loads `proto`. Clobbers `cur`.
+fn emit_proto_chain_match<S: Sink>(function: &mut S, cur: u32, tgt: u32, helpers: Helpers<'_>) {
     let proto_slot = MemArg {
         offset: OBJ_PROTO_OFFSET,
         align: 3,
         memory_index: 0,
     };
-    // cur = recv.proto.
-    function.instruction(&Instruction::LocalGet(cur));
-    function.instruction(&Instruction::I32WrapI64);
-    function.instruction(&Instruction::I64Load(proto_slot));
-    function.instruction(&Instruction::LocalSet(cur));
+    // cur = cur.[[GetPrototypeOf]]().
+    let step = |function: &mut S| {
+        function.instruction(&Instruction::LocalGet(cur));
+        if helpers.proxies() {
+            function.instruction(&Instruction::Call(helpers.get_proto()));
+        } else {
+            function.instruction(&Instruction::I32WrapI64);
+            function.instruction(&Instruction::I64Load(proto_slot));
+        }
+        function.instruction(&Instruction::LocalSet(cur));
+    };
+    step(function);
+    if helpers.proxies() {
+        emit_propagate_if_pending(function, helpers);
+    }
     // Loop: 1 iff `cur` reaches `tgt`, 0 iff the chain runs out.
     function.instruction(&Instruction::Block(BlockType::Result(ValType::I32)));
     function.instruction(&Instruction::Loop(BlockType::Empty));
@@ -750,15 +780,22 @@ fn emit_proto_chain_match(function: &mut impl Sink, cur: u32, tgt: u32) {
     function.instruction(&Instruction::I32Const(1));
     function.instruction(&Instruction::Br(2)); // -> block result: match
     function.instruction(&Instruction::End);
-    // cur = cur.proto — the next link up the chain.
-    function.instruction(&Instruction::LocalGet(cur));
-    function.instruction(&Instruction::I32WrapI64);
-    function.instruction(&Instruction::I64Load(proto_slot));
-    function.instruction(&Instruction::LocalSet(cur));
+    // The next link up the chain.
+    step(function);
+    if helpers.proxies() {
+        // A thrown trap leaves the walk (propagated below).
+        function.instruction(&Instruction::I32Const(0));
+        function.instruction(&Instruction::GlobalGet(EXC_PENDING_GLOBAL));
+        function.instruction(&Instruction::BrIf(1));
+        function.instruction(&Instruction::Drop);
+    }
     function.instruction(&Instruction::Br(0)); // continue the loop
     function.instruction(&Instruction::End); // loop
     function.instruction(&Instruction::I32Const(0)); // unreachable fall-through
     function.instruction(&Instruction::End); // block -> i32 on the stack
+    if helpers.proxies() {
+        emit_propagate_if_pending(function, helpers);
+    }
     // Box the i32 `1`/`0` into a TRUE/FALSE jsval (`FALSE_BITS | bit`).
     function.instruction(&Instruction::I64ExtendI32U);
     function.instruction(&Instruction::I64Const(FALSE_BITS));
@@ -809,8 +846,9 @@ fn emit_bound_restart(function: &mut impl Sink, f: u32) {
 /// stack. `obj` and the key are evaluated (stashed in the high scratch slots
 /// `+14` / `+15`); a `null` / `undefined` `obj` throws the nullish `TypeError`
 /// (`ToObject` of the base); then the key is converted with `ToPropertyKey` (a
-/// lookup: a never-interned key is absent) and `__delete` tombstones the own
-/// property; a non-configurable one throws.
+/// lookup: a never-interned key is absent) and strict `__delete` tombstones
+/// the own property; a non-configurable one throws (a proxy's
+/// `deleteProperty` trap decides, DESIGN.md §6.11).
 pub(super) fn emit_object_delete_node(
     obj: &IrNode,
     key: &IrNode,
@@ -832,7 +870,9 @@ pub(super) fn emit_object_delete_node(
     }
     function.instruction(&Instruction::LocalGet(s_obj));
     emit_prop_key(function, key, s_key, false, strings, helpers);
+    function.instruction(&Instruction::I32Const(1));
     function.instruction(&Instruction::Call(helpers.delete));
+    function.instruction(&Instruction::Drop);
     emit_propagate_if_pending(function, helpers);
     function.instruction(&Instruction::I64Const(TRUE_BITS));
 }
@@ -2261,8 +2301,9 @@ fn emit_str_index_boxed(function: &mut impl Sink, s0: u32, s1: u32, helpers: Hel
 /// A receiver that may be `null`/`undefined` (see [`never_nullish`]) is guarded
 /// by [`emit_nullish_guard`] once both operands are stashed; `checked = false`
 /// skips the guard for a caller that already ran it on the same receiver. When
-/// the program has accessors, a getter may have thrown inside `__get`, so the
-/// read is followed by the pending-exception check.
+/// the program has accessors, a getter may have thrown inside `__get` (or a
+/// `BigInt` typed-array element read run out of memory), so the read is
+/// followed by the pending-exception check ([`reads_may_throw`]).
 pub(super) fn emit_index_node(
     obj: &IrNode,
     index: &IrNode,
@@ -2303,7 +2344,7 @@ pub(super) fn emit_index_node(
         IrNode::Str(_) => emit_get_call(function, s0, index, s1, strings, helpers),
         _ => emit_index_dynamic(function, scratch, s0, s1, strings, helpers),
     }
-    if helpers.has_accessors {
+    if reads_may_throw(helpers) {
         emit_propagate_if_pending(function, helpers);
     }
 }
@@ -2436,11 +2477,33 @@ fn emit_index_dynamic(
     function.instruction(&Instruction::Br(4));
     function.instruction(&Instruction::End);
     function.instruction(&Instruction::End);
+    if helpers.has_binary() {
+        // TYPED ARRAY (DESIGN.md §6.3): a number key is the element or
+        // `undefined`, never the chain (`__ta_index_get`).
+        emit_typed_array_number_key(function, s0, s1);
+        function.instruction(&Instruction::If(BlockType::Empty));
+        function.instruction(&Instruction::LocalGet(s0));
+        function.instruction(&Instruction::I32WrapI64);
+        function.instruction(&Instruction::LocalGet(s1));
+        function.instruction(&Instruction::Call(helpers.ta_index_get()));
+        function.instruction(&Instruction::Br(3));
+        function.instruction(&Instruction::End);
+    }
     function.instruction(&Instruction::End);
     function.instruction(&Instruction::End);
     // Every other key or receiver: the generic property read.
     emit_get_dynamic(function, s0, s1, helpers);
     function.instruction(&Instruction::End);
+}
+
+/// Push `1` when the heap receiver in `s0` is a typed array and the key
+/// jsval in `s1` a number (the inline `ta[k]` arms, DESIGN.md §6.3).
+fn emit_typed_array_number_key(function: &mut impl Sink, s0: u32, s1: u32) {
+    emit_load_type_byte(function, s0);
+    function.instruction(&Instruction::I32Const(i32::from(abi::TYPE_TYPEDARRAY)));
+    function.instruction(&Instruction::I32Eq);
+    emit_is_number(function, s1);
+    function.instruction(&Instruction::I32And);
 }
 
 /// Push `__get(s0, ToPropertyKey(s1))` for the receiver in `s0` and the key
@@ -2456,8 +2519,9 @@ fn emit_get_dynamic(function: &mut impl Sink, s0: u32, s1: u32, helpers: Helpers
 /// Emit a member assignment `obj[index] = value`, leaving `value` on the
 /// stack as the expression's result.
 ///
-/// A primitive receiver (number/boolean, or a heap string) throws the
-/// strict-mode create-property `TypeError` before any heap access. An array
+/// A primitive receiver (number/boolean, or a heap string) is
+/// [`emit_primitive_set`]: its realm prototype chain decides (an inherited
+/// setter runs), else the strict-mode create-property `TypeError`. An array
 /// stores an in-range integer index inline and hands any other key to
 /// `__array_set` (growth by index, canonical index strings, `length`, named
 /// properties). Every other receiver — and any receiver under a static key
@@ -2509,19 +2573,71 @@ pub(super) fn emit_index_set_node(
             helpers,
         );
     }
-    // A primitive receiver (number/boolean, or a heap string or symbol) takes
-    // no property: throw the strict-mode create-property error before any heap
-    // access.
+    // The store, in a block a primitive receiver leaves early.
+    function.instruction(&Instruction::Block(BlockType::Empty));
+    enter_frame(helpers);
     if !never_primitive(obj) {
-        emit_is_object(function, s0);
-        function.instruction(&Instruction::I32Eqz);
-        function.instruction(&Instruction::If(BlockType::Empty));
-        enter_frame(helpers);
-        emit_prop_throw_call(function, s0, s1, PROP_THROW_PRIMITIVE, helpers);
-        leave_frame(helpers);
-        function.instruction(&Instruction::End);
+        emit_primitive_set(function, s0, index, s1, sval, strings, helpers);
     }
+    emit_index_set_object(function, s0, index, s1, sval, strings, helpers);
+    leave_frame(helpers);
+    function.instruction(&Instruction::End);
 
+    // The assignment expression yields the stored value.
+    function.instruction(&Instruction::LocalGet(sval));
+}
+
+/// The strict `PutValue` of a primitive base in `s0` (number, boolean, or a
+/// heap string, symbol or `BigInt`), inside [`emit_index_set_node`]'s block:
+/// `ToObject(base).[[Set]](ToPropertyKey(key), v, base)` through
+/// `__set_bool` (the key kept boxed in `s1`), so an inherited setter runs
+/// with `this` = the primitive and a proxy on the chain runs its `set`
+/// trap; a refusal (no setter, a non-writable data property, or the
+/// primitive receiver itself) throws `Cannot create property 'k' on ..`.
+/// Success branches out of the block.
+fn emit_primitive_set(
+    function: &mut impl Sink,
+    s0: u32,
+    index: &IrNode,
+    s1: u32,
+    sval: u32,
+    strings: &StrOffsets,
+    helpers: Helpers<'_>,
+) {
+    emit_is_object(function, s0);
+    function.instruction(&Instruction::I32Eqz);
+    function.instruction(&Instruction::If(BlockType::Empty));
+    enter_frame(helpers);
+    emit_prop_key(function, index, s1, true, strings, helpers);
+    function.instruction(&Instruction::I64ExtendI32U);
+    function.instruction(&Instruction::I64Const(HEAP_BITS));
+    function.instruction(&Instruction::I64Or);
+    function.instruction(&Instruction::LocalSet(s1));
+    emit_propagate_if_pending(function, helpers);
+    function.instruction(&Instruction::LocalGet(s0));
+    function.instruction(&Instruction::Call(helpers.to_object()));
+    function.instruction(&Instruction::LocalGet(s1));
+    function.instruction(&Instruction::I32WrapI64);
+    function.instruction(&Instruction::LocalGet(sval));
+    function.instruction(&Instruction::LocalGet(s0));
+    function.instruction(&Instruction::Call(helpers.set_bool()));
+    emit_propagate_if_pending(function, helpers);
+    function.instruction(&Instruction::BrIf(1));
+    emit_prop_throw_call(function, s0, s1, PROP_THROW_PRIMITIVE, helpers);
+    leave_frame(helpers);
+    function.instruction(&Instruction::End);
+}
+
+/// The object half of [`emit_index_set_node`] for the object in `s0`.
+fn emit_index_set_object(
+    function: &mut impl Sink,
+    s0: u32,
+    index: &IrNode,
+    s1: u32,
+    sval: u32,
+    strings: &StrOffsets,
+    helpers: Helpers<'_>,
+) {
     // A static named key (not an array index, not `length`) is an ordinary
     // property on every receiver, arrays included.
     if let IrNode::Str(name) = index
@@ -2529,7 +2645,6 @@ pub(super) fn emit_index_set_node(
         && !is_array_index(name.as_units())
     {
         emit_set_call(function, s0, index, s1, sval, strings, helpers);
-        function.instruction(&Instruction::LocalGet(sval));
         return;
     }
     // `obj` is a heap pointer here (the guard above threw otherwise), so reading
@@ -2542,12 +2657,27 @@ pub(super) fn emit_index_set_node(
     enter_frame(helpers);
     emit_index_set_array(function, s0, s1, sval, helpers);
     function.instruction(&Instruction::Else);
-    emit_set_call(function, s0, index, s1, sval, strings, helpers);
+    if helpers.has_binary() {
+        // A typed array under a number key: `__ta_index_set` (the value's
+        // `ToNumber` first, then the checked store; DESIGN.md §6.3).
+        emit_typed_array_number_key(function, s0, s1);
+        function.instruction(&Instruction::If(BlockType::Empty));
+        enter_frame(helpers);
+        function.instruction(&Instruction::LocalGet(s0));
+        function.instruction(&Instruction::I32WrapI64);
+        function.instruction(&Instruction::LocalGet(s1));
+        function.instruction(&Instruction::LocalGet(sval));
+        function.instruction(&Instruction::Call(helpers.ta_index_set()));
+        emit_propagate_if_pending(function, helpers);
+        function.instruction(&Instruction::Else);
+        emit_set_call(function, s0, index, s1, sval, strings, helpers);
+        leave_frame(helpers);
+        function.instruction(&Instruction::End);
+    } else {
+        emit_set_call(function, s0, index, s1, sval, strings, helpers);
+    }
     leave_frame(helpers);
     function.instruction(&Instruction::End);
-
-    // The assignment expression yields the stored value.
-    function.instruction(&Instruction::LocalGet(sval));
 }
 
 /// Emit a [`IrNode::SuperGet`]: `this`, `key` and `home` are evaluated in
@@ -2776,15 +2906,28 @@ pub(super) fn emit_index_op_set_node(
         );
     });
     function.instruction(&Instruction::LocalSet(new_local));
-    let new_value = IrNode::Binary {
-        op,
-        lhs: Box::new(IrNode::Local(new_local)),
-        rhs: rhs.clone(),
+    // A member `++`/`--` (`rhs` is the step `±1`) converts the current value
+    // with ToNumeric first and steps it in its own type; without a reachable
+    // `BigInt` (DESIGN.md §6.10.9) that is `ToNumber`, then `+ rhs`.
+    let new_value = if *kind == OpSetKind::Compound || !helpers.bigints() {
+        IrNode::Binary {
+            op,
+            lhs: Box::new(IrNode::Local(new_local)),
+            rhs: rhs.clone(),
+        }
+    } else {
+        IrNode::NumericStep {
+            arg: Box::new(IrNode::Local(new_local)),
+            inc: matches!(**rhs, IrNode::Num(delta) if delta > 0.0),
+        }
     };
-    // A member `++`/`--` converts the current value with ToNumber first.
     if *kind != OpSetKind::Compound {
         let old_num = IrNode::ConvertCall {
-            op: ConvertOp::ToNumber,
+            op: if helpers.bigints() {
+                ConvertOp::ToNumeric
+            } else {
+                ConvertOp::ToNumber
+            },
             arg: Box::new(IrNode::Local(new_local)),
             radix: None,
         };
@@ -2827,21 +2970,44 @@ pub(super) fn emit_index_op_set_node(
     });
 }
 
+thread_local! {
+    /// The locals [`never_primitive`] knows hold an object (see
+    /// [`with_object_local`]).
+    static OBJECT_LOCALS: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Run `emit` knowing that the local `local` holds an object throughout: a
+/// runtime body's `Set(O, ..)` target (an Object by the spec's typing: a
+/// `ToObject` result or a created array), or a base class constructor's
+/// `this` (the allocated instance). A member store on it emits no
+/// [`emit_primitive_set`] arm, so the body keeps neither `__set_bool` nor
+/// `__to_object` for it.
+pub(super) fn with_object_local<T>(local: u32, emit: impl FnOnce() -> T) -> T {
+    OBJECT_LOCALS.with_borrow_mut(|locals| locals.push(local));
+    let value = emit();
+    OBJECT_LOCALS.with_borrow_mut(Vec::pop);
+    value
+}
+
 /// Whether `node` provably evaluates to an object/array/function heap value (a
-/// fresh literal or instance), so a member store on it needs no
-/// primitive-receiver guard.
+/// fresh literal or instance, an assignment of one, or a local known to hold
+/// one), so a member store on it needs no primitive-receiver guard.
 fn never_primitive(node: &IrNode) -> bool {
-    matches!(
-        node,
-        IrNode::Object { .. }
-            | IrNode::Array(_)
-            | IrNode::ArraySpread(_)
-            | IrNode::Construct { .. }
-            | IrNode::MapNew { .. }
-            | IrNode::DateNew { .. }
-            | IrNode::FuncValue { .. }
-            | IrNode::DeclFunc(_)
-    )
+    match node {
+        IrNode::Assign { value, .. } => never_primitive(value),
+        IrNode::Local(local) => OBJECT_LOCALS.with_borrow(|locals| locals.contains(local)),
+        _ => matches!(
+            node,
+            IrNode::Object { .. }
+                | IrNode::Array(_)
+                | IrNode::ArraySpread(_)
+                | IrNode::Construct { .. }
+                | IrNode::MapNew { .. }
+                | IrNode::DateNew { .. }
+                | IrNode::FuncValue { .. }
+                | IrNode::DeclFunc(_)
+        ),
+    }
 }
 
 /// Whether `node` provably never evaluates to `null`/`undefined`, so a member
@@ -2924,7 +3090,8 @@ pub(super) fn emit_nullish_guard(
 /// `TypeError` for a member read (`set == 0`) or write (`set == 1`) on a
 /// `null`/`undefined` `recv`, stash it in `$exc_value`, set the pending flag and
 /// clear any routed completion. The message is spliced from the
-/// [`NULLISH_ERROR_STRS`] fragments plus `String(key)`:
+/// [`NULLISH_ERROR_STRS`] fragments plus the key's text (`ToString` for a
+/// `BigInt`, so `null[1n]` reads '1'; `__msg_str` otherwise):
 /// `Cannot read properties of null (reading 'x')`, with `.stack` prefixed
 /// `TypeError: `.
 pub(super) fn emit_nullish_throw(
@@ -2963,8 +3130,20 @@ pub(super) fn emit_nullish_throw(
     // The partial message sits under the conversion's safepoint.
     let mark = function.temp_mark();
     function.root_temp(TempClass::Base);
+    // A BigInt key names its property key, ToString (`1n` reads '1');
+    // without the `bigints` gate no BigInt exists (DESIGN.md §6.10.9).
+    if helpers.bigints() {
+        bigint::emit_is_bigint(&mut function, key);
+        function.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
+        function.instruction(&Instruction::LocalGet(key));
+        function.instruction(&Instruction::Call(helpers.prim_str()));
+        function.instruction(&Instruction::Else);
+    }
     function.instruction(&Instruction::LocalGet(key));
     function.instruction(&Instruction::Call(helpers.msg_str()));
+    if helpers.bigints() {
+        function.instruction(&Instruction::End);
+    }
     concat(&mut function);
     function.release_temps(mark);
     function.instruction(&Instruction::I32Const(at(NULLISH_SUFFIX)));
@@ -3053,17 +3232,26 @@ pub(super) fn emit_prop_throw(
     function.instruction(&Instruction::I32Eq);
     function.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
     // prefix + String(key) + "' on " + kind + " '" + String(recv) + "'", where
-    // kind is number / symbol / string (the heap primitives) / boolean.
+    // kind is number / symbol / bigint / string (the heap primitives) /
+    // boolean.
     function.instruction(&Instruction::I32Const(at(PRIM_CREATE_PREFIX)));
     to_string(&mut function, key);
     concat(&mut function);
     function.instruction(&Instruction::I32Const(at(PRIM_CREATE_MID)));
     concat(&mut function);
     function.instruction(&Instruction::I32Const(at("number")));
+    // Without the `bigints` gate no BigInt exists (DESIGN.md §6.10.9).
+    if helpers.bigints() {
+        function.instruction(&Instruction::I32Const(at("bigint")));
+    }
     function.instruction(&Instruction::I32Const(at("symbol")));
     function.instruction(&Instruction::I32Const(at("string")));
     emit_is_symbol(&mut function, recv);
     function.instruction(&Instruction::Select);
+    if helpers.bigints() {
+        bigint::emit_is_bigint(&mut function, recv);
+        function.instruction(&Instruction::Select);
+    }
     function.instruction(&Instruction::I32Const(at("boolean")));
     emit_is_pointer(&mut function, recv);
     function.instruction(&Instruction::Select);

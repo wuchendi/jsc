@@ -15,11 +15,23 @@
 //!   internal ones), and every callable intrinsic so installed or on the
 //!   prototype chain of a kept one.
 //!
+//! In a program that cannot reach binary data (`Helpers::has_binary` false)
+//! none of these realm rules applies to a binary-data builtin or to an entry
+//! of, or naming, a binary-data constructor or prototype ([`Entry::is_binary`]):
+//! nothing else can hand out such a value, so their bodies are stubbed unless a
+//! kept body names them.
+//!
 //! A program is left whole when its own code converts a run-time value that
 //! may be a string to a property key (a computed member access), or when it
-//! keeps a runtime body that reads or redefines a property chosen by a
-//! run-time key ([`note_runtime_key`]): either can reach a builtin by a name
-//! no body mentions.
+//! keeps a body that reads or redefines a property chosen by a run-time key
+//! ([`note_runtime_key`]), or that reads the values under the own-key list of
+//! an object that may be a proxy ([`note_listed_values`]): either can reach a
+//! builtin by a name no body mentions. The registry match above is by key
+//! text alone, so a builtin with such a use that shares a common name (`get`,
+//! `set`, `defineProperty`, ...) is kept whenever any kept body looks that
+//! name up; its use counts only when the program can call it with a key of
+//! its choosing ([`unnamed`]), and without a way to reach `%Reflect%` a
+//! `Reflect` body is a stub that records no use at all (DESIGN.md §6.11).
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -27,15 +39,19 @@ use std::collections::HashSet;
 use wasm_encoder::{Encode, Function, Instruction};
 use wasmparser::{BinaryReader, FunctionBody, Operator};
 
-use super::realm::{self, Builtin, Intrinsic, Key, Value};
-use super::roots::classify_is_numeric;
+use super::realm::{self, Builtin, Entry, Intrinsic, Key, Value};
+use super::roots::{classify_is_numeric, never_string};
 use super::{Helpers, IMPORT_FUNC_COUNT, IrNode, StrOffsets};
+use crate::ir::KEY_SECOND;
 
 /// What the emission of one body (or one family of bodies) used.
 #[derive(Debug, Default, Clone)]
 pub(super) struct Uses {
     /// Offsets of the static strings looked up.
     strings: HashSet<i32>,
+    /// The subset of `strings` not looked up as the callee of a call whose
+    /// key argument is a constant ([`constant_key_callee`]).
+    names: HashSet<i32>,
     /// Builtins named by method block, table slot or function index.
     builtins: Vec<Builtin>,
     /// Intrinsics named by address.
@@ -51,12 +67,17 @@ thread_local! {
     static USES: RefCell<Uses> = RefCell::default();
     /// The nesting depth of [`quiet`].
     static QUIET: Cell<u32> = const { Cell::new(0) };
+    /// The nesting depth of [`constant_key_callee`].
+    static CALLEE: Cell<u32> = const { Cell::new(0) };
 }
 
 /// Record a lookup of the static string at `offset`.
 pub(super) fn note_string(offset: i32) {
     USES.with_borrow_mut(|uses| {
         uses.strings.insert(offset);
+        if CALLEE.get() == 0 {
+            uses.names.insert(offset);
+        }
     });
 }
 
@@ -73,7 +94,7 @@ pub(super) fn note_intrinsic(intrinsic: Intrinsic) {
 /// Record the conversion of the run-time value `key` to a property key,
 /// unless inside [`quiet`].
 pub(super) fn note_key(key: &IrNode) {
-    if QUIET.get() == 0 && !matches!(key, IrNode::Str(_)) && !classify_is_numeric(key) {
+    if QUIET.get() == 0 && !constant_key(key) {
         USES.with_borrow_mut(|uses| uses.dynamic_key = true);
     }
 }
@@ -84,6 +105,45 @@ pub(super) fn note_key(key: &IrNode) {
 /// `JSON.stringify`.
 pub(super) fn note_runtime_key() {
     USES.with_borrow_mut(|uses| uses.runtime_key = true);
+}
+
+/// Record that the body being emitted reads, with `[[Get]]`, the value under
+/// each key of the own-key list of an object, and hands it to user code
+/// (`Object.values` / `entries`, `Object.assign`, `CopyDataProperties`, a
+/// `JSON.parse` reviver walk). An ordinary object lists only its enumerable
+/// keys and no builtin is enumerable, but a proxy's `ownKeys` and
+/// `getOwnPropertyDescriptor` traps can list any key of its target as
+/// enumerable, whose value the `[[Get]]` then forwards: a use only while the
+/// program can hold a proxy (DESIGN.md §6.11).
+pub(super) fn note_listed_values(helpers: Helpers<'_>) {
+    if helpers.proxies() {
+        note_runtime_key();
+    }
+}
+
+/// Whether `node`, as a property key, is a constant [`note_key`] does not
+/// record.
+pub(super) fn constant_key(node: &IrNode) -> bool {
+    matches!(node, IrNode::Str(_)) || classify_is_numeric(node) || never_string(node)
+}
+
+/// Whether `o.method(args)` is a constant-key call: `method` is one of
+/// [`KEY_SECOND`] and the key argument `args[1]` is a [`constant_key`].
+pub(super) fn constant_key_call(method: &(impl PartialEq<str> + ?Sized), args: &[IrNode]) -> bool {
+    KEY_SECOND.iter().any(|m| method.eq(*m)) && args.get(1).is_some_and(constant_key)
+}
+
+/// Run `emit`, the lookup of the callee `o.m` of a call `o.m(a, key, ..)`
+/// that is a [`constant_key_call`] (an [`IrNode::MethodCallUser`], or the
+/// [`IrNode::ProtoGuard`] / [`IrNode::ProtoMethod`] of a `get` call, which
+/// lowers as a `Map.prototype.get` fast path): the strings it looks up keep
+/// their realm entries but do not name them for [`unnamed`]
+/// (`Reflect.get(o, 'x')` shakes like `o.x`).
+pub(super) fn constant_key_callee<T>(emit: impl FnOnce() -> T) -> T {
+    CALLEE.set(CALLEE.get() + 1);
+    let value = emit();
+    CALLEE.set(CALLEE.get() - 1);
+    value
 }
 
 /// Run `emit`, whose keys are locals holding a key already recorded.
@@ -203,6 +263,64 @@ impl Shaker<'_> {
     }
 }
 
+/// The body slots of the builtins whose run-time-key uses do not count: a
+/// builtin installed in the realm under a string key (not a callable
+/// intrinsic) that no kept body references (by method block, table slot or
+/// call) and whose keys the program's own code (`main` / user bodies) never
+/// looks up, except as the callee of a constant-key call
+/// ([`constant_key_callee`]). Such a builtin is kept only because a kept
+/// runtime body looks up a property of that common name (a proxy trap name,
+/// the `Map` constructor's `"set"`, a descriptor field) on an object of its
+/// own; it runs only if that object is its home object handed over by the
+/// program (`new Proxy(t, Reflect)`), and then with keys the runtime body
+/// chose: the program's own (already recorded) keys, or the keys of an
+/// own-key list, whose values reach user code only through a body that
+/// records [`note_listed_values`] (DESIGN.md §4.2, §6.11).
+fn unnamed(
+    uses: &[Uses],
+    kept: &[bool],
+    user_count: usize,
+    helpers: Helpers<'_>,
+    strings: &StrOffsets,
+) -> Vec<usize> {
+    let registry = realm::registry();
+    let own = &uses[..uses.len().min(user_count + 1)];
+    let referenced: Vec<Builtin> = uses
+        .iter()
+        .zip(kept)
+        .filter(|(_, kept)| **kept)
+        .flat_map(|(uses, _)| uses.builtins.iter().copied())
+        .collect();
+    Builtin::ALL
+        .into_iter()
+        .filter(|builtin| {
+            !referenced.contains(builtin)
+                && !realm::intrinsics().any(|intrinsic| intrinsic.call() == Some(*builtin))
+        })
+        .filter(|builtin| {
+            let keys: Vec<&str> = registry
+                .iter()
+                .filter_map(|entry| match entry.key {
+                    Key::Str(key) if entry.value == Value::Method(*builtin) => Some(key),
+                    _ => None,
+                })
+                .collect();
+            !keys.is_empty()
+                && !keys.iter().any(|key| {
+                    strings
+                        .peek(key)
+                        .is_some_and(|offset| own.iter().any(|uses| uses.names.contains(&offset)))
+                })
+        })
+        .filter_map(|builtin| {
+            helpers
+                .builtin_index(builtin)
+                .checked_sub(IMPORT_FUNC_COUNT)
+                .map(|slot| slot as usize)
+        })
+        .collect()
+}
+
 /// Replace the body of every unreachable runtime function in `bodies` by a
 /// stub. `bodies[0]` is `main`, followed by the `user_count` user functions and
 /// the helpers in function-index order; `uses[i]` is what `bodies[i]` used.
@@ -221,6 +339,9 @@ pub(super) fn shake(
         return;
     }
     let registry = realm::registry();
+    // Without binary data no binary realm entry or builtin is a root.
+    let binary = helpers.has_binary();
+    let live = |entry: &Entry| binary || !entry.is_binary();
     let mut shaker = Shaker {
         bodies,
         uses,
@@ -243,12 +364,15 @@ pub(super) fn shake(
             .iter()
             .any(|entry| matches!(entry.key, Key::Str(_)) && entry.value == Value::Method(builtin))
             || realm::intrinsics().any(|intrinsic| intrinsic.call() == Some(builtin));
-        if !named {
+        if !named && (binary || !builtin.is_binary()) {
             shaker.keep_builtin(builtin);
         }
     }
     for entry in &registry {
-        if matches!(entry.key, Key::Symbol(_)) || matches!(entry.value, Value::Accessor { .. }) {
+        if live(entry)
+            && (matches!(entry.key, Key::Symbol(_))
+                || matches!(entry.value, Value::Accessor { .. }))
+        {
             shaker.obtain_value(entry.value);
         }
     }
@@ -257,9 +381,10 @@ pub(super) fn shake(
         shaker.drain();
         for entry in &registry {
             let Key::Str(key) = entry.key else { continue };
-            if strings
-                .peek(key)
-                .is_some_and(|offset| shaker.strings.contains(&offset))
+            if live(entry)
+                && strings
+                    .peek(key)
+                    .is_some_and(|offset| shaker.strings.contains(&offset))
             {
                 shaker.obtain_value(entry.value);
             }
@@ -269,10 +394,12 @@ pub(super) fn shake(
         }
     }
     let kept = shaker.kept;
+    let unnamed = unnamed(uses, &kept, user_count, helpers, strings);
     if kept
         .iter()
         .zip(uses)
-        .any(|(kept, uses)| *kept && uses.runtime_key)
+        .enumerate()
+        .any(|(slot, (kept, uses))| *kept && uses.runtime_key && !unnamed.contains(&slot))
     {
         return;
     }

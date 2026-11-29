@@ -25,7 +25,7 @@ macro_rules! wasm {
 /// `__gc_take_pages(k)` (failing that, one collection and a retry); the head
 /// page is coded [`abi::GC_PAGE_LARGE_HEAD`], its pre-header records `k` and
 /// links the span onto `$__gc_large`, and the block starts after the
-/// pre-header. When memory cannot supply the span (§5.8) `__alloc` throws
+/// pre-header. When memory cannot supply the span (design/runtime-memory.md §5.8) `__alloc` throws
 /// `%OutOfMemoryError%` and returns `0`, which every variable-size caller
 /// checks; `__alloc_fixed`, whose callers write the block unconditionally,
 /// takes the span from the out-of-memory reserve like a small request
@@ -344,7 +344,7 @@ const RESERVE_ELEMS: u32 =
 
 /// Emit `store = alloc(8 + 8 * cap)` as a [`TYPE_ELEMS`] block with its
 /// `cap` written, leaving the base in local `store`: `alloc` turns the pushed
-/// size into a base. A `0` base (out of memory, §5.8) runs `oom` instead,
+/// size into a base. A `0` base (out of memory, design/runtime-memory.md §5.8) runs `oom` instead,
 /// which must leave the function.
 fn emit_new_elems<S: Sink>(
     function: &mut S,
@@ -804,8 +804,9 @@ pub(super) fn emit_str_index(alloc_index: u32, leaves: &LeafSet) -> Function {
 ///
 /// When the array handle's capacity (the `cap` of its [`TYPE_ELEMS`] store, `0`
 /// with no store) is below `need`, it allocates a fresh store of
-/// `cap' = max(need, 4, 2 * cap)` slots, `memory.copy`s the `len` live slots
-/// into it, and repoints the handle's `elems`; the handle never moves. Locals
+/// `cap' = max(need, 4, 2 * cap)` slots, `memory.copy`s the `min(len, cap)`
+/// live slots into it (a `SPARSE` array's `len` may exceed its store), and
+/// repoints the handle's `elems`; the handle never moves. Locals
 /// 0/1 are the params; extra `i32` locals hold the old store, `cap`, and the
 /// new store.
 pub(super) fn emit_array_reserve(alloc_index: u32, leaves: &LeafSet) -> Function {
@@ -861,7 +862,7 @@ pub(super) fn emit_array_reserve(alloc_index: u32, leaves: &LeafSet) -> Function
         &[Instruction::Return],
     );
 
-    // if old: memory.copy(store + 8, old + 8, 8 * len).
+    // if old: memory.copy(store + 8, old + 8, 8 * min(len, old.cap)).
     function.instruction(&Instruction::LocalGet(old));
     function.instruction(&Instruction::If(BlockType::Empty));
     function.instruction(&Instruction::LocalGet(store));
@@ -872,6 +873,14 @@ pub(super) fn emit_array_reserve(alloc_index: u32, leaves: &LeafSet) -> Function
     function.instruction(&Instruction::I32Add);
     function.instruction(&Instruction::LocalGet(base));
     function.instruction(&Instruction::I32Load(mem32(ARRAY_LEN_OFFSET)));
+    function.instruction(&Instruction::LocalTee(cap));
+    function.instruction(&Instruction::LocalGet(old));
+    function.instruction(&Instruction::I32Load(mem32(ELEMS_CAP_OFFSET)));
+    function.instruction(&Instruction::LocalGet(cap));
+    function.instruction(&Instruction::LocalGet(old));
+    function.instruction(&Instruction::I32Load(mem32(ELEMS_CAP_OFFSET)));
+    function.instruction(&Instruction::I32LtU);
+    function.instruction(&Instruction::Select);
     function.instruction(&Instruction::I32Const(3));
     function.instruction(&Instruction::I32Shl);
     function.instruction(&Instruction::MemoryCopy {
@@ -1386,18 +1395,19 @@ pub(super) fn emit_json_str(
 /// helper.
 ///
 /// `SameValueZero`, the key comparison of the `__map_*` linear scans: two heap
-/// STRINGS compare by byte content (via `__str_eq` at `str_eq_index`), and
-/// everything else matches on `f64` equality OR identical raw bits. Two numbers
+/// STRINGS compare by byte content (via `__str_eq`), a `BigInt` by value (via
+/// `__bigint_eq`, `0` unless both are `BigInts`), and everything else matches on `f64` equality OR identical raw bits. Two numbers
 /// hence match when `f64`-equal (`+0` and `-0`) or both NaN — the number NaN is
 /// always the canonical bits (see [`emit_box_f64`]); a non-number's `f64` view
 /// is a NaN that never compares equal, so it falls to identity (different types
 /// differ in tag, distinct heap objects/arrays are reference-unequal). The string
 /// path is guarded by an `if` so `__str_eq` never runs on a non-pointer. The two
 /// `i64` params occupy locals 0/1; no extra locals.
-pub(super) fn emit_same_value_zero(str_eq_index: u32, leaves: &LeafSet) -> Function {
+pub(super) fn emit_same_value_zero(helpers: Helpers<'_>, leaves: &LeafSet) -> Function {
     let mut function = helper_builder(leaves, &[ROOT_JS, ROOT_JS], &[]);
     let (a, b) = (0, 1);
-    // both strings ? __str_eq : (f64_eq | identity bits).
+    // both strings ? __str_eq : either BigInt ? __bigint_eq
+    //   : (f64_eq | identity bits).
     emit_is_string(&mut function, a);
     emit_is_string(&mut function, b);
     function.instruction(&Instruction::I32And);
@@ -1406,8 +1416,17 @@ pub(super) fn emit_same_value_zero(str_eq_index: u32, leaves: &LeafSet) -> Funct
     function.instruction(&Instruction::I32WrapI64);
     function.instruction(&Instruction::LocalGet(b));
     function.instruction(&Instruction::I32WrapI64);
-    function.instruction(&Instruction::Call(str_eq_index));
+    function.instruction(&Instruction::Call(helpers.str_eq));
     function.instruction(&Instruction::Else);
+    // Without the `bigints` gate no BigInt exists (DESIGN.md §6.10.9).
+    if helpers.bigints() {
+        bigint::emit_is_bigint(&mut function, a);
+        function.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
+        function.instruction(&Instruction::LocalGet(a));
+        function.instruction(&Instruction::LocalGet(b));
+        function.instruction(&Instruction::Call(helpers.bigint(registry::Big::Eq)));
+        function.instruction(&Instruction::Else);
+    }
     function.instruction(&Instruction::LocalGet(a));
     function.instruction(&Instruction::F64ReinterpretI64);
     function.instruction(&Instruction::LocalGet(b));
@@ -1417,6 +1436,9 @@ pub(super) fn emit_same_value_zero(str_eq_index: u32, leaves: &LeafSet) -> Funct
     function.instruction(&Instruction::LocalGet(b));
     function.instruction(&Instruction::I64Eq);
     function.instruction(&Instruction::I32Or);
+    if helpers.bigints() {
+        function.instruction(&Instruction::End);
+    }
     function.instruction(&Instruction::End);
     function.instruction(&Instruction::End);
     finish_builder(function)
@@ -1528,9 +1550,24 @@ pub(super) fn emit_loose_eq(helpers: Helpers<'_>, leaves: &LeafSet) -> Function 
     // Fallback: an object against a non-nullish primitive compares its
     // `ToPrimitive` again; otherwise raw identity bits.
     emit_loose_eq_to_primitive(&mut function, helpers);
+    // A BigInt against a primitive (DESIGN.md §6.10.6), else identity.
+    // Without the `bigints` gate no BigInt exists (DESIGN.md §6.10.9).
+    if helpers.bigints() {
+        bigint::emit_is_bigint(&mut function, a);
+        bigint::emit_is_bigint(&mut function, b);
+        function.instruction(&Instruction::I32Or);
+        function.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
+        function.instruction(&Instruction::LocalGet(a));
+        function.instruction(&Instruction::LocalGet(b));
+        function.instruction(&Instruction::Call(helpers.bigint(registry::Big::LooseEq)));
+        function.instruction(&Instruction::Else);
+    }
     function.instruction(&Instruction::LocalGet(a));
     function.instruction(&Instruction::LocalGet(b));
     function.instruction(&Instruction::I64Eq);
+    if helpers.bigints() {
+        function.instruction(&Instruction::End);
+    }
     function.instruction(&Instruction::End);
     function.instruction(&Instruction::End);
     function.instruction(&Instruction::End);
@@ -1656,9 +1693,26 @@ pub(super) fn emit_map_hash(helpers: Helpers<'_>, leaves: &LeafSet) -> Function 
         If(BlockType::Result(ValType::I32)),
         LocalGet(key), I32WrapI64, Call(helpers.str_hash),
         Else,
+    );
+    // Equal BigInts (static or heap blocks) share a bucket; without the
+    // `bigints` gate no BigInt exists (DESIGN.md §6.10.9).
+    if helpers.bigints() {
+        bigint::emit_is_bigint(&mut f, key);
+        wasm!(f;
+            If(BlockType::Result(ValType::I32)),
+            LocalGet(key), I32WrapI64, Call(helpers.bigint(registry::Big::Hash)),
+            Else,
+        );
+    }
+    wasm!(f;
         LocalGet(key), F64ReinterpretI64, F64Const(0.0.into()), F64Eq,
         If(BlockType::Result(ValType::I64)), I64Const(0), Else, LocalGet(key), End,
         LocalTee(key), LocalGet(key), I64Const(32), I64ShrU, I64Xor, I32WrapI64,
+    );
+    if helpers.bigints() {
+        wasm!(f; End);
+    }
+    wasm!(f;
         End,
         I32Const(0x9E37_79B1_u32.cast_signed()), I32Mul, LocalTee(h),
         LocalGet(h), I32Const(15), I32ShrU, I32Xor,

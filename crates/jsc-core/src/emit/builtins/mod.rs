@@ -21,8 +21,12 @@ macro_rules! wasm {
 }
 
 mod array;
+mod array_buffer;
 mod async_iter;
+mod base64;
+mod bigint;
 mod ctor;
+mod data_view;
 mod date;
 mod date_parse;
 mod error;
@@ -38,12 +42,16 @@ mod number;
 mod object;
 mod object_static;
 mod promise;
+mod proxy;
+mod reflect;
 mod string;
 mod symbol;
+mod typed_array;
+mod typed_array_methods;
 mod weak;
 
-use crate::emit::realm::{ArrayCopyOp, DateBodyOp, DateSetOp};
-pub(super) use array::emit_array_search;
+use crate::emit::realm::{ArrayCopyOp, DateBodyOp, DateSetOp, TypedArrayOp};
+pub(super) use array::{CallArg, call_spilling, emit_array_search};
 pub(super) use async_iter::{
     emit_async_iterator_complete, emit_async_iterator_next, emit_async_iterator_return,
     emit_iterator_result_check, emit_open_async_iterator,
@@ -55,6 +63,7 @@ pub(super) use iter::{
 pub(super) use json::{emit_json_indent, emit_json_rep, emit_json_revive};
 pub(super) use namespace::fragment;
 use number::NumberFormat;
+pub(super) use object_static::emit_with_array_length;
 pub(super) use promise::emit_promise_self_error;
 pub(super) use string::{MAX_STRING_LENGTH, emit_is_whitespace, inline_str_cmp};
 
@@ -88,8 +97,9 @@ fn arg_at(function: &mut FnBuilder<'_>, frame: Frame, i: u32, spread: u32, out: 
 }
 
 /// The IR fragments the hand-written bodies emit with `K = k`, for the
-/// static-string scan.
-pub(super) fn fragments(k: u32) -> Vec<IrNode> {
+/// static-string scan; the binary-data ones only when `binary` (otherwise
+/// their bodies are stubs, [`gated_off`]).
+pub(super) fn fragments(k: u32, binary: bool) -> Vec<IrNode> {
     let mut nodes = array::fragments(k);
     nodes.extend(function::fragments(k));
     nodes.extend(map_set::fragments(k));
@@ -101,6 +111,10 @@ pub(super) fn fragments(k: u32) -> Vec<IrNode> {
     nodes.extend(iter::fragments(k));
     nodes.extend(async_iter::fragments(k));
     nodes.extend(iterator::fragments());
+    if binary {
+        nodes.extend(array_buffer::fragments(k));
+        nodes.extend(typed_array::fragments(k));
+    }
     nodes
 }
 
@@ -305,8 +319,22 @@ fn declare_error_scratch(b: &mut FnBuilder<'_>) {
     b.locals(2, Raw(ValType::I64)); // +24, +25
 }
 
-/// Every static string the builtin bodies reference. Interned in every program.
-pub(super) fn strings() -> impl Iterator<Item = &'static str> {
+/// Every static string the builtin bodies reference. Interned in every
+/// program, except that the binary-data families' strings are interned only
+/// when `binary` (DESIGN.md §4.2), and the `BigInt` builtins' only when
+/// `bigints` (DESIGN.md §6.10.9): their bodies are otherwise stubs
+/// ([`gated_off`]) that look up none.
+pub(super) fn strings(binary: bool, bigints: bool) -> impl Iterator<Item = &'static str> {
+    let binary_families = binary
+        .then(|| {
+            array_buffer::strings()
+                .chain(typed_array::strings())
+                .chain(typed_array_methods::strings())
+                .chain(data_view::strings())
+        })
+        .into_iter()
+        .flatten();
+    let base64 = binary.then(base64::strings).into_iter().flatten();
     object::STRINGS
         .into_iter()
         .chain(object_static::strings())
@@ -327,7 +355,21 @@ pub(super) fn strings() -> impl Iterator<Item = &'static str> {
         .chain(iter::strings())
         .chain(async_iter::strings())
         .chain(iterator::STRINGS)
+        .chain(binary_families)
+        .chain(proxy_strings())
+        .chain(bigints.then_some(bigint::STRINGS).into_iter().flatten())
+        .chain(base64)
         .chain([TYPE_ERROR_STACK_PREFIX])
+}
+
+/// The static strings only the `Proxy` builtins (with `proxies` open) and the
+/// `Reflect` functions (with `reflect` open) look up: a gated-off body is an
+/// `unreachable` stub that looks up none ([`gated_off`]), so a program that
+/// cannot reach the family does not carry them.
+pub(super) fn gated_strings(proxies: bool, reflect: bool) -> impl Iterator<Item = &'static str> {
+    let proxy = proxies.then(proxy::strings).into_iter().flatten();
+    let reflect = reflect.then(reflect::strings).into_iter().flatten();
+    proxy.chain(reflect)
 }
 
 /// Emit the body of `builtin`.
@@ -337,10 +379,33 @@ pub(super) fn emit_builtin(
     helpers: Helpers<'_>,
     leaves: &LeafSet,
 ) -> Function {
+    if gated_off(builtin, helpers) {
+        let mut stub = Function::new([]);
+        stub.instruction(&Instruction::Unreachable);
+        stub.instruction(&Instruction::End);
+        return stub;
+    }
     let (mut f, frame) = Frame::begin(helpers, leaves);
     emit_builtin_body(builtin, &mut f, frame, strings, helpers);
     wasm!(f; End);
     finish_builder(f)
+}
+
+/// Whether `builtin` belongs to a family the program cannot reach (DESIGN.md
+/// §6.11, §4.2): a `Proxy` builtin while no proxy can exist, a `Reflect`
+/// function while `%Reflect%` cannot be held, a binary-data builtin
+/// ([`Builtin::is_binary`]) while binary data cannot be reached, a `BigInt`
+/// builtin ([`Builtin::is_bigint`]) while the `bigints` gate is closed
+/// (DESIGN.md §6.10.9). Its body is then an `unreachable` stub
+/// that records no shake uses, so a name-only registry match (`"get"`,
+/// `"set"`, `"apply"`, ...) keeps nothing behind it.
+fn gated_off(builtin: Builtin, helpers: Helpers<'_>) -> bool {
+    match builtin {
+        Builtin::Proxy(_) => !helpers.proxies(),
+        Builtin::Reflect(_) => !helpers.reflect(),
+        _ if builtin.is_bigint() => !helpers.bigints(),
+        _ => builtin.is_binary() && !helpers.has_binary(),
+    }
 }
 
 /// Emit the instructions of `builtin` into `f`, its frame's builder.
@@ -352,9 +417,6 @@ fn emit_builtin_body(
     helpers: Helpers<'_>,
 ) {
     match builtin {
-        Builtin::WeakOp { .. } | Builtin::WeakCell(_) => {
-            weak::emit(builtin, f, frame, strings, helpers);
-        }
         Builtin::FunctionPrototype => wasm!(f; I64Const(UNDEFINED_BITS)),
         Builtin::HasOwnProperty => object::emit_has_own_property(f, frame, strings, helpers),
         Builtin::ObjectToString => object::emit_to_string(f, frame, strings, helpers),
@@ -439,17 +501,48 @@ fn emit_builtin_body(
         | Builtin::AsyncGeneratorStep
         | Builtin::AsyncGeneratorReaction(_)
         | Builtin::Species(_)
+        | Builtin::WeakOp { .. }
+        | Builtin::WeakCell(_)
         | Builtin::DateBody(_) => emit_object_family(builtin, f, frame, strings, helpers),
         Builtin::JsonStringify => json::emit_stringify(f, frame, strings, helpers),
         Builtin::JsonParse => json::emit_parse(f, frame, strings, helpers),
         Builtin::IsNaN | Builtin::IsFinite => emit_global(builtin, f, frame, helpers),
-        Builtin::Symbol(op) => symbol::emit(op, f, frame, strings, helpers),
+        Builtin::Symbol(_) | Builtin::BigInt(_) => emit_prim(builtin, f, frame, strings, helpers),
         Builtin::Math(_)
         | Builtin::ConsoleLog
         | Builtin::Ctor(_)
         | Builtin::ObjectStatic(_)
         | Builtin::IsArray
         | Builtin::DateNow => emit_fragment(builtin, f, frame, strings, helpers),
+        // `WeakOp`, `WeakCell`, `ArrayBuffer`, `DataView`, `TypedArray`, `Proxy`,
+        // `Reflect`, `Base64`.
+        _ => emit_handle_family(builtin, f, frame, strings, helpers),
+    }
+}
+
+/// Emit the body of a weak-collection ([`weak::emit`]), `ArrayBuffer`
+/// ([`array_buffer::emit`]), `DataView` ([`data_view::emit`]), typed-array
+/// ([`typed_array::emit`]) or `Proxy` ([`proxy::emit`]) builtin into `f`
+/// (the families with a type byte of their own), or a `Reflect` function
+/// ([`reflect::emit`]).
+fn emit_handle_family(
+    builtin: Builtin,
+    f: &mut FnBuilder<'_>,
+    frame: Frame,
+    strings: &StrOffsets,
+    helpers: Helpers<'_>,
+) {
+    match builtin {
+        Builtin::ArrayBuffer(_) => array_buffer::emit(builtin, f, frame, strings, helpers),
+        Builtin::DataView(_) => data_view::emit(builtin, f, frame, strings, helpers),
+        Builtin::TypedArray(op) if TypedArrayOp::METHODS.contains(&op) => {
+            typed_array_methods::emit(op, f, frame, strings, helpers);
+        }
+        Builtin::TypedArray(_) => typed_array::emit(builtin, f, frame, strings, helpers),
+        Builtin::Proxy(op) => proxy::emit(op, f, frame, strings, helpers),
+        Builtin::Reflect(op) => reflect::emit(op, f, frame, strings, helpers),
+        Builtin::Base64(op) => base64::emit(op, f, frame, strings, helpers),
+        _ => weak::emit(builtin, f, frame, strings, helpers),
     }
 }
 
@@ -464,7 +557,9 @@ fn emit_global(builtin: Builtin, f: &mut FnBuilder<'_>, frame: Frame, helpers: H
 
 /// Emit the IR [`fragment`] body of `builtin` into `f`; the weak
 /// constructors (`WeakMap`, `WeakSet`, `WeakRef`, `FinalizationRegistry`)
-/// go to [`weak::emit`] instead.
+/// go to [`weak::emit`] instead, `ArrayBuffer` to [`array_buffer::emit`],
+/// `DataView` to [`data_view::emit`], the concrete typed-array constructors
+/// to [`typed_array::emit`] and `BigInt` to [`bigint::emit_ctor`].
 fn emit_fragment(
     builtin: Builtin,
     f: &mut FnBuilder<'_>,
@@ -476,8 +571,41 @@ fn emit_fragment(
         weak::emit(builtin, f, frame, strings, helpers);
         return;
     }
+    if builtin == Builtin::Ctor(BuiltinCtor::ArrayBuffer) {
+        array_buffer::emit(builtin, f, frame, strings, helpers);
+        return;
+    }
+    if builtin == Builtin::Ctor(BuiltinCtor::DataView) {
+        data_view::emit(builtin, f, frame, strings, helpers);
+        return;
+    }
+    if let Builtin::Ctor(BuiltinCtor::Typed(_)) = builtin {
+        typed_array::emit(builtin, f, frame, strings, helpers);
+        return;
+    }
+    if builtin == Builtin::Ctor(BuiltinCtor::BigInt) {
+        bigint::emit_ctor(f, frame, strings, helpers);
+        return;
+    }
     let body = fragment(builtin, frame.k).unwrap_or(IrNode::Undefined);
     emit_node(&body, f, frame.scratch(), strings, helpers);
+}
+
+/// Emit the body of a `Symbol` or `BigInt` static or prototype builtin into
+/// `f` (the variants [`emit_builtin`] routes here).
+fn emit_prim(
+    builtin: Builtin,
+    f: &mut FnBuilder<'_>,
+    frame: Frame,
+    strings: &StrOffsets,
+    helpers: Helpers<'_>,
+) {
+    match builtin {
+        Builtin::Symbol(op) => symbol::emit(op, f, frame, strings, helpers),
+        Builtin::BigInt(op) => bigint::emit(op, f, frame, strings, helpers),
+        // Only the variants `emit_builtin` routes here reach this match.
+        _ => {}
+    }
 }
 
 /// Emit the body of a `String` static or `%String.prototype%` method into `f`
@@ -516,6 +644,9 @@ fn emit_object_family(
     helpers: Helpers<'_>,
 ) {
     match builtin {
+        Builtin::WeakOp { .. } | Builtin::WeakCell(_) => {
+            weak::emit(builtin, f, frame, strings, helpers);
+        }
         Builtin::PropertyIsEnumerable => {
             object::emit_property_is_enumerable(f, frame, strings, helpers);
         }
@@ -779,6 +910,17 @@ pub(super) fn emit_to_object(
         intrinsic_bits(SYMBOL_PROTOTYPE, helpers),
     );
     wasm!(f; Else);
+    // Without the `bigints` gate no BigInt exists (DESIGN.md §6.10.9).
+    if helpers.bigints() {
+        bigint::emit_is_bigint(&mut f, v);
+        wasm!(f; If(BlockType::Empty));
+        wrap(
+            &mut f,
+            abi::CLASS_BIGINT,
+            intrinsic_bits(Intrinsic::BigIntPrototype, helpers),
+        );
+        wasm!(f; Else);
+    }
     emit_is_number(&mut f, v);
     wasm!(f; If(BlockType::Empty));
     wrap(&mut f, abi::CLASS_NUMBER, ctor_proto(BuiltinCtor::Number));
@@ -788,6 +930,9 @@ pub(super) fn emit_to_object(
         I32Eqz, If(BlockType::Empty), LocalGet(v), Return, End,
     );
     wrap(&mut f, abi::CLASS_BOOLEAN, ctor_proto(BuiltinCtor::Boolean));
+    if helpers.bigints() {
+        wasm!(f; End);
+    }
     wasm!(f;
         End, End, End,
     );

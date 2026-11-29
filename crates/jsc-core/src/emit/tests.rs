@@ -1299,19 +1299,22 @@ fn compile(src: &str) -> Vec<u8> {
 #[test]
 fn dirty_bits_are_set_only_when_tested() {
     // Intrinsics-sealed with inline namespaces: no guard, so `__set`,
-    // `__super_set`, `__define`, `__delete`, `__define_own`,
+    // `__super_set`, `__set_bool`, `__define`, `__delete`, `__define_own`,
     // `__set_integrity` and `__set_proto` never touch the bits.
     assert_eq!(
         dirty_bit_sets(&compile("let a = []; a.push(Math.max(1, 2))")),
         0
     );
     // A push guard (not intrinsics-sealed) or a watched-namespace guard (an
-    // escaping `Math`) makes the seven helpers set the bits.
+    // escaping `Math`) makes the eight helpers set the bits (`__set_bool`
+    // overwrites a receiver's own data property in place, as `__super_set`
+    // does: `Reflect.set` and a trap-less proxy `[[Set]]` can reach a
+    // watched intrinsic).
     assert_eq!(
         dirty_bit_sets(&compile("Object.prototype.x = 1; let a = []; a.push(1)")),
-        7
+        8
     );
-    assert_eq!(dirty_bit_sets(&compile("let m = Math; Math.max(1, 2)")), 7);
+    assert_eq!(dirty_bit_sets(&compile("let m = Math; Math.max(1, 2)")), 8);
     // An unwatched namespace guard compares the member instead.
     assert_eq!(
         dirty_bit_sets(&compile("let o = Object; Object.keys({})")),
@@ -1450,6 +1453,111 @@ fn builtin_bodies_validate() {
 }
 
 #[test]
+fn array_buffer_bodies_validate() {
+    // A program naming `ArrayBuffer` carries the binary-data collector and
+    // renderer arms (DESIGN.md §6.3); every body must stay valid wasm.
+    validate(&compile(
+        "const b = new ArrayBuffer(8, { maxByteLength: 16 });
+        b.resize(12);
+        const c = b.slice(1, -1), d = b.transfer(4), e = d.transferToFixedLength();
+        console.log(ArrayBuffer.isView(b), b.detached, c.byteLength, d.maxByteLength,
+            e.resizable, b, c, ArrayBuffer[Symbol.species] === ArrayBuffer)",
+    ));
+}
+
+#[test]
+fn typed_array_bodies_validate() {
+    // A program naming a typed-array constructor carries the §6.3 hooks in
+    // the property helpers, the inline `ta[k]` arms, the iterator arm and
+    // the collector and renderer arms; every body must stay valid wasm.
+    validate(&compile(
+        "const b = new ArrayBuffer(8, { maxByteLength: 16 });
+        const t = new Int16Array(b), u = new Uint8Array([1, 2, 300]), f = Float32Array.of(1.5, NaN);
+        const k = 1, s = '1.5';
+        t[k] = 7; u[s] = 2; t[0] = u[k] + t[k];
+        Object.defineProperty(u, '0', { value: 9 });
+        console.log(t.length, t.byteLength, t.byteOffset, t.buffer === b, u, [...f], 0 in u,
+            Object.keys(u), Object.getOwnPropertyDescriptor(u, 1), delete u.x,
+            Uint8ClampedArray.from({ length: 2, 0: 300 }, (v) => v), Object.isFrozen(u),
+            Object.prototype.toString.call(f), new Float64Array(t), [...u.entries()]);
+        for (const i in u) console.log(i);",
+    ));
+}
+
+#[test]
+fn typed_array_method_bodies_validate() {
+    // The `%TypedArray.prototype%` methods of stage T3b (DESIGN.md §7.9),
+    // under a small and a large arity `K` (arguments past `K` take the
+    // spread path); every body must stay valid wasm.
+    let methods = "const t = new Int16Array([3, 1, 2]), u = new Float64Array(4);
+        const cb = (v, i) => v > i;
+        console.log(t.at(-1), t.copyWithin(0, 1), t.every(cb), t.fill(1, 1), t.filter(cb),
+            t.find(cb), t.findIndex(cb), t.findLast(cb), t.findLastIndex(cb), t.forEach(cb),
+            t.includes(2, 1), t.indexOf(2), t.join('-'), t.lastIndexOf(1, -1), t.map((v) => v * 2),
+            t.reduce((a, v) => a + v), t.reduceRight((a, v) => a + v, 0), t.reverse(),
+            u.set(t, 1), u.set([1, 2]), t.slice(1), t.some(cb), t.sort(), u.sort((a, b) => b - a),
+            t.subarray(1, 2), t.toLocaleString(), t.toReversed(), t.toSorted(), t.with(0, 9),
+            t.toString === Array.prototype.toString, String(t));";
+    validate(&compile(methods));
+    validate(&compile(&format!(
+        "function wide(a, b, c, d, e, f) {{ return a; }}\nwide();\n{methods}"
+    )));
+}
+
+#[test]
+fn data_view_bodies_validate() {
+    // A program naming `DataView` carries the binary-data collector and
+    // renderer arms and the `DataView` helpers (DESIGN.md §6.2); every body
+    // must stay valid wasm.
+    validate(&compile(
+        "const b = new ArrayBuffer(8, { maxByteLength: 16 });
+        const v = new DataView(b, 1), w = new DataView(b, 0, 8);
+        v.setInt8(0, -1); v.setUint8(1, 2); v.setInt16(0, -2, true); v.setUint16(2, 3);
+        v.setInt32(0, -4); v.setUint32(1, 5, true); v.setFloat32(0, 1.5); w.setFloat64(0, NaN);
+        console.log(v.getInt8(0), v.getUint8(1), v.getInt16(0, true), v.getUint16(2),
+            v.getInt32(0), v.getUint32(1, true), v.getFloat32(0), w.getFloat64(0, true),
+            v.buffer === b, v.byteLength, v.byteOffset, v, w, ArrayBuffer.isView(v))",
+    ));
+}
+
+#[test]
+fn bigint_typed_array_bodies_validate() {
+    // The `BigInt` kinds (DESIGN.md §6.2, stage T5b): the element arms of
+    // `__raw_load` / `__raw_store` and `TypedArraySetElement`'s `ToBigInt`,
+    // the content-type checks, the methods' `BigInt` comparisons and the
+    // `DataView` `BigInt` accessors; every body must stay valid wasm.
+    validate(&compile(
+        "const t = new BigInt64Array([1n, -2n]), u = BigUint64Array.of(3n), k = 1;
+        t[k] = 5n; t[0] = t[k] + 1n; u.fill(2n ** 64n + 1n);
+        const v = new DataView(new ArrayBuffer(16));
+        v.setBigInt64(0, -1n); v.setBigUint64(8, 2n, true);
+        console.log(t, u, t.includes(5n), t.indexOf(5n), t.lastIndexOf(6n), t.sort(), t.toSorted(),
+            t.with(0, 7n), t.map((x) => x * 2n), t.filter((x) => x > 0n), t.slice(1), t.join(),
+            new BigInt64Array(u), BigInt64Array.from([1n]), v.getBigInt64(0), v.getBigUint64(8, true));
+        try { new BigInt64Array(new Int8Array(1)); } catch (e) { console.log(e.message); }",
+    ));
+}
+
+#[test]
+fn bigint_element_pending_checks_validate() {
+    // Every `BigInt` element reader checks the pending flag after the
+    // allocating read (DESIGN.md §6.2): the inline `ta[k]` and
+    // `Object.values` / `entries` sites, `__own_keys`, `__own_desc` /
+    // `__own_prop`, the iterator step, the constructor's typed-array
+    // overload, the methods' element reads and cross-kind copies, and the
+    // renderer's allocation-free digits; every body must stay valid wasm.
+    validate(&compile(
+        "const t = new BigInt64Array([1n, -2n]), u = new BigUint64Array(2), k = 0;
+        u.set(t); t.set(u, 0); new BigUint64Array(t.buffer, 0, 1).set(t.subarray(1));
+        const w = new BigUint64Array(t);
+        console.log(t[k], t['1'], Object.values(t), Object.entries(u), Object.getOwnPropertyDescriptor(t, 0),
+            Object.getOwnPropertyDescriptors(u), [...t], t.at(-1), t.reverse(), t.reduce((a, b) => a + b),
+            t.toReversed(), t.find((x) => x < 0n), w, u.slice(0, 1), t.toLocaleString());
+        for (const x of u) console.log(x);",
+    ));
+}
+
+#[test]
 fn computed_and_numeric_pattern_keys_validate() {
     // Pattern keys converted into locals, in statement and expression
     // position, a generator, a rest exclusion list, and numeric class keys.
@@ -1524,6 +1632,7 @@ fn empty_program_helpers<R>(check: impl FnOnce(super::Helpers<'_>, &[u8]) -> R) 
 /// safepoints; the Map probes and the renderer's pure lookups are not.
 #[test]
 fn leaf_set_matches_the_call_graph() {
+    use super::registry::Big;
     empty_program_helpers(|helpers, _| {
         let leaves = super::roots::leaf_set(helpers);
         for helper in [helpers.prop_find, helpers.private_find(), helpers.alloc] {
@@ -1543,8 +1652,40 @@ fn leaf_set_matches_the_call_graph() {
             helpers.heap_object(),
             helpers.str_of(),
             helpers.fn_name(),
+            helpers.same_value_zero,
+            helpers.map_hash(),
         ] {
             assert!(leaves.is_leaf(helper), "function {helper} must be a leaf");
+        }
+        // The BigInt kernels that never allocate (DESIGN.md §6.10.4).
+        for helper in [
+            Big::Trim,
+            Big::Eq,
+            Big::CmpMag,
+            Big::Cmp,
+            Big::CmpNum,
+            Big::Hash,
+            Big::ToF64,
+            Big::ToI64,
+        ] {
+            assert!(
+                leaves.is_leaf(helpers.bigint(helper)),
+                "{helper:?} must be a leaf"
+            );
+        }
+        for helper in [
+            Big::New,
+            Big::ToString,
+            Big::FromString,
+            Big::FromF64,
+            Big::NumberValue,
+            Big::AsN,
+            Big::FromI64,
+        ] {
+            assert!(
+                !leaves.is_leaf(helpers.bigint(helper)),
+                "{helper:?} must be a safepoint"
+            );
         }
     });
 }
@@ -1885,5 +2026,299 @@ fn ir_calls_past_k_pass_every_argument() {
     ];
     for (src, pick) in cases {
         assert_eq!(run_widened(&src, pick), "33", "{src}");
+    }
+}
+
+/// Whether each defined function of the shaken module of `src` is an
+/// `unreachable` stub, with the `BigInt` gate and the helper indices.
+fn shaken_stubs<R>(src: &str, check: impl FnOnce(bool, super::Helpers<'_>, &[bool]) -> R) -> R {
+    use wasmparser::{Operator, Parser, Payload};
+    let program = lower_js(src);
+    let (_, strings_end) = collect_strings(&program);
+    let layout = super::FnLayout {
+        info: strings_end,
+        blocks: strings_end,
+        realm: strings_end,
+        unicode: strings_end,
+    };
+    let unwind = std::cell::RefCell::new(super::Unwind::default());
+    let (.., helpers, _) =
+        super::sections::build_type_and_function_sections(&program, &unwind, layout);
+    let bytes = super::emit(
+        &program,
+        CompileOptions {
+            print_completion: true,
+            gc_stress: 0,
+            no_stack_guard: false,
+            full_runtime: false,
+        },
+    );
+    validate(&bytes);
+    let stubs: Vec<bool> = Parser::new(0)
+        .parse_all(&bytes)
+        .filter_map(|payload| match payload.expect("valid module") {
+            Payload::CodeSectionEntry(body) => Some(body),
+            _ => None,
+        })
+        .map(|body| {
+            let ops: Vec<Operator<'_>> = body
+                .get_operators_reader()
+                .expect("operators")
+                .into_iter()
+                .collect::<Result<_, _>>()
+                .expect("operator");
+            matches!(ops.as_slice(), [Operator::Unreachable, Operator::End])
+        })
+        .collect();
+    check(
+        super::sections::program_has_bigint(&program),
+        helpers,
+        &stubs,
+    )
+}
+
+/// The primitive-store arm (`ToObject(base).[[Set]]` through `__set_bool`)
+/// is emitted only at a user store whose base may be a primitive: hello
+/// world and a base class constructor's `this.v = v` (its `this` is the
+/// allocated instance) leave `__set_bool` a stub; a store on a parameter
+/// keeps it.
+#[test]
+fn primitive_store_arm_keeps_set_bool_only_for_user_stores() {
+    let class = "class P { constructor(v) { this.v = v } }\nconsole.log(new P(1).v)";
+    let class_store = "class P { constructor(v) { this.v = v } }\n\
+        function f(o) { o.w = 2 }\nconst p = new P(1); f(p); console.log(p.v, p.w)";
+    let cases = [
+        ("console.log('hi')", true),
+        (class, true),
+        ("function f(o) { o.x = 1 } f({}); console.log('hi')", false),
+        (class_store, false),
+    ];
+    for (src, stubbed) in cases {
+        shaken_stubs(src, |_, helpers, stubs| {
+            let index = (helpers.set_bool() - super::IMPORT_FUNC_COUNT) as usize;
+            assert_eq!(stubs[index], stubbed, "`__set_bool` stubbed in `{src}`");
+        });
+    }
+}
+
+/// The `BigInt` kernels only the numeric operators, `ToNumeric` and
+/// `Number(x)` reference (DESIGN.md §6.10.9).
+const OPERATOR_KERNELS: [super::registry::Big; 5] = [
+    super::registry::Big::NumericOp,
+    super::registry::Big::NumericUnary,
+    super::registry::Big::AddSmall,
+    super::registry::Big::ToNumeric,
+    super::registry::Big::NumberValue,
+];
+
+/// Every gated operator site in a program that can produce no `BigInt`.
+const NUMBER_ONLY_ARITHMETIC: &str = "let a = 1, b = '2'; const o = { n: 1 }; let c = 3;
+    (() => c++)(); o.n++; --o['n']; o.n **= 2; a = -a; a = ~a; a++; --a;
+    a = a ** 2 - b * 3 / 4 % 5; a = (a & 1) | (a ^ 2) << 1 >> 1 >>> 0;
+    class K { #p = 1; inc() { return this.#p++; } }
+    function* g() { let i = 0; i++; yield i; }
+    console.log(a < b, a >= 1, a + b, Number(b), typeof a, !!b, a === b, c, o.n,
+        new K().inc(), [...g()]);";
+
+/// A program that can produce no `BigInt` shakes the operator kernels out;
+/// a `BigInt` literal or a dynamic global access keeps them.
+#[test]
+fn bigint_gate_shakes_out_the_operator_kernels() {
+    shaken_stubs(NUMBER_ONLY_ARITHMETIC, |bigints, helpers, stubs| {
+        assert!(!bigints, "no BigInt source");
+        for kernel in OPERATOR_KERNELS {
+            let index = (helpers.bigint(kernel) - super::IMPORT_FUNC_COUNT) as usize;
+            assert!(stubs[index], "{kernel:?} must be shaken out");
+        }
+    });
+    for trigger in ["1n;", "const k = 'Big' + 'Int'; globalThis[k];"] {
+        let src = format!("{trigger} {NUMBER_ONLY_ARITHMETIC}");
+        shaken_stubs(&src, |bigints, helpers, stubs| {
+            assert!(bigints, "`{trigger}` opens the gate");
+            for kernel in OPERATOR_KERNELS {
+                let index = (helpers.bigint(kernel) - super::IMPORT_FUNC_COUNT) as usize;
+                assert!(!stubs[index], "{kernel:?} must be kept with `{trigger}`");
+            }
+        });
+    }
+    let size = |src: &str| {
+        super::emit(
+            &lower_js(src),
+            CompileOptions {
+                print_completion: true,
+                gc_stress: 0,
+                no_stack_guard: false,
+                full_runtime: false,
+            },
+        )
+        .len()
+    };
+    assert!(size(NUMBER_ONLY_ARITHMETIC) < size(&format!("1n; {NUMBER_ONLY_ARITHMETIC}")));
+    assert_eq!(
+        completion(&compile(NUMBER_ONLY_ARITHMETIC)),
+        completion(&compile(&format!("1n; {NUMBER_ONLY_ARITHMETIC}")))
+    );
+}
+
+/// BigInt-only texts: the JSON, `ToNumber`, size, division and exponent
+/// errors of the kernels and helper arms, and a `%BigInt.prototype%`
+/// receiver error of the builtins.
+const BIGINT_TEXTS: [&str; 6] = [
+    "Do not know how to serialize a BigInt",
+    "Cannot convert a BigInt value to a number",
+    "Maximum BigInt size exceeded",
+    "Division by zero",
+    "Exponent must be non-negative",
+    "BigInt.prototype.toString requires that 'this' be a BigInt",
+];
+
+/// Gate-closed programs exercising the always-present helpers that carry a
+/// `BigInt` arm when the gate is open (DESIGN.md §6.10.9).
+const GATE_CLOSED_PROGRAMS: [&str; 3] = [
+    "console.log('hi')",
+    "const m = new Map([[1, 'a'], [-0, 'z']]); const s = new Set([1, 2]);
+     console.log(m.get(1), m.get(0), s.has(2), m, s)",
+    "const o = { a: 1 }; const k = 'a';
+     console.log(typeof o, o === o, 1 == '1', o == '[object Object]', String(o), JSON.stringify(o));
+     try { null[k]; } catch (e) { console.log(String(e)); }",
+];
+
+/// With the `bigints` gate closed (DESIGN.md §6.10.9) the module carries no
+/// `BigInt` kernel body, no `BigInt` builtin body and no `BigInt`-only string,
+/// even unshaken; prepending `1n;` opens the gate and brings them back.
+#[test]
+fn bigint_gate_drops_kernels_builtins_and_strings() {
+    use super::registry::Big;
+    let kernels = [
+        Big::New,
+        Big::Eq,
+        Big::Hash,
+        Big::ToString,
+        Big::ToF64,
+        Big::LooseEq,
+        Big::ToBigInt,
+        Big::NumericOp,
+    ];
+    let carries = |wasm: &[u8], text: &str| wasm.windows(text.len()).any(|w| w == text.as_bytes());
+    let bigint_builtins = || realm::Builtin::ALL.into_iter().filter(|b| b.is_bigint());
+    assert_eq!(bigint_builtins().count(), 6);
+    for src in GATE_CLOSED_PROGRAMS {
+        shaken_stubs(src, |bigints, helpers, stubs| {
+            assert!(!bigints, "`{src}` has no BigInt source");
+            for kernel in kernels {
+                let index = (helpers.bigint(kernel) - super::IMPORT_FUNC_COUNT) as usize;
+                assert!(stubs[index], "{kernel:?} must be a stub in `{src}`");
+            }
+            for builtin in bigint_builtins() {
+                let index = (helpers.builtin_index(builtin) - super::IMPORT_FUNC_COUNT) as usize;
+                assert!(stubs[index], "{builtin:?} must be a stub in `{src}`");
+            }
+        });
+        let open = format!("1n; {src}");
+        shaken_stubs(&open, |bigints, helpers, stubs| {
+            assert!(bigints, "`1n` opens the gate");
+            let index = (helpers.bigint(Big::ToString) - super::IMPORT_FUNC_COUNT) as usize;
+            assert!(!stubs[index], "the renderer keeps `__bigint_to_string`");
+        });
+        let closed_wasm = emit(&lower_js(src));
+        let open_wasm = emit(&lower_js(&open));
+        for text in BIGINT_TEXTS {
+            assert!(!carries(&closed_wasm, text), "`{src}` carries `{text}`");
+            assert!(carries(&open_wasm, text), "`{open}` lacks `{text}`");
+        }
+        assert!(closed_wasm.len() < open_wasm.len(), "`{src}`");
+        assert_eq!(
+            completion(&compile(src)),
+            completion(&compile(&open)),
+            "`{src}` and `{open}` complete alike"
+        );
+    }
+}
+
+/// Each `BigInt` source opens the gate (DESIGN.md §6.10.9); Number-only
+/// programs, the Number typed arrays and look-alike names do not.
+#[test]
+fn bigint_gate_triggers() {
+    let gate = |src: &str| super::sections::program_has_bigint(&lower_js(src));
+    for src in [
+        "1n",
+        "-1n",
+        "BigInt(1)",
+        "BigInt.asIntN",
+        "typeof BigInt64Array",
+        "typeof BigUint64Array",
+        "const o = {}; o['BigInt']",
+        "const k = 'BigInt'",
+        // An escaping `globalThis` opens the global object: these read it as
+        // a `GlobalGet` (asserted below).
+        "globalThis",
+        "const k = 'x'; globalThis[k]",
+        "const g = globalThis;",
+        "const k = 'Big' + 'Int'; globalThis[k](5)",
+        // Only static member reads keep `globalThis` sealed: the intrinsic.
+        "globalThis.x",
+        "globalThis.globalThis",
+        "this",
+        "function f(v) { return v.getBigInt64(0); }",
+        "function f(v) { return v.getBigUint64(0); }",
+        "function f(v) { v.setBigInt64(0, 0); }",
+        "function f(v) { v.setBigUint64(0, 0); }",
+        // A `DataView` reached by reflection reaches `getBigInt64` unnamed.
+        "new DataView(new ArrayBuffer(8)).getFloat64(0)",
+        "new BigInt64Array(1)",
+    ] {
+        assert!(gate(src), "`{src}` must open the BigInt gate");
+    }
+    let ir = |src: &str| format!("{:?}", lower_js(src).stmts);
+    for src in ["const g = globalThis;", "const k = 'x'; globalThis[k]"] {
+        assert!(
+            ir(src).contains("GlobalGet { global: GlobalRef { name: \"globalThis\""),
+            "`{src}` must read `globalThis` as a GlobalGet"
+        );
+    }
+    for src in ["globalThis.x", "this"] {
+        assert!(
+            ir(src).contains("Intrinsic(Global)"),
+            "`{src}` must read the global object as the intrinsic"
+        );
+    }
+    for src in [
+        "1 + 2",
+        "let a = 1; a++; (-a) ** 2",
+        "Number('1')",
+        "new Float64Array(2)[0]",
+        "const o = { Big: 1 }; o.Big",
+        "const k = 'bigint'",
+    ] {
+        assert!(!gate(src), "`{src}` must keep the BigInt gate closed");
+    }
+}
+
+/// Holding the global object opens the binary-data gate (DESIGN.md §6.4):
+/// an escaping `globalThis` lowers to a global-object lookup, not the
+/// constant address, and must count as well as a top-level `this`.
+#[test]
+fn binary_gate_opens_on_the_global_object() {
+    let gate = |src: &str| super::sections::program_has_binary(&lower_js(src));
+    for src in [
+        "globalThis",
+        "const k = 'x'; globalThis[k]",
+        "let k = 'Uint8' + 'Array'; new globalThis[k](2)",
+        "const g = globalThis; g",
+        "this",
+        "let k = 'x'; this[k]",
+        "const f = () => this",
+        "function f(k) { return globalThis[k]; }",
+        "typeof Uint8Array",
+    ] {
+        assert!(gate(src), "`{src}` must open the binary-data gate");
+    }
+    for src in [
+        "console.log('hi')",
+        "Math.max(1, 2)",
+        "function f() { return this; }",
+        "const o = { a: 1 }; o.a",
+    ] {
+        assert!(!gate(src), "`{src}` must keep the binary-data gate closed");
     }
 }
