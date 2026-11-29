@@ -1823,7 +1823,10 @@ names `RegExp` (a `GlobalGet` / `GlobalSet` or an `IrNode::Str`), or holds
 the global object. With it closed the `RegExp` builtin bodies are stubs
 (`Builtin::is_regexp`), the collector and renderer carry no `CLASS_REGEXP`
 arm, and neither the engine's static strings nor the `RegExp`
-`__prop_throw` fragments (modes `52..=59`) are interned. With it open,
+`__prop_throw` fragments (modes `52..=59`) are interned. An open gate also
+forces `has_accessors`: a `RegExp`'s `source`, `flags` and flag getters
+live on `%RegExp.prototype%`, so `__get` needs its accessor dispatch even
+when the program builds no accessor of its own. With it open,
 runtime shaking applies the **holder rule**: an entry owned by `%RegExp%`
 or `%RegExp.prototype%` (a method by its key, the getters, the species
 accessor, `prototype` / `constructor`) counts only once its holder is held
