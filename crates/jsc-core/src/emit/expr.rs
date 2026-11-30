@@ -217,6 +217,9 @@ fn emit_node_inner(
             emit_cell_set(cell, value, function, scratch, strings, helpers);
         }
         IrNode::EnvLoad(slot) => emit_env_load(*slot, function, helpers),
+        IrNode::EnvStore { slot, value } => {
+            emit_env_store(*slot, value, function, scratch, strings, helpers);
+        }
         IrNode::ModuleCell(slot) => {
             function.instruction(&Instruction::GlobalGet(MODULE_CELL_GLOBAL_BASE + slot));
         }
@@ -748,6 +751,13 @@ fn emit_node_inner(
         // The promise primitives call the guest promise engine.
         IrNode::PromiseResolve(value) => {
             emit_promise_resolve(value, function, scratch, strings, helpers);
+        }
+        // `GetDisposeMethod` (DESIGN.md §7.10.2): the internal builtin for the
+        // lookup, with the resource as `this`.
+        IrNode::DisposeMethod { value, lookup } => {
+            emit_node(value, function, scratch, strings, helpers);
+            builtins::emit_dispose_method(*lookup, function, helpers);
+            emit_propagate_if_pending(function, helpers);
         }
         IrNode::PromiseReject(value) => {
             emit_node(value, function, scratch, strings, helpers);
@@ -2537,6 +2547,31 @@ pub(super) fn emit_env_load(slot: u32, function: &mut impl Sink, helpers: Helper
         align: 3,
         memory_index: 0,
     }));
+}
+
+/// Emit `IrNode::EnvStore`: evaluate the new cell pointer into an i64
+/// scratch first (it allocates, so no raw env base is held across it), then
+/// store it at env slot `slot` and leave it on the stack.
+fn emit_env_store(
+    slot: u32,
+    value: &IrNode,
+    function: &mut impl Sink,
+    scratch: u32,
+    strings: &StrOffsets,
+    helpers: Helpers<'_>,
+) {
+    let tmp = scratch + 5;
+    emit_node(value, function, scratch, strings, helpers);
+    function.instruction(&Instruction::LocalSet(tmp));
+    function.instruction(&Instruction::LocalGet(helpers.max_args));
+    function.instruction(&Instruction::I32WrapI64);
+    function.instruction(&Instruction::LocalGet(tmp));
+    function.instruction(&Instruction::I64Store(MemArg {
+        offset: HEADER_SIZE as u64 + 4 + 8 * u64::from(slot),
+        align: 3,
+        memory_index: 0,
+    }));
+    function.instruction(&Instruction::LocalGet(tmp));
 }
 
 /// Emit `IrNode::CellSet`: store `value` into the cell at `+HEADER_SIZE` and

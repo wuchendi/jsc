@@ -3,8 +3,11 @@
 //! identifier in an async body, duplicate parameter / body names, the class
 //! static block restrictions, and the private-name rules (undeclared and
 //! duplicate names, `delete` of a private reference, a bare `#x`, a name not
-//! starting with an `IdentifierStart`), and an `await` expression in an arrow
-//! function's parameters.
+//! starting with an `IdentifierStart`), an `await` expression in an arrow
+//! function's parameters, a `for` head's lexical name redeclared by `var` in
+//! the body, and the errors only visible in the source text: escaped reserved
+//! words and modifiers, malformed identifier escapes, strict string and
+//! template escapes, and a `for` head missing its second `;`.
 
 #![allow(clippy::expect_used)]
 
@@ -392,4 +395,179 @@ fn arrow_parameters_reject_await_expressions() {
     assert_runs("async function f() { const g = async (a) => await a; return g(1); } f();");
     assert_runs("const g = (a = async () => await 1) => a; g();");
     assert_runs("const g = (a = async function () { return await 1; }) => a; g();");
+}
+
+#[test]
+fn a_for_head_lexical_name_conflicts_with_a_body_var() {
+    for src in [
+        "for (let x; false; ) { var x; }",
+        "for (const x = 0; false; ) { var x; }",
+        "for (let x in {}) { var x; }",
+        "for (const x of []) { { var x; } }",
+        "for (const [a, x] of []) { if (a) var x; }",
+    ] {
+        assert_early_error(src, "`x` has already been declared");
+    }
+    assert_runs("for (let x of [1]) { { let x; } var y; } for (var z in {}) { var z; }");
+}
+
+#[test]
+fn escaped_reserved_words_are_not_identifiers() {
+    for (src, word) in [
+        (r"var \u{62}\u{72}\u{65}\u{61}\u{6b} = 123;", "break"),
+        (r"var \u006eull = 123;", "null"),
+        (r"var \u0073\u0074\u0061\u0074\u0069\u0063 = 123;", "static"),
+        (r"var \u0079ield = 1;", "yield"),
+    ] {
+        assert_early_error(
+            src,
+            &format!("Unexpected escape sequence in reserved word: {word}"),
+        );
+    }
+    // A word starting with an ASCII letter lexes as the keyword itself even
+    // when it holds an escape, so swc rejects the binding first.
+    assert_early_error(r"var i\u0066 = 1;", "Expected ident");
+    // An `IdentifierName` (a property name) may be an escaped reserved word.
+    assert_runs(r"var o = { \u0062reak: 1 }; o.br\u0065ak;");
+    assert_runs(r"class C { \u0069f() { return 1; } } new C().if();");
+    assert_runs(r"var \u0061sync = 1; \u{61}sync;");
+}
+
+#[test]
+fn escaped_identifiers_need_an_identifier_start_and_plain_code_points() {
+    assert_early_error(r"var \u200D;", "invalid identifier start");
+    assert_early_error(r"var \u200C;", "invalid identifier start");
+    assert_early_error(r"var \u{00_76} = 1;", "Invalid unicode escape");
+    assert_early_error(r"({}).\u{6_1};", "Invalid unicode escape");
+    assert_runs(r"var a\u200D = 1; a\u200D; var \u{0076} = 2; v;");
+}
+
+#[test]
+fn escaped_member_modifiers_are_rejected() {
+    for src in [
+        r"({ g\u0065t m() {} });",
+        r"({ s\u0065t m(v) {} });",
+        r"({ se\u0074 m(v) {} });",
+    ] {
+        assert_early_error(src, "Unexpected escape sequence in keyword");
+    }
+    // A word starting with an escape lexes as a plain identifier, not the
+    // `get` modifier, so swc rejects the member first.
+    assert_early_error(r"({ \u0067et m() {} });", "Unexpected token `ident`");
+    // swc parses an escaped `static` as a property name, so it may reject the
+    // member before the source-text check: only require a compile error.
+    common::compile_error(r"class C { st\u0061tic m() {} }");
+    // A method named by an escaped `get` keeps compiling.
+    assert_runs(r"({ g\u0065t() { return 2; } }).get();");
+    assert_runs(r"({ get /* \u0065 */ m() { return 1; } }).m;");
+}
+
+#[test]
+fn strict_string_literals_reject_legacy_and_malformed_escapes() {
+    assert_early_error(
+        r"'\8';",
+        r"`\8` and `\9` escapes are not allowed in strict mode",
+    );
+    assert_early_error(
+        r#""\9";"#,
+        r"`\8` and `\9` escapes are not allowed in strict mode",
+    );
+    assert_early_error(
+        r"'\08';",
+        "Legacy octal escape is not permitted in strict mode",
+    );
+    assert_early_error(r#""\u{1F_639}";"#, "Invalid unicode escape");
+    assert_early_error(r"'\u{1F_639}';", "Invalid unicode escape");
+    assert_runs(r"var s = '\0' + '\\8' + '\u{1F639}' + '\x08' + '\0a';");
+}
+
+#[test]
+fn untagged_templates_reject_invalid_escapes() {
+    for src in [r"`\8`;", r"`\9`;", r"`a${1}\08`;", r"`\u{1F_639}`;"] {
+        assert_early_error(src, "invalid escape sequence in a template literal");
+    }
+    // A tagged template's invalid escape is an `undefined` cooked string.
+    assert_runs(r"function tag(s) { return s[0] === undefined && s.raw[0] === '\\8'; } tag`\8`;");
+    assert_runs(r"`\0 ${1} \\8`;");
+}
+
+#[test]
+fn a_for_head_needs_its_second_semicolon() {
+    for src in [
+        "for(false;false\n) { break; }",
+        "for(false\n;false\n) { break; }",
+        "for(false;\nfalse\n) { break; }",
+        "for(\n;false) { break; }",
+    ] {
+        assert_early_error(src, "expected `;` after the condition of a `for` statement");
+    }
+    assert_runs("for (var i = 0; i < 1 /* c */\n ; i++) {} for (;;) { break; } for (; false;) {}");
+}
+
+// --- `using` / `await using` (DESIGN.md §7.10.1) ---------------------------------
+
+#[test]
+fn using_is_rejected_at_the_top_level_and_directly_in_a_case() {
+    assert_early_error(
+        "using x = null;",
+        "`using` declarations are not allowed at the top level of a script",
+    );
+    assert_early_error(
+        "await using x = null;",
+        "`await using` declarations are not allowed",
+    );
+    assert_early_error(
+        "switch (0) { case 0: using x = null; }",
+        "`using` declarations are not allowed directly in a `case` or `default` clause",
+    );
+    assert_early_error(
+        "switch (0) { default: using x = null; }",
+        "directly in a `case` or `default` clause",
+    );
+    assert_runs("switch (0) { case 0: { using x = null; } }");
+}
+
+#[test]
+fn using_names_follow_the_const_rules() {
+    for src in [
+        "{ using f = null, f = null; }",
+        "{ using f = null; let f; }",
+        "{ let f; using f = null; }",
+        "{ using f = null; var f; }",
+        "{ using f = null; function f() {} }",
+        "{ using f = null; class f {} }",
+        "function g(f) { using f = null; }",
+        "for (using f of []) { var f; }",
+    ] {
+        assert_early_error(src, "`f` has already been declared");
+    }
+}
+
+#[test]
+fn using_rejects_the_forms_swc_parses_as_errors() {
+    for src in [
+        "{ using {a} = null; }",
+        "{ using [a] = null; }",
+        "{ using x; }",
+        "for (using x = null of []) {}",
+        "for (using x in {}) {}",
+        "if (true) using x = null;",
+        "while (false) using x = null;",
+        "{ label: using x = null; }",
+        "function f() { await using x = null; }",
+        "class C { static { await using x = null; } }",
+        "function* g() { using yield = null; }",
+        "async function h() { using await = null; }",
+    ] {
+        assert!(common::fails(src), "`{src}` should be an early error");
+    }
+}
+
+#[test]
+fn using_is_still_an_identifier_where_no_declaration_starts() {
+    assert_runs("let using = [1]; for (using of [2]) {} using\n[0];");
+    assert_runs("{ let using = 1; using\nx = 2; var x; }");
+    assert_runs("async function f() { for (await using of of []) {} }");
+    assert_runs("async function f() { { await using x = null; } }");
+    assert_runs("{ await using x = null; }");
 }

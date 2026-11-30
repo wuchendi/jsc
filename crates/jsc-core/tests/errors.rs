@@ -270,6 +270,62 @@ fn finally_all_three_shape() {
     );
 }
 
+/// A call inside `finally` does not drop the completion routed through it:
+/// every callee's own direct return (and its own `finally`) reuses the
+/// pending-completion channel, which the `finally` sets aside around its body.
+#[test]
+fn finally_calls_keep_the_pending_return() {
+    assert_output(
+        "function g() { return 'g'; }
+         function h() { try { return 'h'; } finally { g(); } }
+         function f1() { try { return 1; } finally { g(); } }
+         function f2() { try { return 1 + [2].length; } finally { h(); } }
+         function f3() { const o = { k: 'v' }; try { return o; } finally { g(); [1].map(x => x); } }
+         function f4() { try { return 'a'; } finally { try { return 'b'; } finally { g(); } } }
+         const arrow = () => { try { return 'arrow'; } finally { g(); } };
+         console.log(f1(), f2(), f3().k, f4(), arrow(), h())",
+        "1 2 v b arrow h\n",
+    );
+}
+
+/// `break` / `continue` / labelled `break` through a `finally` that calls a
+/// function keep their loop targets.
+#[test]
+fn finally_calls_keep_the_pending_break_and_continue() {
+    assert_output(
+        "function g() { return 'g'; }
+         const log = [];
+         for (let i = 0; i < 4; i++) {
+           try { if (i === 1) continue; if (i === 3) break; log.push(i); } finally { g(); }
+         }
+         outer: for (const k of [1, 2]) {
+           for (const j of [1, 2]) { try { if (j === 1) continue outer; } finally { g(); } }
+           log.push('never');
+         }
+         lab: { try { break lab; } finally { g(); } log.push('never'); }
+         log.push('end');
+         console.log(log.join())",
+        "0,2,end\n",
+    );
+}
+
+/// A throw out of a `finally` supersedes the pending return; an outer
+/// `finally` afterwards does not resume the stale return.
+#[test]
+fn finally_throw_supersedes_the_pending_return() {
+    assert_output(
+        "function g() { return 'g'; }
+         function f() {
+           try { try { return 1; } finally { g(); throw new Error('x'); } }
+           catch (e) { g(); }
+           finally { g(); }
+           return 'after';
+         }
+         console.log(f())",
+        "after\n",
+    );
+}
+
 // --- Error/TypeError/RangeError objects ---------------------------------------
 
 /// `new Error(msg)` is a plain heap object carrying `.name`/`.message`; a thrown
@@ -1418,5 +1474,185 @@ fn error_arguments_past_the_argument_slots() {
          throw e.message + ' ' + e.cause + ' ' + (e instanceof E) + ' '
            + f.message + ' ' + f.cause + ' ' + g.message;",
         "m 1 true n 2 t",
+    );
+}
+
+// --- SuppressedError (DESIGN.md §7.10.3) -------------------------------------------
+
+#[test]
+fn suppressed_error_shape() {
+    for (src, expected) in [
+        (
+            "const e = new SuppressedError(1, 2, 'm'); e.error + e.suppressed + e.message",
+            "3m",
+        ),
+        ("new SuppressedError() instanceof SuppressedError", "true"),
+        ("SuppressedError() instanceof Error", "true"),
+        ("new SuppressedError().name", "SuppressedError"),
+        (
+            "String(new SuppressedError(1, 2, 'boom'))",
+            "SuppressedError: boom",
+        ),
+        ("SuppressedError.prototype instanceof Error", "true"),
+        ("Object.getPrototypeOf(SuppressedError) === Error", "true"),
+        (
+            "SuppressedError.prototype.constructor === SuppressedError",
+            "true",
+        ),
+        ("SuppressedError.prototype.name", "SuppressedError"),
+        ("SuppressedError.prototype.message", ""),
+        ("SuppressedError.prototype.hasOwnProperty('error')", "false"),
+        (
+            "SuppressedError.prototype.hasOwnProperty('suppressed')",
+            "false",
+        ),
+        ("SuppressedError.length", "3"),
+        ("SuppressedError.name", "SuppressedError"),
+        (
+            "new SuppressedError(1, 2).hasOwnProperty('message')",
+            "false",
+        ),
+        (
+            "new SuppressedError(1, 2, undefined).hasOwnProperty('message')",
+            "false",
+        ),
+        (
+            "new SuppressedError(1, 2, 'm', { cause: 0 }).hasOwnProperty('cause')",
+            "false",
+        ),
+        ("Object.keys(new SuppressedError(1, 2, 'm')).length", "0"),
+        (
+            "Object.getOwnPropertyNames(new SuppressedError(1, 2, 'm')).join()",
+            "message,error,suppressed,stack",
+        ),
+        (
+            "Object.getOwnPropertyNames(new SuppressedError(1, 2)).join()",
+            "error,suppressed,stack",
+        ),
+        (
+            "const d = Object.getOwnPropertyDescriptor(new SuppressedError(1), 'error'); \
+             '' + d.writable + d.enumerable + d.configurable",
+            "truefalsetrue",
+        ),
+        (
+            "new SuppressedError(1, 2, { toString() { return 'x' } }).message",
+            "x",
+        ),
+        (
+            "class S extends SuppressedError {} const s = new S(1, 2, 'q'); s instanceof S && s.message === 'q'",
+            "true",
+        ),
+    ] {
+        assert_str(src, expected);
+    }
+}
+
+#[test]
+fn suppressed_error_reads_its_arguments_in_order() {
+    assert_output(
+        "let log = []; const m = { toString() { log.push('message'); return 'm'; } };
+         const nt = function () {}.bind();
+         Object.defineProperty(nt, 'prototype', { get() { log.push('prototype'); return SuppressedError.prototype; } });
+         const e = Reflect.construct(SuppressedError, [1, 2, m], nt);
+         console.log(log.join(), e.message)",
+        "prototype,message m\n",
+    );
+    assert_uncaught(
+        "new SuppressedError(1, 2, Symbol())",
+        "TypeError: Cannot convert a Symbol value to a string",
+    );
+}
+
+/// `%SuppressedError%` runs its constructor body by every way a program
+/// without `using` or a disposal name can reach it (DESIGN.md §7.10.5): its
+/// name alone (the identifier lowers to the intrinsic), the global object
+/// under a computed key, and a subclass.
+#[test]
+fn suppressed_error_constructs_by_every_entry_point() {
+    assert_output(
+        "const e = new SuppressedError(1, 2, 'm'); console.log(e.error, e.suppressed, e.message, String(e))",
+        "1 2 m SuppressedError: m\n",
+    );
+    assert_output(
+        "const k = 'Suppressed' + 'Error'; const e = new globalThis[k](3, 4); console.log(e.error, e.suppressed, e.stack)",
+        "3 4 SuppressedError\n",
+    );
+    assert_output(
+        "class E extends SuppressedError {} const e = new E(5, 6, 'q');
+         console.log(e instanceof E, e instanceof SuppressedError, e.error, e.suppressed, e.message, e.name)",
+        "true true 5 6 q SuppressedError\n",
+    );
+    assert_uncaught(
+        "throw SuppressedError(1, 2, 'boom')",
+        "SuppressedError: boom",
+    );
+}
+
+// --- Error.isError ----------------------------------------------------------
+
+/// `Error.isError` is true for every object with `[[ErrorData]]`: native
+/// errors, `AggregateError`, engine-raised errors and subclass instances.
+#[test]
+fn is_error_true_for_every_error_kind_and_subclass() {
+    assert_bool(
+        "[new Error(), new TypeError(), new RangeError(), new ReferenceError(),
+          new SyntaxError(), new EvalError(), new URIError(), new AggregateError([]),
+          Error('x'), TypeError('y')].every((e) => Error.isError(e))",
+        true,
+    );
+    assert_bool(
+        "class MyError extends Error {}
+         class MyRange extends RangeError { constructor() { super('r'); } }
+         class MyAggregate extends AggregateError {}
+         Error.isError(new MyError()) && Error.isError(new MyRange())
+           && Error.isError(new MyAggregate([]))",
+        true,
+    );
+    assert_bool(
+        "let caught; try { null.x; } catch (e) { caught = e; } Error.isError(caught)",
+        true,
+    );
+}
+
+/// Fakes, proxies, constructors and primitives are not errors.
+#[test]
+fn is_error_false_for_fakes_proxies_and_primitives() {
+    assert_bool(
+        "const fake = { __proto__: Error.prototype, message: '', stack: new Error().stack };
+         [fake, Object.create(TypeError.prototype), new Proxy(new Error(), {}), {}, [],
+          function () {}, /a/, Error, TypeError, undefined, null, 1, 'e', true, 1n,
+          Symbol()].some((v) => Error.isError(v))",
+        false,
+    );
+    assert_bool("Error.isError()", false);
+}
+
+/// `Error.isError`'s descriptor, `length` and `name`; it is not a
+/// constructor, and the native error constructors inherit it.
+#[test]
+fn is_error_descriptor_length_name() {
+    assert_str(
+        "const d = Object.getOwnPropertyDescriptor(Error, 'isError');
+         [d.writable, d.enumerable, d.configurable, Error.isError.length, Error.isError.name].join(',')",
+        "true,false,true,1,isError",
+    );
+    assert_bool(
+        "try { new Error.isError(1); false } catch (e) { e instanceof TypeError }",
+        true,
+    );
+    assert_bool(
+        "TypeError.isError === Error.isError && !Object.hasOwn(TypeError, 'isError')",
+        true,
+    );
+}
+
+/// `Error.isError` in a program with no user accessor, and in one with a
+/// user getter returning the error.
+#[test]
+fn is_error_with_and_without_a_user_accessor() {
+    assert_bool("Error.isError(new RangeError('x'))", true);
+    assert_bool(
+        "const o = { get e() { return new TypeError('t'); } }; Error.isError(o.e) && !Error.isError(o)",
+        true,
     );
 }

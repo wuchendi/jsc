@@ -6,7 +6,7 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
 
-use super::array::{CallArg, push_call};
+use super::array::{CallArg, call_spilling, push_call};
 
 /// The `TypeError` of `<name>` on a receiver of the wrong kind.
 macro_rules! incompatible {
@@ -23,7 +23,7 @@ macro_rules! incompatible {
 }
 
 /// The receiver `TypeError`s, one per builtin of this family.
-const RECEIVER_TEXTS: [(Builtin, CalleeErrorText<'static>); 13] = [
+const RECEIVER_TEXTS: [(Builtin, CalleeErrorText<'static>); 15] = [
     (op(false, MapOp::Get), incompatible!("Map.prototype.get")),
     (op(false, MapOp::Set), incompatible!("Map.prototype.set")),
     (op(false, MapOp::Has), incompatible!("Map.prototype.has")),
@@ -58,6 +58,26 @@ const RECEIVER_TEXTS: [(Builtin, CalleeErrorText<'static>); 13] = [
         Builtin::CollectionSize { set: true },
         incompatible!("get Set.prototype.size"),
     ),
+    (
+        Builtin::MapUpsert {
+            weak: false,
+            computed: false,
+        },
+        incompatible!("Map.prototype.getOrInsert"),
+    ),
+    (
+        Builtin::MapUpsert {
+            weak: false,
+            computed: true,
+        },
+        incompatible!("Map.prototype.getOrInsertComputed"),
+    ),
+];
+
+/// The non-callable `getOrInsertComputed` callback `TypeError`.
+const UPSERT_NOT_CALLABLE: CalleeErrorText<'static> = [
+    "Map.prototype.getOrInsertComputed callback is not a function",
+    "TypeError: Map.prototype.getOrInsertComputed callback is not a function",
 ];
 
 /// The non-callable `forEach` callback `TypeError`s (Map, Set).
@@ -130,10 +150,21 @@ const fn op(set: bool, op: MapOp) -> Builtin {
 pub(super) fn strings() -> impl Iterator<Item = &'static str> {
     RECEIVER_TEXTS
         .into_iter()
+        .filter(|(b, _)| b.name_gate().is_none())
         .flat_map(|(_, text)| text)
         .chain(NOT_CALLABLE.into_iter().flatten())
         .chain(ENTRY_KEYS)
         .chain(["set", "add"])
+}
+
+/// The static strings of `getOrInsert` / `getOrInsertComputed`, interned
+/// only behind their name gate (DESIGN.md §6.4).
+pub(super) fn upsert_strings() -> impl Iterator<Item = &'static str> {
+    RECEIVER_TEXTS
+        .into_iter()
+        .filter(|(b, _)| b.name_gate().is_some())
+        .flat_map(|(_, text)| text)
+        .chain(UPSERT_NOT_CALLABLE)
 }
 
 /// The IR fragments the bodies emit, over the locals of `K = k`, for the
@@ -340,6 +371,59 @@ pub(super) fn emit_op(
         args: vec![IrNode::Local(a0), IrNode::Local(a1)],
     };
     emit_node(&node, function, frame.scratch(), strings, helpers);
+}
+
+/// `Map.prototype.getOrInsert(key, value)` (`computed == false`) /
+/// `getOrInsertComputed(key, callbackfn)`: the receiver check, then (for
+/// `getOrInsertComputed`) a non-callable `callbackfn` throws; a `-0` key
+/// becomes `+0`. A present key returns its value. Otherwise the value is
+/// `value`, or `callbackfn(key)` with `this = undefined` (a throw returns),
+/// stored by `__map_set` (which looks the key up again, so an entry the
+/// callback added is overwritten) and returned.
+pub(super) fn emit_upsert(
+    computed: bool,
+    function: &mut FnBuilder<'_>,
+    frame: Frame,
+    strings: &StrOffsets,
+    helpers: Helpers<'_>,
+) {
+    let (this, key, value) = (frame.i64(0), frame.i64(1), frame.i64(2));
+    let addr = frame.i32(0);
+    let builtin = Builtin::MapUpsert {
+        weak: false,
+        computed,
+    };
+    this_collection(function, frame, this, builtin, false, strings, helpers);
+    frame.arg(function, 0);
+    wasm!(function; LocalSet(key));
+    frame.arg(function, 1);
+    wasm!(function; LocalSet(value));
+    if computed {
+        emit_is_function(function, value, helpers);
+        wasm!(function; I32Eqz, If(BlockType::Empty));
+        throw_type_error(function, frame, UPSERT_NOT_CALLABLE, strings, helpers);
+        wasm!(function; End);
+    }
+    wasm!(function;
+        LocalGet(key), I64Const(NEG_ZERO_BITS), I64Eq,
+        If(BlockType::Empty), I64Const(0), LocalSet(key), End,
+        LocalGet(this), I32WrapI64, LocalGet(key), Call(helpers.map_find), LocalTee(addr),
+        I32Const(-1), I32Ne,
+        If(BlockType::Empty),
+        LocalGet(addr), I64Load(MemArg { offset: 8, align: 0, memory_index: 0 }), Return,
+        End,
+    );
+    if computed {
+        let spread = frame.scratch() + 38;
+        let args = [CallArg::Val(key)];
+        call_spilling(function, frame.k, spread, value, None, &args, helpers);
+        wasm!(function; LocalSet(value));
+        return_if_pending(function);
+    }
+    wasm!(function;
+        LocalGet(this), I32WrapI64, LocalGet(key), LocalGet(value), Call(helpers.map_set),
+        LocalGet(value),
+    );
 }
 
 /// The `size` getter.

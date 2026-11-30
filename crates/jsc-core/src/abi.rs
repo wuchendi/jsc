@@ -98,7 +98,7 @@ pub(crate) const HEADER_GC_OFFSET: u32 = 1;
 
 /// Header byte 2: the per-kind `flags` byte, `0` by default: a string's
 /// [`STR_FLAG_INTERNED`] / [`STR_FLAG_ARRAY_INDEX`] / [`STR_FLAG_TWO_BYTE`], an object-family block's
-/// [`OBJ_FLAG_NOT_EXTENSIBLE`], a function's [`FUNC_FLAG_LAZY`] /
+/// [`OBJ_FLAG_NOT_EXTENSIBLE`] (and a raw JSON object's [`OBJ_FLAG_RAW_JSON`]), a function's [`FUNC_FLAG_LAZY`] /
 /// [`FUNC_FLAG_CONSTRUCTOR`] / [`FUNC_FLAG_CLASS_CTOR`], a symbol's
 /// [`SYMBOL_FLAG_REGISTERED`].
 pub(crate) const HEADER_FLAGS_OFFSET: u32 = 2;
@@ -164,6 +164,28 @@ pub(crate) const CLASS_BIGINT: u8 = 9;
 /// eight flag bits @[`REGEXP_BITS_OFFSET`].
 pub(crate) const CLASS_REGEXP: u8 = 10;
 
+/// [`TYPE_OBJECT`] `class` byte: a `DisposableStack` or `AsyncDisposableStack`
+/// instance (DESIGN.md §7.10.4), a [`DSTACK_BLOCK_SIZE`]-byte block: the
+/// `[[DisposeCapability]]` jsval @[`DSTACK_CAP_OFFSET`] (`undefined` while
+/// empty, else an internal array of dispose records) and the `u32` state
+/// @[`DSTACK_STATE_OFFSET`] ([`DSTACK_DISPOSED`], [`DSTACK_ASYNC`]).
+pub(crate) const CLASS_DISPOSABLE_STACK: u8 = 11;
+
+/// Offset of a stack's `[[DisposeCapability]]` jsval.
+pub(crate) const DSTACK_CAP_OFFSET: u32 = OBJ_PREFIX_SIZE;
+
+/// Offset of a stack's `u32` state bits.
+pub(crate) const DSTACK_STATE_OFFSET: u32 = OBJ_PREFIX_SIZE + 8;
+
+/// Byte size of a stack block (the last `u32` is reserved).
+pub(crate) const DSTACK_BLOCK_SIZE: u32 = OBJ_PREFIX_SIZE + 16;
+
+/// State bit: `[[DisposableState]]` is `disposed`.
+pub(crate) const DSTACK_DISPOSED: i32 = 1;
+
+/// State bit: an `AsyncDisposableStack` (else a `DisposableStack`).
+pub(crate) const DSTACK_ASYNC: i32 = 2;
+
 /// Offset of a `RegExp` instance's `[[OriginalSource]]` string jsval.
 pub(crate) const REGEXP_SOURCE_OFFSET: u32 = OBJ_PREFIX_SIZE;
 
@@ -201,6 +223,11 @@ pub(crate) const OBJ_PROPS_OFFSET: u32 = HEADER_SIZE;
 /// Object-family header `flags` bit (byte [`HEADER_FLAGS_OFFSET`]): the object
 /// is not extensible, so adding an own property throws a `TypeError`.
 pub(crate) const OBJ_FLAG_NOT_EXTENSIBLE: u8 = 1;
+
+/// [`TYPE_OBJECT`] header `flags` bit (byte [`HEADER_FLAGS_OFFSET`]): a raw
+/// JSON object (`[[IsRawJSON]]`), made only by `JSON.rawJSON`: frozen, `proto`
+/// `null`, its one own property `rawJSON` in table entry 0.
+pub(crate) const OBJ_FLAG_RAW_JSON: u8 = 2;
 
 /// Byte offset of the object-family prefix's `proto: i64` jsval slot (a heap
 /// pointer or [`NULL`]), 8-byte aligned. Ordinary objects are created with

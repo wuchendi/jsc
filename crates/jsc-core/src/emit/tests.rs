@@ -469,6 +469,63 @@ fn data_layout(bytes: &[u8]) -> (u32, Option<i32>) {
 }
 
 #[test]
+fn strings_laid_out_under_the_emit_scope_match_the_module() {
+    // A test harness that lays strings out outside `emit` (the regexp VM
+    // driver bakes their addresses into its own `main`) must enter the
+    // disposal scope `emit` enters: this program cannot reach explicit
+    // resource management, so `emit` lays it out behind the closed gate,
+    // where the realm strings and so every literal's address differ from
+    // the full-image default. Every string is one active data segment at its
+    // address.
+    let program = IrProgram {
+        locals: 0,
+        stmts: ["a+b", "g", "xaab", "RegExp"]
+            .into_iter()
+            .map(|text| IrStmt::Expr(IrNode::Str(text.into())))
+            .collect(),
+        functions: Vec::new(),
+        module_cells: 0,
+        arity: 0,
+    };
+    assert!(!super::program_has_disposal(&program), "the gate is closed");
+    let _disposal = realm::DisposalScope::of(&program);
+    let (offsets, collect_strings_end) = collect_strings(&program);
+    let bytes = emit(&program);
+    validate(&bytes);
+    let mut segments = std::collections::HashMap::new();
+    for payload in wasmparser::Parser::new(0).parse_all(&bytes) {
+        if let wasmparser::Payload::DataSection(reader) = payload.expect("valid payload") {
+            for segment in reader {
+                let segment = segment.expect("valid segment");
+                if let wasmparser::DataKind::Active { offset_expr, .. } = segment.kind {
+                    let mut ops = offset_expr.get_operators_reader();
+                    if let wasmparser::Operator::I32Const { value } = ops.read().expect("offset") {
+                        segments.insert(value, segment.data.to_vec());
+                    }
+                }
+            }
+        }
+    }
+    for text in ["a+b", "g", "xaab", "RegExp"] {
+        let text = crate::ir::JsStr::from(text);
+        let offset = *offsets.get_str(&text).expect("interned");
+        assert_eq!(
+            segments.get(&offset),
+            Some(&super::sections::str_block(&text)),
+            "{text:?} at {offset}"
+        );
+    }
+    // `emit`'s own scope restores the enclosing (closed) one on drop, not
+    // the full-image default, so a layout after `emit` returns is unchanged.
+    let (again, again_end) = collect_strings(&program);
+    assert_eq!(again_end, collect_strings_end);
+    assert_eq!(
+        again.get_str(&"RegExp".into()),
+        offsets.get_str(&"RegExp".into())
+    );
+}
+
+#[test]
 fn string_literal_emits_data_segment_below_the_heap() {
     // The literal "foo" (11 bytes, padded to 16) is one more string blob
     // segment ahead of the function data, the realm image, and the intern
@@ -491,10 +548,13 @@ fn no_literals_starts_heap_after_the_intern_table() {
     // (the two settlers and the builtins), the realm image, the intern table,
     // the Unicode tables and the collector's static root list (the realm's
     // object-family blocks) precede the heap, which starts at the next page
-    // boundary.
+    // boundary. The program cannot reach explicit resource management, so
+    // the layout is measured behind the closed disposal gate, as `emit`
+    // measured it.
     let program = expr_program(IrNode::Num(42.0));
     let bytes = emit(&program);
     validate(&bytes);
+    let _closed = realm::DisposalScope::enter(false);
     let (offsets, strings_end) = collect_strings(&program);
     let info = abi::FN_INFO_ENTRY_SIZE.cast_signed() * (2 + builtin_count());
     let realm_base = strings_end + info;
@@ -901,6 +961,7 @@ fn static_string_blobs_are_8_aligned() {
         .expect("parse"),
     )
     .expect("lower");
+    let _disposal = realm::DisposalScope::of(&program);
     let (offsets, heap_start) = super::sections::collect_strings(&program);
     assert!(offsets.len() >= 3, "three literals interned");
     for (text, offset) in offsets.iter() {
@@ -1420,6 +1481,7 @@ fn two_byte_literals_take_twice_the_data() {
         lhs: Box::new(IrNode::Str("ĀĀĀĀĀ".into())),
         rhs: Box::new(IrNode::Str("ééééé".into())),
     });
+    let _disposal = realm::DisposalScope::of(&program);
     let (offsets, _) = collect_strings(&program);
     let wide = *offsets.get("ĀĀĀĀĀ").expect("two-byte literal placed");
     let narrow = *offsets.get("ééééé").expect("one-byte literal placed");
@@ -1615,6 +1677,7 @@ fn super_and_private_helpers_validate() {
 /// The helpers of an empty program, for the static-graph tests below.
 fn empty_program_helpers<R>(check: impl FnOnce(super::Helpers<'_>, &[u8]) -> R) -> R {
     let program = expr_program(IrNode::Num(0.0));
+    let _disposal = realm::DisposalScope::of(&program);
     let (_, strings_end) = collect_strings(&program);
     let layout = super::FnLayout {
         info: strings_end,
@@ -1751,6 +1814,7 @@ fn array_push_frame_is_shrink_wrapped() {
 fn leaf_declarations_match_bodies() {
     use wasmparser::{Operator, Parser, Payload};
     let program = expr_program(IrNode::Num(0.0));
+    let _disposal = realm::DisposalScope::of(&program);
     let (_, strings_end) = collect_strings(&program);
     let layout = super::FnLayout {
         info: strings_end,
@@ -1791,6 +1855,7 @@ fn leaf_declarations_match_bodies() {
 #[test]
 fn unicode_and_libm_leaves() {
     let program = expr_program(IrNode::Num(0.0));
+    let _disposal = realm::DisposalScope::of(&program);
     let (_, strings_end) = collect_strings(&program);
     let layout = super::FnLayout {
         info: strings_end,
@@ -1818,6 +1883,7 @@ fn unicode_and_libm_leaves() {
 #[test]
 fn number_conversion_leaves() {
     let program = expr_program(IrNode::Num(0.0));
+    let _disposal = realm::DisposalScope::of(&program);
     let (_, strings_end) = collect_strings(&program);
     let layout = super::FnLayout {
         info: strings_end,
@@ -1861,6 +1927,7 @@ fn number_conversion_leaves() {
 #[test]
 fn gc_page_helpers_are_leaves() {
     let program = expr_program(IrNode::Num(0.0));
+    let _disposal = realm::DisposalScope::of(&program);
     let (_, strings_end) = collect_strings(&program);
     let layout = super::FnLayout {
         info: strings_end,
@@ -2034,6 +2101,7 @@ fn ir_calls_past_k_pass_every_argument() {
 fn shaken_stubs<R>(src: &str, check: impl FnOnce(bool, super::Helpers<'_>, &[bool]) -> R) -> R {
     use wasmparser::{Operator, Parser, Payload};
     let program = lower_js(src);
+    let _disposal = realm::DisposalScope::of(&program);
     let (_, strings_end) = collect_strings(&program);
     let layout = super::FnLayout {
         info: strings_end,

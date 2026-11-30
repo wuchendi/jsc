@@ -37,10 +37,10 @@ use roots::LeafSet;
 
 use crate::abi;
 use crate::ir::{
-    ArrayHofOp, BinOp, BuiltinCtor, CalleeError, ConvertOp, DateOp, ElementKind, ErrorKind, FnKind,
-    GlobalIntrinsic, GlobalRef, InstanceOfKind, IrCase, IrFunction, IrNode, IrProgram, IrStmt,
-    IterRecord, JsStr, LogicalOp, MapOp, MathOp, MethodOp, ObjectBuiltinOp, OpSetKind,
-    PrivateError, PropKey, ProtoKind, SpreadCallee, SpreadElem,
+    ArrayHofOp, BinOp, BuiltinCtor, CalleeError, ConvertOp, DateOp, DisposeLookup, ElementKind,
+    ErrorKind, FnKind, GlobalIntrinsic, GlobalRef, InstanceOfKind, IrCase, IrFunction, IrNode,
+    IrProgram, IrStmt, IterRecord, JsStr, LogicalOp, MapOp, MathOp, MethodOp, ObjectBuiltinOp,
+    OpSetKind, PrivateError, PropKey, ProtoKind, SpreadCallee, SpreadElem,
 };
 
 /// The name under which the module's linear memory is exported (see
@@ -555,7 +555,7 @@ const NULLISH_ERROR_STRS: [&str; 9] = [
 
 /// The `(prefix, suffix)` fragments `__prop_throw` wraps around `String(key)`
 /// for each keyed `TypeError` mode, indexed by mode.
-const PROP_KEYED_MSGS: [(i32, &str, &str); 38] = [
+const PROP_KEYED_MSGS: [(i32, &str, &str); 43] = [
     (
         PROP_THROW_READ_ONLY,
         "Cannot assign to read only property '",
@@ -722,6 +722,27 @@ const PROP_KEYED_MSGS: [(i32, &str, &str); 38] = [
         "exec result must be an object or null",
         "",
     ),
+    (
+        PROP_THROW_DISPOSE_NOT_OBJECT,
+        "Disposable resource ",
+        " is not an object",
+    ),
+    (PROP_THROW_DISPOSE_NOT_CALLABLE, "", " is not a function"),
+    (
+        PROP_THROW_NOT_DISPOSABLE,
+        "Object does not have a ",
+        " method",
+    ),
+    (
+        PROP_THROW_DSTACK_RECEIVER,
+        "Method DisposableStack.prototype.",
+        " called on incompatible receiver",
+    ),
+    (
+        PROP_THROW_ADSTACK_RECEIVER,
+        "Method AsyncDisposableStack.prototype.",
+        " called on incompatible receiver",
+    ),
 ];
 /// The `.message` and `.stack` of the `RangeError` `__array_set_length` raises
 /// for a `length` write whose value is not a valid array length.
@@ -878,6 +899,33 @@ const PROP_THROW_RX_EXEC_RESULT: i32 = 54;
 const fn is_regexp_prop_mode(mode: i32) -> bool {
     52 <= mode && mode <= 59
 }
+/// `__prop_throw`'s `mode` argument: a `using` / `await using` resource (the
+/// `key`, the value itself) that is not an object (DESIGN.md §7.10.5).
+/// Modes `68..=75` belong to explicit resource management: `68`..`72` here
+/// (`71` / `72` the stack receivers), `73..=75` reserved. Their
+/// fragments are interned and their arms emitted only behind the disposal
+/// gate ([`Helpers::disposal`]).
+const PROP_THROW_DISPOSE_NOT_OBJECT: i32 = 68;
+/// `__prop_throw`'s `mode` argument: a dispose method (the `key`:
+/// `Symbol.dispose` / `Symbol.asyncDispose`) that is neither callable nor
+/// `undefined` / `null`.
+const PROP_THROW_DISPOSE_NOT_CALLABLE: i32 = 69;
+/// `__prop_throw`'s `mode` argument: a resource without a dispose method
+/// (the `key` names the method looked up).
+const PROP_THROW_NOT_DISPOSABLE: i32 = 70;
+/// `__prop_throw`'s `mode` argument: a `%DisposableStack.prototype%` member
+/// (the `key`) called on a receiver that is not a `DisposableStack`.
+const PROP_THROW_DSTACK_RECEIVER: i32 = 71;
+/// `__prop_throw`'s `mode` argument: an `%AsyncDisposableStack.prototype%`
+/// member (the `key`) called on a receiver that is not an
+/// `AsyncDisposableStack`.
+const PROP_THROW_ADSTACK_RECEIVER: i32 = 72;
+
+/// Whether `mode` is one of the explicit-resource-management
+/// `__prop_throw` modes (`68..=75`).
+const fn is_disposal_prop_mode(mode: i32) -> bool {
+    68 <= mode && mode <= 75
+}
 /// The fragment `__private_in` splices between `#x` and `String(o)`.
 const PRIVATE_IN_MID: &str = "' in ";
 
@@ -926,6 +974,9 @@ fn json_syntax_error() -> IrNode {
 
 /// The NaN-boxed `null` jsval (see [`abi::NULL`]).
 const NULL_BITS: i64 = abi::NULL.cast_signed();
+
+/// The jsval bits of the number `-0` (the f64 sign bit alone).
+const NEG_ZERO_BITS: i64 = i64::MIN;
 
 /// The literal token strings the in-wasm `JSON.stringify` serializer concatenates:
 /// the three literal keywords plus the structural punctuation. They are
@@ -1058,6 +1109,24 @@ enum ProxyGate {
     Open,
 }
 
+/// The DESIGN.md §6.4 raw JSON gate: whether the program can call
+/// `JSON.rawJSON`, the only maker of a raw JSON object. When closed,
+/// `__json_rep` emits no raw JSON arm.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RawJsonGate {
+    /// No raw JSON object can exist.
+    Closed,
+    /// A raw JSON object may exist.
+    Open,
+}
+
+impl Helpers<'_> {
+    /// Whether the program can hold a raw JSON object (the raw JSON gate).
+    fn raw_json(self) -> bool {
+        self.raw_json_gate == RawJsonGate::Open
+    }
+}
+
 /// The DESIGN.md §6.11 `Reflect` reachability gate: whether the program can
 /// hold `%Reflect%` — it names `Reflect` (an identifier, a member or property
 /// name, a string) or reaches the global object. When closed, the thirteen
@@ -1101,6 +1170,21 @@ enum RegExpGate {
     /// their loaders are shaken out.
     Literals,
     /// A `RegExp` may exist and any pattern may reach the compiler.
+    Open,
+}
+
+/// The DESIGN.md §7.10.5 reachability gate: whether the program can reach
+/// explicit resource management — a `using` scope (an
+/// [`IrNode::DisposeMethod`]), a disposal name (an identifier, a member or
+/// property name, a string), the global object, or a condition that leaves
+/// the module whole. When closed, the disposal builtins are `unreachable`
+/// stubs, their realm entries are no shaking roots, and the `68..=75`
+/// `__prop_throw` modes are neither interned nor in its `select` chain.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DisposalGate {
+    /// No disposal builtin can run.
+    Closed,
+    /// A disposal builtin may run.
     Open,
 }
 
@@ -1298,6 +1382,9 @@ struct Helpers<'a> {
     /// Whether the program tests an intrinsics dirty bit (DESIGN.md §6.4). When
     /// `false`, `__set` / `__define` / `__delete` do not set the bits.
     dirty_tracking: bool,
+    /// Whether the program can call `JSON.rawJSON` (see
+    /// [`Helpers::raw_json`]).
+    raw_json_gate: RawJsonGate,
     /// Whether the program can reach binary data (DESIGN.md §6.4). When
     /// not, the collector and the renderer leave out their binary-data arms.
     binary: BinaryData,
@@ -1313,6 +1400,11 @@ struct Helpers<'a> {
     /// Whether the program can create a `RegExp` (design/regexp.md §3.8
     /// reachability gate; see [`Helpers::regexp`]).
     regexp_gate: RegExpGate,
+    /// Whether the program can reach explicit resource management
+    /// (DESIGN.md §7.10.5 reachability gate; see [`Helpers::disposal`]).
+    disposal_gate: DisposalGate,
+    /// The open name gates (DESIGN.md §6.4; see [`Helpers::name_gate`]).
+    name_gates: realm::NameGates,
     /// Base address of the Unicode tables (see [`unicode`]).
     unicode: i32,
     /// Base address of the `__fn_info` table (see [`FnLayout`]). The static
@@ -1593,6 +1685,18 @@ impl Helpers<'_> {
     /// reachability gate, [`Self::regexp_gate`]).
     fn regexp(self) -> bool {
         self.regexp_gate != RegExpGate::Closed
+    }
+
+    /// Whether the program can reach explicit resource management
+    /// (DESIGN.md §7.10.5 reachability gate, [`Self::disposal_gate`]).
+    fn disposal(self) -> bool {
+        self.disposal_gate == DisposalGate::Open
+    }
+
+    /// Whether the name gate `gate` is open: the program can reach its
+    /// builtins (DESIGN.md §6.4, [`sections::name_gates`]).
+    fn name_gate(self, gate: realm::NameGate) -> bool {
+        self.name_gates.open(gate)
     }
 
     /// Whether the engine can compile a pattern with `\p` / `\P` or the `v`
@@ -1969,6 +2073,9 @@ pub(crate) fn gc_stress_from_env() -> u32 {
 #[allow(clippy::too_many_lines)]
 pub fn emit(program: &IrProgram, options: CompileOptions) -> Vec<u8> {
     let mut module = Module::new();
+    // Without the disposal gate (DESIGN.md §7.10.5) the realm image leaves
+    // out the disposal objects; every layout query below must see that.
+    let _disposal_scope = realm::DisposalScope::enter(program_has_disposal(program));
 
     // Collect every distinct string literal and assign each a compile-time byte
     // offset in linear memory.

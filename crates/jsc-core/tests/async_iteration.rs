@@ -6,7 +6,7 @@
 
 mod common;
 
-use common::assert_output;
+use common::{assert_output, assert_uncaught};
 
 #[test]
 fn async_from_sync_next_resolves_awaited_values() {
@@ -330,6 +330,22 @@ fn from_async_awaits_a_sync_iterable_of_promises() {
     );
 }
 
+/// `Array.fromAsync` reached by a computed key with no wider call (`K = 0`):
+/// its reactions and the async-from-sync wrapper read the settled value
+/// from the spread argument array, fulfilled and rejected alike.
+#[test]
+fn from_async_through_a_computed_key_without_argument_slots() {
+    assert_uncaught(
+        "const from = [].constructor['from' + 'Async'];
+         const ok = (await from(...[[Promise.resolve(...['a']), 'b']])).join();
+         let sync = 'none', like = 'none';
+         try { await from(...[[Promise.reject(...['e1'])]]); } catch (e) { sync = e; }
+         try { await from(...[{ length: 1, 0: Promise.reject(...['e2']) }]); } catch (e) { like = e; }
+         throw ok + ' ' + sync + ' ' + like;",
+        "a,b e1 e2",
+    );
+}
+
 #[test]
 fn from_async_awaits_array_like_elements() {
     assert_output(
@@ -410,5 +426,46 @@ fn from_async_constructs_a_subclass() {
         "class A extends Array {}
          A.fromAsync([1]).then(a => console.log(a instanceof A, a[0], a.length));",
         "true 1 1\n",
+    );
+}
+
+// --- %AsyncIteratorPrototype%[@@asyncDispose] (DESIGN.md §7.10.4) ---------------
+
+#[test]
+fn async_iterator_prototype_async_dispose() {
+    assert_output(
+        "async function* ag() {}
+         const AIP = Object.getPrototypeOf(Object.getPrototypeOf(ag.prototype));
+         const f = AIP[Symbol.asyncDispose];
+         console.log(typeof f, f.length, f.name);
+         const it = Object.create(AIP);
+         let args = -1;
+         it.return = async function () { args = arguments.length; return 'x'; };
+         const p = it[Symbol.asyncDispose]();
+         console.log(p instanceof Promise);
+         p.then(v => console.log('fulfilled', v, args));",
+        "function 0 [Symbol.asyncDispose]\ntrue\nfulfilled undefined 0\n",
+    );
+    assert_output(
+        "async function* ag() {}
+         const AIP = Object.getPrototypeOf(Object.getPrototypeOf(ag.prototype));
+         const f = AIP[Symbol.asyncDispose];
+         f.call({}).then(v => console.log('none', v));
+         f.call({ return() { throw new Error('sync'); } }).catch(e => console.log('threw', e.message));
+         f.call({ return() { return Promise.reject(new Error('rej')); } }).catch(e => console.log('rejected', e.message));
+         f.call({ get return() { throw new Error('getter'); } }).catch(e => console.log('getter', e.message));
+         f.call({ return: 1 }).catch(e => console.log(e instanceof TypeError));",
+        "none undefined\nthrew sync\ngetter getter\ntrue\nrejected rej\n",
+    );
+}
+
+#[test]
+fn await_using_an_async_generator_returns_it() {
+    assert_output(
+        "const log = [];
+         async function* ag() { try { yield 1; yield 2; } finally { log.push('fin'); } }
+         async function main() { { await using it = ag(); log.push((await it.next()).value); } log.push('after'); }
+         main().then(() => console.log(log.join()));",
+        "1,fin,after\n",
     );
 }

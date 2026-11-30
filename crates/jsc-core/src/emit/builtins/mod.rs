@@ -29,12 +29,15 @@ mod ctor;
 mod data_view;
 mod date;
 mod date_parse;
+mod disposal;
 mod error;
 mod function;
 mod generator;
 mod global;
 mod iter;
 mod iterator;
+mod iterator_chunks;
+mod iterator_zip;
 mod json;
 mod map_set;
 mod namespace;
@@ -46,18 +49,22 @@ mod proxy;
 mod reflect;
 mod regexp;
 mod regexp_symbols;
+mod set_methods;
 mod string;
 mod symbol;
 mod typed_array;
 mod typed_array_methods;
+mod uri;
 mod weak;
 
 use crate::emit::realm::{ArrayCopyOp, DateBodyOp, DateSetOp, TypedArrayOp};
+pub(super) use crate::emit::realm::{NameGate, NameGates};
 pub(super) use array::{CallArg, call_spilling, emit_array_search};
 pub(super) use async_iter::{
     emit_async_iterator_complete, emit_async_iterator_next, emit_async_iterator_return,
     emit_iterator_result_check, emit_open_async_iterator,
 };
+pub(super) use disposal::{emit_dispose_method, strings as disposal_strings};
 pub(super) use iter::{
     CloseMode, ST_ARRAY, ST_GEN, ST_STRING, emit_get_iterator, emit_iter_classify,
     emit_iterator_close, emit_iterator_step, emit_iterator_value, emit_open_iterator,
@@ -107,10 +114,13 @@ fn arg_at(function: &mut FnBuilder<'_>, frame: Frame, i: u32, spread: u32, out: 
 /// The IR fragments the hand-written bodies emit with `K = k`, for the
 /// static-string scan; the binary-data ones only when `binary` (otherwise
 /// their bodies are stubs, [`gated_off`]).
-pub(super) fn fragments(k: u32, binary: bool) -> Vec<IrNode> {
+pub(super) fn fragments(k: u32, binary: bool, gates: NameGates) -> Vec<IrNode> {
     let mut nodes = array::fragments(k);
     nodes.extend(function::fragments(k));
     nodes.extend(map_set::fragments(k));
+    if gates.open(NameGate::SetMethods) {
+        nodes.extend(set_methods::fragments());
+    }
     nodes.extend(promise::fragments(k));
     nodes.extend(generator::fragments(k));
     nodes.extend(generator::async_fragments(k));
@@ -119,6 +129,7 @@ pub(super) fn fragments(k: u32, binary: bool) -> Vec<IrNode> {
     nodes.extend(iter::fragments(k));
     nodes.extend(async_iter::fragments(k));
     nodes.extend(iterator::fragments());
+    nodes.extend(iterator_chunks::fragments(gates));
     if binary {
         nodes.extend(array_buffer::fragments(k));
         nodes.extend(typed_array::fragments(k));
@@ -338,7 +349,14 @@ fn declare_error_scratch(b: &mut FnBuilder<'_>) {
 /// when `binary` (DESIGN.md §4.2), and the `BigInt` builtins' only when
 /// `bigints` (DESIGN.md §6.10.9): their bodies are otherwise stubs
 /// ([`gated_off`]) that look up none.
-pub(super) fn strings(binary: bool, bigints: bool) -> impl Iterator<Item = &'static str> {
+pub(super) fn strings(
+    binary: bool,
+    bigints: bool,
+    gates: NameGates,
+) -> impl Iterator<Item = &'static str> {
+    // A closed name gate's builtins are stubs ([`gated_off`]) and its helper
+    // arms are left out, so its strings are not interned (DESIGN.md §6.4).
+    let open = |gate| gates.open(gate);
     let binary_families = binary
         .then(|| {
             array_buffer::strings()
@@ -352,6 +370,9 @@ pub(super) fn strings(binary: bool, bigints: bool) -> impl Iterator<Item = &'sta
     object::STRINGS
         .into_iter()
         .chain(object_static::strings())
+        .chain(gated(open(NameGate::GroupBy), || {
+            object_static::GROUP_BY_STRINGS
+        }))
         .chain(function::STRINGS)
         .chain(error::STRINGS)
         .chain(array::strings())
@@ -360,8 +381,15 @@ pub(super) fn strings(binary: bool, bigints: bool) -> impl Iterator<Item = &'sta
         .chain(number::STRINGS)
         .chain(number::SUM_STRINGS)
         .chain(map_set::strings())
+        .chain(gated(open(NameGate::SetMethods), || set_methods::STRINGS))
+        .chain(set_methods::KEYS)
         .chain(weak::strings())
+        .chain(gated(open(NameGate::Upsert), map_set::upsert_strings))
+        .chain(gated(open(NameGate::Upsert), weak::upsert_strings))
         .chain(promise::strings())
+        .chain(gated(open(NameGate::PromiseKeyed), || {
+            promise::KEYED_STRINGS
+        }))
         .chain(generator::strings())
         .chain(generator::async_strings())
         .chain(json::strings())
@@ -369,11 +397,29 @@ pub(super) fn strings(binary: bool, bigints: bool) -> impl Iterator<Item = &'sta
         .chain(iter::strings())
         .chain(async_iter::strings())
         .chain(iterator::STRINGS)
+        .chain(gated(open(NameGate::IteratorZip), || iterator_zip::STRINGS))
+        .chain(iterator_zip::KEYS)
+        .chain(gated(open(NameGate::IteratorChunks), || {
+            iterator_chunks::CHUNK_STRINGS
+        }))
+        .chain(gated(open(NameGate::IteratorSearch), || {
+            iterator_chunks::SEARCH_STRINGS
+        }))
+        .chain(iterator_chunks::KEYS)
         .chain(binary_families)
         .chain(proxy_strings())
         .chain(bigints.then_some(bigint::STRINGS).into_iter().flatten())
         .chain(base64)
+        .chain(gated(open(NameGate::Uri), || uri::STRINGS))
         .chain([TYPE_ERROR_STACK_PREFIX])
+}
+
+/// `strings()` when `open`, else nothing.
+fn gated<I: IntoIterator<Item = &'static str>>(
+    open: bool,
+    strings: impl FnOnce() -> I,
+) -> impl Iterator<Item = &'static str> {
+    open.then(strings).into_iter().flatten()
 }
 
 /// The static strings only the `Proxy` builtins (with `proxies` open) and the
@@ -412,7 +458,10 @@ pub(super) fn emit_builtin(
 /// builtin ([`Builtin::is_bigint`]) while the `bigints` gate is closed
 /// (DESIGN.md §6.10.9), a `RegExp` builtin or `String.prototype.match` /
 /// `matchAll` / `search` (which `RegExpCreate`) while the `RegExp` gate is
-/// closed (design/regexp.md §3.8). Its body is then an `unreachable` stub
+/// closed (design/regexp.md §3.8), a disposal builtin
+/// ([`Builtin::is_disposal`]) while the disposal gate is closed (DESIGN.md
+/// §7.10.5), a builtin of a closed name gate ([`Builtin::name_gate`],
+/// DESIGN.md §6.4). Its body is then an `unreachable` stub
 /// that records no shake uses, so a name-only registry match (`"get"`,
 /// `"set"`, `"apply"`, ...) keeps nothing behind it.
 fn gated_off(builtin: Builtin, helpers: Helpers<'_>) -> bool {
@@ -421,11 +470,50 @@ fn gated_off(builtin: Builtin, helpers: Helpers<'_>) -> bool {
         Builtin::Reflect(_) => !helpers.reflect(),
         _ if builtin.is_bigint() => !helpers.bigints(),
         _ if builtin.is_regexp() => !helpers.regexp(),
+        _ if builtin.is_disposal() => !helpers.disposal(),
+        _ if builtin
+            .name_gate()
+            .is_some_and(|gate| !helpers.name_gate(gate)) =>
+        {
+            true
+        }
         Builtin::StringMethod(StringOp::Match | StringOp::MatchAll | StringOp::Search) => {
             !helpers.regexp()
         }
         _ => builtin.is_binary() && !helpers.has_binary(),
     }
+}
+
+/// The `Array` static and `%Array.prototype%` variants, the pattern
+/// [`emit_builtin_body`] routes to [`emit_array_family`].
+macro_rules! array_family {
+    () => {
+        Builtin::ArrayPush
+            | Builtin::ArrayPop
+            | Builtin::ArrayHof(_)
+            | Builtin::ArrayIndexOf
+            | Builtin::ArrayIncludes
+            | Builtin::ArrayJoin
+            | Builtin::ArraySlice
+            | Builtin::ArrayToString
+            | Builtin::ArrayToLocaleString
+            | Builtin::ArrayOf
+            | Builtin::ArrayFrom
+            | Builtin::ArrayAt
+            | Builtin::ArrayFind(_)
+            | Builtin::ArrayReduceRight
+            | Builtin::ArrayLastIndexOf
+            | Builtin::ArrayConcat
+            | Builtin::ArrayFlat { .. }
+            | Builtin::ArraySplice
+            | Builtin::ArraySort
+            | Builtin::ArrayReverse
+            | Builtin::ArrayShift
+            | Builtin::ArrayUnshift
+            | Builtin::ArrayFill
+            | Builtin::ArrayCopyWithin
+            | Builtin::ArrayCopy(_)
+    };
 }
 
 /// Emit the instructions of `builtin` into `f`, its frame's builder.
@@ -454,32 +542,7 @@ fn emit_builtin_body(
         | Builtin::BoundCall
         | Builtin::ThrowTypeError
         | Builtin::MethodCall => emit_function_family(builtin, f, frame, strings, helpers),
-        Builtin::ErrorToString => error::emit_to_string(f, frame, strings, helpers),
-        Builtin::ArrayPush
-        | Builtin::ArrayPop
-        | Builtin::ArrayHof(_)
-        | Builtin::ArrayIndexOf
-        | Builtin::ArrayIncludes
-        | Builtin::ArrayJoin
-        | Builtin::ArraySlice
-        | Builtin::ArrayToString
-        | Builtin::ArrayToLocaleString
-        | Builtin::ArrayOf
-        | Builtin::ArrayFrom
-        | Builtin::ArrayAt
-        | Builtin::ArrayFind(_)
-        | Builtin::ArrayReduceRight
-        | Builtin::ArrayLastIndexOf
-        | Builtin::ArrayConcat
-        | Builtin::ArrayFlat { .. }
-        | Builtin::ArraySplice
-        | Builtin::ArraySort
-        | Builtin::ArrayReverse
-        | Builtin::ArrayShift
-        | Builtin::ArrayUnshift
-        | Builtin::ArrayFill
-        | Builtin::ArrayCopyWithin
-        | Builtin::ArrayCopy(_) => emit_array_family(builtin, f, frame, strings, helpers),
+        array_family!() => emit_array_family(builtin, f, frame, strings, helpers),
         Builtin::StringMethod(_)
         | Builtin::StringToString
         | Builtin::StringValueOf
@@ -534,17 +597,46 @@ fn emit_builtin_body(
         | Builtin::ObjectStatic(_)
         | Builtin::IsArray
         | Builtin::DateNow => emit_fragment(builtin, f, frame, strings, helpers),
-        // `WeakOp`, `WeakCell`, `ArrayBuffer`, `DataView`, `TypedArray`, `Proxy`,
-        // `Reflect`, `Base64`.
-        _ => emit_handle_family(builtin, f, frame, strings, helpers),
+        Builtin::ErrorToString
+        | Builtin::ErrorIsError
+        | Builtin::ArrayBuffer(_)
+        | Builtin::DataView(_)
+        | Builtin::TypedArray(_)
+        | Builtin::Proxy(_)
+        | Builtin::Reflect(_)
+        | Builtin::Base64(_)
+        | Builtin::RegExp(_)
+        | Builtin::Uri(_)
+        | Builtin::SetMethod(_)
+        | Builtin::Disposal(_)
+        | Builtin::JsonRawJson
+        | Builtin::JsonIsRawJson
+        | Builtin::MapUpsert { .. }
+        | Builtin::GroupBy { .. } => emit_handle_family(builtin, f, frame, strings, helpers),
     }
 }
 
-/// Emit the body of a weak-collection ([`weak::emit`]), `ArrayBuffer`
-/// ([`array_buffer::emit`]), `DataView` ([`data_view::emit`]), typed-array
-/// ([`typed_array::emit`]) or `Proxy` ([`proxy::emit`]) builtin into `f`
-/// (the families with a type byte of their own), or a `Reflect` function
-/// ([`reflect::emit`]).
+/// The body of a builtin a family dispatch received although
+/// [`emit_builtin_body`] routes it elsewhere: an `unreachable` trap (valid
+/// wasm under any result type), never an empty body. [`emit_builtin_body`]
+/// matches every [`Builtin`] variant without a wildcard, so a new variant
+/// cannot compile without a route; this arm only catches a route that
+/// names the wrong family.
+fn misrouted(f: &mut FnBuilder<'_>) {
+    wasm!(f; Unreachable);
+}
+
+/// Emit the body of an `ArrayBuffer` ([`array_buffer::emit`]), `DataView`
+/// ([`data_view::emit`]), typed-array ([`typed_array::emit`]) or `Proxy`
+/// ([`proxy::emit`]) builtin into `f` (the families with a type byte of
+/// their own), a `Reflect` function ([`reflect::emit`]), a base64 / hex
+/// method ([`base64::emit`]), a `RegExp` builtin ([`regexp::emit`]), a URI
+/// function ([`uri::emit`]), a `Set` set method ([`set_methods::emit`]), an
+/// `Error` method ([`error::emit`]), a disposal builtin
+/// ([`disposal::emit`]), `JSON.rawJSON` / `isRawJSON` ([`json`]), a
+/// `getOrInsert(Computed)` ([`map_set::emit_upsert`], [`weak::emit_upsert`])
+/// or a `groupBy` ([`object_static::emit_group_by`]) (the variants
+/// [`emit_builtin_body`] routes here).
 fn emit_handle_family(
     builtin: Builtin,
     f: &mut FnBuilder<'_>,
@@ -553,6 +645,9 @@ fn emit_handle_family(
     helpers: Helpers<'_>,
 ) {
     match builtin {
+        Builtin::ErrorToString | Builtin::ErrorIsError => {
+            error::emit(builtin, f, frame, strings, helpers);
+        }
         Builtin::ArrayBuffer(_) => array_buffer::emit(builtin, f, frame, strings, helpers),
         Builtin::DataView(_) => data_view::emit(builtin, f, frame, strings, helpers),
         Builtin::TypedArray(op) if TypedArrayOp::METHODS.contains(&op) => {
@@ -563,7 +658,21 @@ fn emit_handle_family(
         Builtin::Reflect(op) => reflect::emit(op, f, frame, strings, helpers),
         Builtin::Base64(op) => base64::emit(op, f, frame, strings, helpers),
         Builtin::RegExp(op) => regexp::emit(op, f, frame, strings, helpers),
-        _ => weak::emit(builtin, f, frame, strings, helpers),
+        Builtin::Uri(op) => uri::emit(op, f, frame, strings, helpers),
+        Builtin::SetMethod(op) => set_methods::emit(op, f, frame, strings, helpers),
+        Builtin::Disposal(op) => disposal::emit(op, f, frame, strings, helpers),
+        Builtin::JsonRawJson => json::emit_raw_json(f, frame, strings, helpers),
+        Builtin::JsonIsRawJson => json::emit_is_raw_json(f, frame),
+        Builtin::MapUpsert {
+            weak: false,
+            computed,
+        } => map_set::emit_upsert(computed, f, frame, strings, helpers),
+        Builtin::MapUpsert {
+            weak: true,
+            computed,
+        } => weak::emit_upsert(computed, f, frame, strings, helpers),
+        Builtin::GroupBy { map } => object_static::emit_group_by(map, f, frame, strings, helpers),
+        _ => misrouted(f),
     }
 }
 
@@ -624,8 +733,7 @@ fn emit_prim(
     match builtin {
         Builtin::Symbol(op) => symbol::emit(op, f, frame, strings, helpers),
         Builtin::BigInt(op) => bigint::emit(op, f, frame, strings, helpers),
-        // Only the variants `emit_builtin` routes here reach this match.
-        _ => {}
+        _ => misrouted(f),
     }
 }
 
@@ -647,8 +755,7 @@ fn emit_string_family(
             string::emit_from_char_code(code_point, f, frame, strings, helpers);
         }
         Builtin::StringRaw => string::emit_raw(f, frame, strings, helpers),
-        // Only the variants `emit_builtin` routes here reach this match.
-        _ => {}
+        _ => misrouted(f),
     }
 }
 
@@ -717,8 +824,7 @@ fn emit_object_family(
             generator::emit_async_reaction(reaction, f, frame, strings, helpers);
         }
         Builtin::Species(op) => promise::emit_species(op, f, frame, strings, helpers),
-        // Only the variants `emit_builtin` routes here reach this match.
-        _ => {}
+        _ => misrouted(f),
     }
 }
 
@@ -741,7 +847,7 @@ fn emit_function_family(
         Builtin::BoundCall => function::emit_bound_call(f, frame, strings, helpers),
         Builtin::ThrowTypeError => function::emit_throw_type_error(f, frame, strings, helpers),
         Builtin::MethodCall => function::emit_method_call(f, frame, strings, helpers),
-        _ => {}
+        _ => misrouted(f),
     }
 }
 
@@ -789,8 +895,7 @@ fn emit_array_family(
         Builtin::ArrayCopy(ArrayCopyOp::ToSpliced) => {
             array::emit_to_spliced(f, frame, strings, helpers);
         }
-        // Only the variants `emit_builtin` routes here reach this match.
-        _ => {}
+        _ => misrouted(f),
     }
 }
 
@@ -827,8 +932,7 @@ fn emit_number_family(
         Builtin::BooleanToString => number::emit_boolean(false, f, frame, strings, helpers),
         Builtin::BooleanValueOf => number::emit_boolean(true, f, frame, strings, helpers),
         Builtin::MathSumPrecise => number::emit_sum_precise(f, frame, strings, helpers),
-        // Only the variants `emit_builtin` routes here reach this match.
-        _ => {}
+        _ => misrouted(f),
     }
 }
 

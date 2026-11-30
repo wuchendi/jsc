@@ -854,3 +854,198 @@ fn dynamic_member_key_opens_the_regexp_gate() {
         "`{indexed}` carries the engine strings"
     );
 }
+
+/// The disposal gate (DESIGN.md §7.10.5): `Symbol.dispose` found by a
+/// computed key runs the iterator dispose method with the shaken runtime too.
+#[test]
+fn dispose_symbol_by_a_computed_key() {
+    same(
+        r#"const k = "dis" + "pose"; const it = [1, 2][Symbol.iterator](); let n = 0;
+           it.return = function () { n++; return {}; }; it[Symbol[k]](); n"#,
+        "1",
+    );
+    same(
+        r#"const k = "Suppressed" + "Error"; new globalThis[k](1, 2).suppressed"#,
+        "2",
+    );
+    same(
+        "let s = ''; function f() { using x = { [Symbol.dispose]() { s += 'd' } }; } f(); s",
+        "d",
+    );
+}
+
+/// A program without explicit resource management does not carry the
+/// disposal `__prop_throw` fragments.
+#[test]
+fn disposal_strings_stay_behind_the_gate() {
+    let marker = b"Object does not have a ";
+    let carries = |wasm: &[u8]| wasm.windows(marker.len()).any(|w| w == marker);
+    let plain = compile_with("console.log(1)", options(false)).expect("compiles");
+    assert!(!carries(&plain));
+    let using = compile_with("{ using x = null; }", options(false)).expect("compiles");
+    assert!(carries(&using));
+}
+
+/// Explicit resource management's own texts: the stack and error names
+/// (keys, `name` / `@@toStringTag` values, builtin names), a stack member
+/// key and a stack error message.
+const DISPOSAL_TEXTS: [&str; 4] = [
+    "DisposableStack",
+    "SuppressedError",
+    "already disposed",
+    "disposeAsync",
+];
+
+/// Hello world carries none of the disposal texts, with the shaken or the
+/// full runtime: behind the closed disposal gate the realm image leaves out
+/// the stack and `%SuppressedError%` objects with their entries and names,
+/// and `%SuppressedError%`'s IR body interns nothing (DESIGN.md §7.10.5).
+/// A program that names one of them carries them.
+#[test]
+fn hello_world_carries_no_disposal_strings() {
+    for full_runtime in [false, true] {
+        let hello = compile_with("console.log('hi')", options(full_runtime)).expect("compiles");
+        for text in DISPOSAL_TEXTS {
+            assert!(
+                !carries(&hello, text),
+                "{text}, full_runtime = {full_runtime}"
+            );
+        }
+    }
+    for src in [
+        "typeof AsyncDisposableStack",
+        "typeof SuppressedError",
+        "{ using x = null; }",
+    ] {
+        let named = compile_with(src, options(false)).expect("compiles");
+        assert!(carries(&named, "DisposableStack"), "{src}");
+        assert!(carries(&named, "SuppressedError"), "{src}");
+    }
+    same(
+        "typeof DisposableStack + typeof SuppressedError",
+        "functionfunction",
+    );
+}
+
+/// The `Set.prototype` set methods are kept only by a program that names
+/// them: a `Set` program that does not carries none of their bodies.
+#[test]
+fn set_methods_are_kept_only_when_named() {
+    let plain = "const s = new Set([1, 2]); s.add(3); s.size";
+    let named = "const s = new Set([1, 2]); s.add(3); s.union(new Set([4])).size";
+    let (plain_size, named_size) = (size(plain, false), size(named, false));
+    assert!(
+        plain_size + 500 < named_size,
+        "{plain_size} vs {named_size}"
+    );
+    same(plain, "3");
+    same(named, "4");
+}
+
+/// One text per name-gated family (DESIGN.md §6.4) that only that family's
+/// bodies look up, a program naming one builtin of the family, and what it
+/// prints: the set methods, the URI functions, `Promise.try` / keyed
+/// combinators, `Iterator.concat` / `zip` / `zipKeyed`, `chunks` /
+/// `windows`, `includes` / `join`, `getOrInsert` / `getOrInsertComputed`,
+/// `Object.groupBy` / `Map.groupBy`.
+const NAME_GATED: [(&str, &str, &str); 8] = [
+    (
+        "The set-like argument is not an object",
+        "new Set([1]).union(new Set([2])).size",
+        "2",
+    ),
+    ("URI malformed", "encodeURIComponent('a b').length", "5"),
+    (
+        "Promise.try callback is not a function",
+        "Promise.try(() => 1) instanceof Promise",
+        "true",
+    ),
+    (
+        "Iterator.zip mode must be shortest, longest or strict",
+        "Iterator.zip([[1], [2]]).next().value.length",
+        "2",
+    ),
+    (
+        "only-full",
+        "[1, 2, 3].values().chunks(2).next().value.length",
+        "2",
+    ),
+    (
+        "skippedElements must be an integral Number or Infinity",
+        "[1].values().includes(1)",
+        "true",
+    ),
+    (
+        "Map.prototype.getOrInsertComputed callback is not a function",
+        "new Map().getOrInsert(1, 2)",
+        "2",
+    ),
+    (
+        "Object.groupBy callback is not a function",
+        "Object.groupBy([1, 2, 3], (v) => v % 2)[1].length",
+        "2",
+    ),
+];
+
+/// A program that names no builtin of a name-gated family carries none of
+/// its static strings, shaken or not (its bodies are `unreachable` stubs).
+#[test]
+fn name_gated_strings_are_absent_when_unnamed() {
+    for full_runtime in [false, true] {
+        let hello = compile_with("console.log('hi')", options(full_runtime)).expect("compiles");
+        for (text, _, _) in NAME_GATED {
+            assert!(
+                !carries(&hello, text),
+                "hello world (full_runtime = {full_runtime}) carries `{text}`"
+            );
+        }
+    }
+}
+
+/// Naming one builtin of a family brings its strings back (and only its
+/// own), and the builtin runs.
+#[test]
+fn naming_a_gated_builtin_keeps_its_family() {
+    for (i, (text, src, expected)) in NAME_GATED.into_iter().enumerate() {
+        let wasm = compile_with(src, options(false)).expect("compiles");
+        assert!(carries(&wasm, text), "`{src}` lacks `{text}`");
+        for (j, (other, _, _)) in NAME_GATED.into_iter().enumerate() {
+            if i != j {
+                assert!(!carries(&wasm, other), "`{src}` carries `{other}`");
+            }
+        }
+        same(src, expected);
+    }
+}
+
+/// A program left whole (a dynamic key) keeps every name-gated family: its
+/// builtins are reachable by names no body mentions.
+#[test]
+fn whole_module_keeps_every_gated_family() {
+    let src = "const o = {}; const k = 'a' + 'b'; o[k] = 1; o.ab";
+    let wasm = compile_with(src, options(false)).expect("compiles");
+    for (text, _, _) in NAME_GATED {
+        assert!(carries(&wasm, text), "whole module lacks `{text}`");
+    }
+    same(src, "1");
+    same(
+        "const s = new Set([1]); const m = 'uni' + 'on'; s[m](new Set([2])).size",
+        "2",
+    );
+}
+
+/// The lazy helpers' `next` / `return` run without the concat / zip and
+/// chunking arms, which only their name gates keep.
+#[test]
+fn iterator_helpers_run_without_the_gated_arms() {
+    same(
+        "const it = [1, 2, 3].values().map((x) => x * 2).filter((x) => x > 2); \
+         const a = it.next().value; [a, it.return().done, it.next().done].join()",
+        "4,true,true",
+    );
+    same(
+        "const it = [[1], [2, 3]].values().flatMap((x) => x).drop(1).take(1); \
+         const a = it.next().value; a + ',' + it.next().done",
+        "2,true",
+    );
+}

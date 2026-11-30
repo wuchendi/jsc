@@ -197,6 +197,9 @@ fn emit_define_entry(
             emit_node(expr, function, scratch, strings, helpers);
             function.instruction(&Instruction::I32Const(1));
             function.instruction(&Instruction::Call(helpers.to_key));
+            // A converted key may be a fresh string: the value below can
+            // allocate, so the stacked key is rooted until `__define` takes it.
+            function.root_temp(TempClass::Base);
         }
     }
     if let IrNode::MakeAccessor { getter, setter } = value {
@@ -2022,6 +2025,10 @@ pub(super) fn emit_map_op<S: Sink>(
             function.instruction(&Instruction::LocalGet(handle));
             function.instruction(&Instruction::I32WrapI64);
             push_arg(function, 0);
+            // The key waits on the stack while the value evaluates: a function
+            // literal argument is passed in place and allocates, so a fresh
+            // closure key is rooted until `__map_set` takes it.
+            function.root_node(args.first().unwrap_or(&IrNode::Undefined));
             push_arg(function, 1);
             function.instruction(&Instruction::Call(helpers.map_set));
             function.instruction(&Instruction::LocalGet(handle));
@@ -3270,12 +3277,17 @@ pub(super) fn emit_prop_throw(
     concat(&mut function);
     function.instruction(&Instruction::Else);
     // prefix(mode) + String(key) + suffix(mode), each fragment picked from
-    // PROP_KEYED_MSGS by a `select` chain on `mode`.
+    // PROP_KEYED_MSGS by a `select` chain on `mode`. The disposal modes'
+    // arms exist only behind the disposal gate (DESIGN.md §7.10.5).
+    let disposal = helpers.disposal();
     let pick = |function: &mut FnBuilder<'_>,
                 part: fn(&(i32, &'static str, &'static str)) -> &'static str| {
         let [first, rest @ ..] = &PROP_KEYED_MSGS;
         function.instruction(&Instruction::I32Const(at(part(first))));
-        for entry in rest {
+        for entry in rest
+            .iter()
+            .filter(|entry| disposal || !is_disposal_prop_mode(entry.0))
+        {
             function.instruction(&Instruction::I32Const(at(part(entry))));
             function.instruction(&Instruction::LocalGet(mode));
             function.instruction(&Instruction::I32Const(entry.0));

@@ -292,8 +292,7 @@ pub(super) fn emit(
             emit_access(op, f, frame, strings, helpers);
         }
         Builtin::DataView(op) => emit_getter(op, f, frame, strings, helpers),
-        // Only the variants `emit_builtin` routes here reach this match.
-        _ => {}
+        _ => misrouted(f),
     }
 }
 

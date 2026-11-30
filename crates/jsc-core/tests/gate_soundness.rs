@@ -188,3 +188,36 @@ fn gate_closed_helpers_without_bigint_arms() {
         "true",
     );
 }
+
+/// The disposal gate (DESIGN.md §7.10.5) opens on the global object: a
+/// `SuppressedError` found by a computed name constructs.
+#[test]
+fn computed_global_suppressed_error() {
+    prints(
+        r#"let k = "Suppressed" + "Error"; const e = new globalThis[k](1, 2, "m"); console.log(e.error, e.suppressed, e.message)"#,
+        "1 2 m",
+    );
+    prints(
+        r#"let k = "async" + "Dispose"; console.log(typeof Symbol[k], String(Symbol[k]))"#,
+        "symbol Symbol(Symbol.asyncDispose)",
+    );
+}
+
+/// The disposal gate opens on the `SuppressedError` identifier, which lowers
+/// to the constructor intrinsic rather than a global lookup: constructed by
+/// name or subclassed, its body runs with the shaken and the full runtime.
+#[test]
+fn named_suppressed_error_opens_the_disposal_gate() {
+    prints(
+        r#"const e = new SuppressedError(1, 2, "m"); console.log(e.error, e.suppressed, e.message)"#,
+        "1 2 m",
+    );
+    prints(
+        r#"class E extends SuppressedError {} const e = new E(1, 2, "m"); console.log(e instanceof SuppressedError, e.error, e.message)"#,
+        "true 1 m",
+    );
+    prints(
+        r#"const S = SuppressedError; console.log(S.name, S.length, S.prototype.name, String(S(0, 0, "x")))"#,
+        "SuppressedError 3 SuppressedError SuppressedError: x",
+    );
+}

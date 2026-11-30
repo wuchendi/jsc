@@ -5,6 +5,8 @@
 //!   `var` (a block, a `switch` case block, a function body, the script);
 //!   in a block every function declaration is lexical, at a function's (or
 //!   the script's) top level it is var-scoped;
+//! - a name bound by a `for` / `for-in` / `for-of` head's `let`, `const` or
+//!   `using` declaration that the loop body declares by `var`;
 //! - a parameter redeclared lexically in its function's body, a catch
 //!   parameter redeclared lexically in its block (or by `var` when it is a
 //!   destructuring pattern), a duplicate name in a catch parameter, and a
@@ -37,7 +39,11 @@
 //!   valid);
 //! - an `AwaitExpression` in an arrow function's parameters (an arrow nested
 //!   in an async body, where `await` parses as one; nested functions and
-//!   arrows are not searched, per `Contains`).
+//!   arrows are not searched, per `Contains`);
+//! - a `using` / `await using` declaration directly in the script's (or
+//!   module's) outermost statement list or directly in a `case` / `default`
+//!   clause (DESIGN.md §7.10.1; its other rules are swc's, and its bound
+//!   names join the lexical checks above like a `const`'s).
 
 use std::collections::HashMap;
 
@@ -48,7 +54,7 @@ use swc_ecma_ast::{
     ForHead, Function, FunctionBody, Ident, Key, MemberProp, MethodKind, ObjectLit, ObjectPatProp,
     OptChainBase, ParamOrTsParamProp, Pat, PrivateName, Program, Prop, PropOrSpread, Regex,
     ReturnStmt, StaticBlock, Stmt, SwitchStmt, UnaryExpr, UnaryOp, VarDeclKind, VarDeclOrExpr,
-    YieldExpr,
+    VarDeclarator, YieldExpr,
 };
 use swc_ecma_visit::{Visit, VisitWith};
 
@@ -58,9 +64,14 @@ use crate::error::CompileError;
 pub(super) fn check(program: &Program) -> anyhow::Result<()> {
     let mut checker = Checker::default();
     match program {
-        Program::Script(script) => checker.body(&[], script.body.iter()),
+        Program::Script(script) => {
+            checker.no_using(script.body.iter(), "at the top level of a script");
+            checker.body(&[], script.body.iter());
+        }
         Program::Module(module) => {
-            checker.body(&[], module.body.iter().filter_map(|item| item.as_stmt()));
+            let stmts = module.body.iter().filter_map(|item| item.as_stmt());
+            checker.no_using(stmts.clone(), "at the top level of a script");
+            checker.body(&[], stmts);
         }
     }
     checker.error.map_or(Ok(()), |e| Err(e.into()))
@@ -203,6 +214,36 @@ impl Checker {
         }
     }
 
+    /// Reject a name bound by a `for` head's lexical declaration `decls`
+    /// that the loop `body` also declares by `var`.
+    fn for_declaration(&mut self, decls: &[VarDeclarator], body: &Stmt) {
+        let mut names = Vec::new();
+        for d in decls {
+            pat_names(&d.name, &mut names);
+        }
+        let mut vars = Vec::new();
+        var_names(body, &mut vars);
+        for (name, span) in vars {
+            if names.iter().any(|(n, _)| *n == name) {
+                self.fail(span, already_declared(&name));
+            }
+        }
+    }
+
+    /// Reject a `using` / `await using` declaration directly in `stmts`,
+    /// placed `where`.
+    fn no_using<'a>(&mut self, stmts: impl Iterator<Item = &'a Stmt>, where_: &str) {
+        for stmt in stmts {
+            if let Stmt::Decl(Decl::Using(u)) = stmt {
+                let form = if u.is_await { "await using" } else { "using" };
+                self.fail(
+                    u.span,
+                    format!("`{form}` declarations are not allowed {where_}"),
+                );
+            }
+        }
+    }
+
     /// Reject an `async function` declaration as the body of a statement.
     fn statement_position(&mut self, stmt: &Stmt) {
         if let Stmt::Decl(Decl::Fn(f)) = stmt
@@ -334,6 +375,10 @@ impl Visit for Checker {
     }
 
     fn visit_switch_stmt(&mut self, s: &SwitchStmt) {
+        self.no_using(
+            s.cases.iter().flat_map(|c| c.cons.iter()),
+            "directly in a `case` or `default` clause",
+        );
         self.scope(s.cases.iter().flat_map(|c| c.cons.iter()), true, &[]);
         s.visit_children_with(self);
     }
@@ -376,9 +421,25 @@ impl Visit for Checker {
             }
             Stmt::While(w) => self.statement_position(&w.body),
             Stmt::DoWhile(w) => self.statement_position(&w.body),
-            Stmt::For(f) => self.statement_position(&f.body),
-            Stmt::ForIn(f) => self.statement_position(&f.body),
-            Stmt::ForOf(f) => self.statement_position(&f.body),
+            Stmt::For(f) => {
+                self.statement_position(&f.body);
+                if let Some(VarDeclOrExpr::VarDecl(v)) = &f.init
+                    && v.kind != VarDeclKind::Var
+                {
+                    self.for_declaration(&v.decls, &f.body);
+                }
+            }
+            Stmt::ForIn(swc_ecma_ast::ForInStmt { left, body, .. })
+            | Stmt::ForOf(swc_ecma_ast::ForOfStmt { left, body, .. }) => {
+                self.statement_position(body);
+                match left {
+                    ForHead::VarDecl(v) if v.kind != VarDeclKind::Var => {
+                        self.for_declaration(&v.decls, body);
+                    }
+                    ForHead::UsingDecl(u) => self.for_declaration(&u.decls, body),
+                    _ => {}
+                }
+            }
             Stmt::Labeled(l) => {
                 // A labelled function declaration is sloppy-mode-only (B.3.1);
                 // every function here is strict.
@@ -610,14 +671,19 @@ fn already_declared(name: &str) -> String {
     format!("`{name}` has already been declared")
 }
 
-/// The lexically declared names of a statement list (`let`/`const`/`class`,
-/// and function declarations when `block`), in source order.
+/// The lexically declared names of a statement list (`let`/`const`/`using`/
+/// `class`, and function declarations when `block`), in source order.
 fn lexical_names<'a>(stmts: impl Iterator<Item = &'a Stmt>, block: bool) -> Vec<(String, Span)> {
     let mut out = Vec::new();
     for stmt in stmts {
         match stmt {
             Stmt::Decl(Decl::Var(v)) if v.kind != VarDeclKind::Var => {
                 for d in &v.decls {
+                    pat_names(&d.name, &mut out);
+                }
+            }
+            Stmt::Decl(Decl::Using(u)) => {
+                for d in &u.decls {
                     pat_names(&d.name, &mut out);
                 }
             }

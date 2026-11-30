@@ -81,6 +81,18 @@ fn gc_keeps_partially_built_literals() {
     );
 }
 
+/// A computed or numeric object-literal key converted to a fresh string
+/// survives the allocations of its value (and of an accessor half).
+#[test]
+fn gc_keeps_computed_literal_keys() {
+    same_under_stress(
+        "const k = 'k' + 1;
+         let o = { 42: 'v' + 1, [k + 2]: 'w' + 2, [3.5]: String(7), get [k + 'g']() { return 'g' + 1 } };
+         console.log(Object.keys(o).join(), o[42], o.k12, o['3.5'], o.k1g);",
+        "42,k12,3.5,k1g v1 w2 7 g1\n",
+    );
+}
+
 /// A suspended generator's frame (its `env` cells) survives collections
 /// between resumptions.
 #[test]
@@ -501,6 +513,97 @@ fn gc_spread_construct_args_survive() {
          const x = new F(...a), y = new D(...a);
          console.log(x.v, x instanceof F, y.w, y instanceof D);",
         "a0,a1,a2,a3,a4,a5,a6,a7,a8,a9 true a0|a1|a2|a3|a4|a5|a6|a7|a8|a9 true\n",
+    );
+}
+
+/// `m.set(k, v)` on a `Map` passes function-literal arguments in place: the
+/// key closure waits on the operand stack while the value closure (and its
+/// environment) is allocated, so it is rooted until `__map_set` takes it
+/// (a freed key would come back as the value's reused block).
+#[test]
+fn gc_map_set_closure_key_survives() {
+    same_under_stress(
+        "const m = new Map();
+         m.set(() => 'k' + 1, () => 'v' + 2);
+         function f(x) { const n = new Map(); n.set(() => x + 'a', () => x + 'b'); return n; }
+         const e = [...m][0], g = [...f('z')][0];
+         console.log(e[0](), e[1](), m.size, g[0](), g[1]());",
+        "k1 v2 1 za zb\n",
+    );
+}
+
+/// Member writes with run-time computed keys and allocating values: plain,
+/// compound, logical and update assignment, `delete` and `in` (key and
+/// receiver are rooted operands, then rooted scratch locals).
+#[test]
+fn gc_computed_member_writes_survive() {
+    same_under_stress(
+        "const o = {}, a = [];
+         for (let i = 0; i < 3; i++) { o['k' + i] = ['v' + i]; a[i] = { s: 's' + i }; }
+         o['k' + 0] += 'x' + 1;
+         o['n' + 1] ??= ['d' + 2];
+         let c = { ['c' + 1]: 0 }; c['c' + 1]++;
+         delete o['k' + 2];
+         console.log(JSON.stringify(o), a.map(e => e.s).join(), c.c1, ('k' + 1) in o);",
+        "{\"k0\":\"v0x1\",\"k1\":[\"v1\"],\"n1\":[\"d2\"]} s0,s1,s2 1 true\n",
+    );
+}
+
+/// Class members with computed names (methods, fields, static fields,
+/// accessors) whose values allocate, and `super[k]` reads and calls.
+#[test]
+fn gc_class_computed_members_survive() {
+    same_under_stress(
+        "const p = 'm';
+         class B { [p + 1]() { return 'b' + 1; } }
+         class C extends B {
+           static [p + 's'] = ['st' + 1];
+           [p + 'f'] = { f: 'fv' + 1 };
+           get [p + 'g']() { return 'gv' + 1; }
+           [p + 2]() { return super[p + 1]() + super[p + 1].name; }
+         }
+         const ci = new C();
+         console.log(C.ms[0], ci.mf.f, ci.mg, ci.m2());",
+        "st1 fv1 gv1 b1m1\n",
+    );
+}
+
+/// Destructuring with computed keys and allocating defaults, in a
+/// declaration, an assignment pattern with a member target, and a parameter.
+#[test]
+fn gc_destructuring_computed_keys_survive() {
+    same_under_stress(
+        "const { ['k' + 1]: d1 = ['x' + 1], ['k' + 2]: d2 = 'y' + 2 } = { k1: 'a' + 1 };
+         let t = {}; ({ ['k' + 1]: t['q' + 1] } = { k1: ['z' + 3] });
+         function h({ ['p' + 1]: v = { w: 'w' + 1 } }) { return v.w; }
+         console.log(d1, d2, t.q1[0], h({}));",
+        "a1 y2 z3 w1\n",
+    );
+}
+
+/// Calls through computed members: an optional chain, a spread method call,
+/// a short-circuited optional call and `new` of a computed member.
+#[test]
+fn gc_computed_member_calls_survive() {
+    same_under_stress(
+        "const obj = { f1(x) { return x + this.tag; }, tag: 't' + 1, K: function (v) { this.v = v; } };
+         const n = 'f', kname = 'K';
+         console.log(obj?.[n + 1]('a' + 1), obj[n + 1](...['b' + 2]), obj?.[n + 9]?.(1), new obj[kname]('c' + 3).v);",
+        "a1t1 b2t1 undefined c3\n",
+    );
+}
+
+/// Template literals, tagged templates and `for-of` into a computed member
+/// target, each with allocating parts.
+#[test]
+fn gc_templates_and_for_of_member_target_survive() {
+    same_under_stress(
+        "function tag(s, ...v) { return s.raw.join('|') + v.join('+'); }
+         const xs = [['e' + 1], ['e' + 2]], sink = {};
+         let j = 0;
+         for (sink['r' + j++] of xs);
+         console.log(`${'u' + 1}-${['v' + 2]}`, tag`a${'w' + 3}b${{ toString() { return 'x' + 4; } }}c`, JSON.stringify(sink));",
+        "u1-v2 a|b|cw3+x4 {\"r0\":[\"e1\"],\"r1\":[\"e2\"]}\n",
     );
 }
 

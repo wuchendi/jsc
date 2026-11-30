@@ -11,6 +11,7 @@ pub(super) fn scan_stmt_arity(stmt: &Stmt) -> usize {
     match stmt {
         Stmt::Expr(e) => scan_expr_arity(&e.expr),
         Stmt::Decl(Decl::Var(v)) => scan_var_decl_arity(v),
+        Stmt::Decl(Decl::Using(u)) => scan_declarators_arity(&u.decls),
         Stmt::Decl(Decl::Fn(f)) => scan_function_arity(&f.function),
         Stmt::Decl(Decl::Class(c)) => scan_class_arity(&c.class),
         Stmt::Return(r) => r.arg.as_deref().map_or(0, scan_expr_arity),
@@ -75,7 +76,13 @@ pub(super) fn scan_stmt_arity(stmt: &Stmt) -> usize {
 /// declaration: each binding pattern (its destructuring defaults) and
 /// initializer.
 fn scan_var_decl_arity(v: &swc_ecma_ast::VarDecl) -> usize {
-    v.decls
+    scan_declarators_arity(&v.decls)
+}
+
+/// The greatest function arity reachable through a declarator list (a
+/// `var`/`let`/`const` or `using` declaration).
+fn scan_declarators_arity(decls: &[swc_ecma_ast::VarDeclarator]) -> usize {
+    decls
         .iter()
         .map(|d| scan_pat_arity(&d.name).max(d.init.as_deref().map_or(0, scan_expr_arity)))
         .max()
@@ -87,7 +94,7 @@ fn scan_for_head_arity(head: &ForHead) -> usize {
     match head {
         ForHead::VarDecl(v) => scan_var_decl_arity(v),
         ForHead::Pat(p) => scan_pat_arity(p),
-        ForHead::UsingDecl(_) => 0,
+        ForHead::UsingDecl(u) => scan_declarators_arity(&u.decls),
     }
 }
 

@@ -7,7 +7,7 @@
 //! `toString`, and the read-only assignment message (no receiver tag).
 
 mod common;
-use common::assert_output;
+use common::{assert_output, assert_same_under_gc_stress};
 
 /// Shared helpers: `t(f)` / `tn(f)` run `f` and render its error (name and
 /// message / name only).
@@ -486,4 +486,78 @@ fn legacy_accessor_methods() {
             "undefined undefined undefined\n",
         ),
     ]);
+}
+
+/// `Object.groupBy`: property keys (`ToPropertyKey`, so `1`, `'1'` and an
+/// object whose `toString` returns `1` share a group) into a `null`-prototype
+/// object of arrays in first-seen order; the callback gets `(value, k)` with
+/// `this = undefined`; `RequireObjectCoercible` / `IsCallable` /
+/// `GetIterator` failures are `TypeError`s and a throw from the callback or
+/// the key conversion closes the iterator.
+#[test]
+fn group_by() {
+    check(&[
+        (
+            r"console.log(typeof Object.groupBy, Object.groupBy.name, Object.groupBy.length, tn(function () { new Object.groupBy([], function () {}) }))",
+            "function groupBy 2 TypeError\n",
+        ),
+        (
+            r"let d = Object.getOwnPropertyDescriptor(Object, 'groupBy'); console.log(d.writable, d.enumerable, d.configurable)",
+            "true false true\n",
+        ),
+        (
+            r"let o = Object.groupBy([1, 2, 3], function (i) { return i % 2 === 0 ? 'even' : 'odd' }); console.log(Object.getPrototypeOf(o), o.hasOwnProperty, Object.keys(o).join(), o.odd.join(), o.even.join(), Array.isArray(o.odd))",
+            "null undefined odd,even 1,3 2 true\n",
+        ),
+        (
+            r"let s = {toString: function () { return 1 }}; let o = Object.groupBy([1, '1', s], function (v) { return v }); console.log(Object.keys(o).join(), o['1'].length, o['1'][2] === s)",
+            "1 3 true\n",
+        ),
+        (
+            r"let o = Object.groupBy([-0, 0], function (v) { return v }); console.log(Object.keys(o).join(), o['0'].length)",
+            "0 2\n",
+        ),
+        (
+            r"let k = Symbol('k'); let o = Object.groupBy([1, 2], function () { return k }); console.log(Object.keys(o).length, o[k].join())",
+            "0 1,2\n",
+        ),
+        (
+            r"let o = Object.groupBy(['b', 'a', 'b', 'c'], function (v, i) { return i > 1 ? 2 : v }); console.log(Object.keys(o).join(), o[2].join())",
+            "2,b,a b,c\n",
+        ),
+        (
+            r"let seen = []; Object.groupBy([5, 6], function (v, i) { seen.push(v + ':' + i + ':' + (this === undefined) + ':' + arguments.length); return null }); console.log(seen.join())",
+            "5:0:true:2,6:1:true:2\n",
+        ),
+        (
+            r"let o = Object.groupBy('🥰💩🙏😈', function (c) { return c < '🙏' ? 'before' : 'after' }); console.log(Object.keys(o).join(), o.before.join(''), o.after.join(''))",
+            "after,before 💩😈 🥰🙏\n",
+        ),
+        (
+            r"console.log(Object.keys(Object.groupBy([], function () { return 'x' })).length, Object.keys(Object.groupBy(new Map([[1, 2]]), function (e) { return e[0] })).join())",
+            "0 1\n",
+        ),
+        (
+            r"console.log(tn(function () { Object.groupBy([], null) }), tn(function () { Object.groupBy([], {}) }), tn(function () { Object.groupBy(null, function () {}) }), tn(function () { Object.groupBy(undefined, function () {}) }), tn(function () { Object.groupBy(1, function () {}) }), tn(function () { Object.groupBy({[Symbol.iterator]: undefined}, function () {}) }))",
+            "TypeError TypeError TypeError TypeError TypeError TypeError\n",
+        ),
+        (
+            r"let closed = 0; let it = {[Symbol.iterator]: function () { return {next: function () { return {done: false, value: 1} }, return: function () { closed++; return {} }} }}; console.log(tn(function () { Object.groupBy(it, function () { return {toString: function () { throw new RangeError('k') }} }) }), closed, tn(function () { Object.groupBy(it, function () { throw new SyntaxError('c') }) }), closed)",
+            "RangeError 1 SyntaxError 2\n",
+        ),
+        (
+            r"let closed = 0; let it = {[Symbol.iterator]: function () { return {next: function () { throw new RangeError('n') }, return: function () { closed++; return {} }} }}; console.log(tn(function () { Object.groupBy(it, function () { return 1 }) }), closed)",
+            "RangeError 0\n",
+        ),
+    ]);
+}
+
+#[test]
+fn group_by_under_gc_stress() {
+    assert_same_under_gc_stress(
+        "const xs = []; for (let i = 0; i < 200; i++) xs.push('v' + i); \
+         const o = Object.groupBy(xs, (v, i) => 'g' + (i % 5)); \
+         console.log(Object.keys(o).join(), o.g0.length, o.g4[39], o.g2.slice(0, 2).join())",
+        "g0,g1,g2,g3,g4 40 v199 v2,v7\n",
+    );
 }

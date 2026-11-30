@@ -1289,8 +1289,12 @@ const ITER_ITERATED_OFFSET: u32 = abi::OBJ_PREFIX_SIZE;
 const ITER_KIND_OFFSET: u32 = abi::OBJ_PREFIX_SIZE + 12;
 /// The first `kind` with the wrapped record `[[Iterator]]` @32 /
 /// `[[NextMethod]]` @40: the `Iterator.from` wrapper (`16`), the lazy
-/// helpers (`17..=21`, `emit/builtins/iterator.rs`) and the async-from-sync
-/// iterator (`32`, `emit/builtins/async_iter.rs`); the `RegExp` String
+/// helpers (`17..=21`, `emit/builtins/iterator.rs`), the concat and zip
+/// helpers (`23`, `24`, `emit/builtins/iterator_zip.rs`), the chunks and
+/// windows helpers (`25`, `26`, `emit/builtins/iterator_chunks.rs`; all four
+/// keep their references at `@16` / `@32` / `@40`) and the async-from-sync
+/// iterator (`32`,
+/// `emit/builtins/async_iter.rs`); the `RegExp` String
 /// Iterator (`22`, `emit/builtins/regexp_symbols.rs`) keeps
 /// `[[IteratingRegExp]]` @16, `[[IteratedString]]` @32 and `undefined` @40
 /// under the same rule.
@@ -1536,6 +1540,17 @@ fn emit_trace(helpers: Helpers<'_>, leaves: &LeafSet) -> Function {
         jsval(&mut f, abi::REGEXP_SOURCE_OFFSET);
         jsval(&mut f, abi::REGEXP_FLAGS_OFFSET);
         raw(&mut f, abi::REGEXP_PROGRAM_OFFSET);
+        wasm!(f; End);
+    }
+    // A `DisposableStack` / `AsyncDisposableStack` (DESIGN.md §7.10.6): its
+    // `[[DisposeCapability]]`. Only a program behind the disposal gate can
+    // create one.
+    if helpers.disposal() {
+        wasm!(f;
+            LocalGet(ty), I32Const(i32::from(abi::CLASS_DISPOSABLE_STACK)), I32Eq,
+            If(BlockType::Empty),
+        );
+        jsval(&mut f, abi::DSTACK_CAP_OFFSET);
         wasm!(f; End);
     }
     wasm!(f; End, End);

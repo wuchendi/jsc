@@ -18,6 +18,50 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
 
+use std::cell::Cell;
+
+thread_local! {
+    /// Whether the module being emitted can reach explicit resource
+    /// management ([`Helpers::disposal`](super::Helpers), DESIGN.md
+    /// §7.10.5). `true` outside [`DisposalScope`], the sound default (the
+    /// full image).
+    static DISPOSAL: Cell<bool> = const { Cell::new(true) };
+}
+
+/// Publishes the disposal gate to [`registry`] and [`intrinsics`] for the
+/// emission of one module: while it is closed the image carries no
+/// [`Intrinsic::is_disposal`] object, nor the entries on or naming one
+/// (and so no method or accessor block of theirs, nor their key strings).
+/// Dropping it restores the gate it replaced, so scopes nest (a test that
+/// lays a module out under the program's scope around `emit`, whose own
+/// scope must not reopen the gate on its way out).
+pub(super) struct DisposalScope {
+    previous: bool,
+}
+
+impl DisposalScope {
+    /// Enter the emission of a module whose disposal gate is `open`.
+    pub(super) fn enter(open: bool) -> Self {
+        Self {
+            previous: DISPOSAL.replace(open),
+        }
+    }
+
+    /// Enter the scope [`emit`](super::emit) enters for `program`, for a
+    /// test that lays out its strings, realm or function sections outside
+    /// `emit` and must see the same layout.
+    #[cfg(test)]
+    pub(super) fn of(program: &IrProgram) -> Self {
+        Self::enter(program_has_disposal(program))
+    }
+}
+
+impl Drop for DisposalScope {
+    fn drop(&mut self) {
+        DISPOSAL.set(self.previous);
+    }
+}
+
 /// An intrinsic object of the realm image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Intrinsic {
@@ -104,6 +148,15 @@ pub(super) enum Intrinsic {
     /// `CLASS_ITERATOR` kind-22 objects `[@@matchAll]` creates; not
     /// reachable from the global object.
     RegExpStringIteratorPrototype,
+    /// `%DisposableStack%` (`false`) / `%AsyncDisposableStack%` (`true`)
+    /// (DESIGN.md §7.10.4): the constructor (`length` 0) and its
+    /// `prototype`.
+    DisposableStack(bool),
+    /// `%DisposableStack.prototype%` (`false`) /
+    /// `%AsyncDisposableStack.prototype%` (`true`): an ordinary object
+    /// holding the stack methods, `get disposed`, the dispose alias and
+    /// `@@toStringTag`.
+    DisposableStackPrototype(bool),
 }
 
 /// A builtin iterator family: the receivers of one iterator prototype's
@@ -176,11 +229,13 @@ pub(super) enum WellKnown {
     ToPrimitive,
     ToStringTag,
     Unscopables,
+    Dispose,
+    AsyncDispose,
 }
 
 impl WellKnown {
     /// Every well-known symbol, in image order.
-    const ALL: [WellKnown; 13] = [
+    const ALL: [WellKnown; 15] = [
         Self::AsyncIterator,
         Self::HasInstance,
         Self::IsConcatSpreadable,
@@ -194,6 +249,8 @@ impl WellKnown {
         Self::ToPrimitive,
         Self::ToStringTag,
         Self::Unscopables,
+        Self::Dispose,
+        Self::AsyncDispose,
     ];
 
     /// The `Symbol` static's key.
@@ -212,6 +269,8 @@ impl WellKnown {
             Self::ToPrimitive => "toPrimitive",
             Self::ToStringTag => "toStringTag",
             Self::Unscopables => "unscopables",
+            Self::Dispose => "dispose",
+            Self::AsyncDispose => "asyncDispose",
         }
     }
 
@@ -231,6 +290,8 @@ impl WellKnown {
             Self::ToPrimitive => "Symbol.toPrimitive",
             Self::ToStringTag => "Symbol.toStringTag",
             Self::Unscopables => "Symbol.unscopables",
+            Self::Dispose => "Symbol.dispose",
+            Self::AsyncDispose => "Symbol.asyncDispose",
         }
     }
 
@@ -288,7 +349,8 @@ impl Intrinsic {
             | Self::AsyncIteratorPrototype
             | Self::BigIntPrototype
             | Self::Reflect
-            | Self::RegExpPrototype => Some(Self::ObjectPrototype),
+            | Self::RegExpPrototype
+            | Self::DisposableStackPrototype(_) => Some(Self::ObjectPrototype),
             Self::IterPrototype(_)
             | Self::GeneratorPrototype
             | Self::WrapForValidIteratorPrototype
@@ -306,7 +368,9 @@ impl Intrinsic {
             // The concrete typed-array constructors inherit from
             // `%TypedArray%` (DESIGN.md §7.9).
             Self::Ctor(BuiltinCtor::Typed(_)) => Some(Self::Ctor(BuiltinCtor::TypedArray)),
-            Self::Ctor(_) | Self::Proxy | Self::RegExp => Some(Self::FunctionPrototype),
+            Self::Ctor(_) | Self::Proxy | Self::RegExp | Self::DisposableStack(_) => {
+                Some(Self::FunctionPrototype)
+            }
         }
     }
 
@@ -318,6 +382,7 @@ impl Intrinsic {
             Self::Ctor(ctor) => Some(Builtin::Ctor(ctor)),
             Self::Proxy => Some(Builtin::Proxy(ProxyOp::Ctor)),
             Self::RegExp => Some(Builtin::RegExp(RegExpOp::Ctor)),
+            Self::DisposableStack(is_async) => Some(stack_builtin(is_async, StackOp::Ctor)),
             _ => None,
         }
     }
@@ -349,7 +414,8 @@ impl Intrinsic {
                 | BuiltinCtor::Typed(_),
             )
             | Self::Proxy
-            | Self::RegExp => abi::FUNC_FLAG_CONSTRUCTOR | abi::FUNC_FLAG_SELF_ALLOC,
+            | Self::RegExp
+            | Self::DisposableStack(_) => abi::FUNC_FLAG_CONSTRUCTOR | abi::FUNC_FLAG_SELF_ALLOC,
             Self::Ctor(_) => abi::FUNC_FLAG_CONSTRUCTOR,
             _ => 0,
         }
@@ -477,7 +543,17 @@ pub(super) fn intrinsics() -> impl Iterator<Item = Intrinsic> {
             Intrinsic::RegExpPrototype,
             Intrinsic::RegExpStringIteratorPrototype,
         ])
+        .chain(DSTACK_INTRINSICS)
+        .filter(|intrinsic| DISPOSAL.get() || !intrinsic.is_disposal())
 }
+
+/// The stack intrinsics (DESIGN.md §7.10.4), which close the image.
+const DSTACK_INTRINSICS: [Intrinsic; 4] = [
+    Intrinsic::DisposableStack(false),
+    Intrinsic::DisposableStackPrototype(false),
+    Intrinsic::DisposableStack(true),
+    Intrinsic::DisposableStackPrototype(true),
+];
 
 /// The binary-data constructors (DESIGN.md §7.9), whose constructor and
 /// prototype intrinsics follow every other intrinsic in the image but
@@ -548,12 +624,18 @@ pub(super) enum Builtin {
     BoundCall,
     /// `Error.prototype.toString`.
     ErrorToString,
+    /// `Error.isError`.
+    ErrorIsError,
     /// A `Math` method (`Math.floor`, `Math.max`, ..).
     Math(MathOp),
     /// `JSON.stringify`.
     JsonStringify,
     /// `JSON.parse`.
     JsonParse,
+    /// `JSON.rawJSON`.
+    JsonRawJson,
+    /// `JSON.isRawJSON`.
+    JsonIsRawJson,
     /// `console.log`.
     ConsoleLog,
     /// A constructor's body (called or constructed).
@@ -676,6 +758,9 @@ pub(super) enum Builtin {
         /// `%Set.prototype%` rather than `%Map.prototype%`.
         set: bool,
     },
+    /// A `%Set.prototype%` set method taking a set-like argument
+    /// (`emit/builtins/set_methods.rs`).
+    SetMethod(SetMethodOp),
     /// A `%WeakMap.prototype%` (`set == false`: `delete`, `get`, `has`,
     /// `set`) / `%WeakSet.prototype%` (`add`, `delete`, `has`) method
     /// (`emit/builtins/weak.rs`).
@@ -688,6 +773,21 @@ pub(super) enum Builtin {
     /// A `%WeakRef.prototype%` / `%FinalizationRegistry.prototype%` method
     /// (`emit/builtins/weak.rs`).
     WeakCell(WeakCellOp),
+    /// `getOrInsert` (`computed == false`) / `getOrInsertComputed` of
+    /// `%Map.prototype%` (`emit/builtins/map_set.rs`) or, with `weak`,
+    /// `%WeakMap.prototype%` (`emit/builtins/weak.rs`).
+    MapUpsert {
+        /// `%WeakMap.prototype%` rather than `%Map.prototype%`.
+        weak: bool,
+        /// `getOrInsertComputed`: the value comes from a callback.
+        computed: bool,
+    },
+    /// `Object.groupBy` (`map == false`) / `Map.groupBy`
+    /// (`emit/builtins/object_static.rs`).
+    GroupBy {
+        /// `Map.groupBy`: zero-canonicalized keys into a `%Map%`.
+        map: bool,
+    },
     /// `Promise.prototype.then`.
     PromiseThen,
     /// `Promise.prototype.catch`.
@@ -727,6 +827,9 @@ pub(super) enum Builtin {
     /// An internal builtin of the iteration protocol
     /// (DESIGN.md §7.8). Not installed on any intrinsic.
     Protocol(ProtocolOp),
+    /// An explicit-resource-management builtin (DESIGN.md §7.10), gated by
+    /// [`Helpers::disposal`](super::Helpers).
+    Disposal(DisposalOp),
     /// The global `isNaN`.
     IsNaN,
     /// The global `isFinite`.
@@ -735,6 +838,8 @@ pub(super) enum Builtin {
     ParseFloat,
     /// The global `parseInt` (also `Number.parseInt`).
     ParseInt,
+    /// A global URI function (DESIGN.md §7.9, `emit/builtins/uri.rs`).
+    Uri(UriOp),
     /// A `Symbol` static or `%Symbol.prototype%` builtin.
     Symbol(SymbolOp),
     /// An iteration builtin (DESIGN.md §6.4, §7.8).
@@ -1200,6 +1305,39 @@ impl ArrayBufferOp {
     }
 }
 
+/// The global URI functions of DESIGN.md §7.9 (ES2025 §19.2.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum UriOp {
+    /// `encodeURI(uri)`.
+    EncodeUri,
+    /// `encodeURIComponent(uriComponent)`.
+    EncodeUriComponent,
+    /// `decodeURI(encodedURI)`.
+    DecodeUri,
+    /// `decodeURIComponent(encodedURIComponent)`.
+    DecodeUriComponent,
+}
+
+impl UriOp {
+    /// Every URI function, in installation order.
+    pub(super) const ALL: [UriOp; 4] = [
+        Self::DecodeUri,
+        Self::DecodeUriComponent,
+        Self::EncodeUri,
+        Self::EncodeUriComponent,
+    ];
+
+    /// The builtin's `name` (also its global key).
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::EncodeUri => "encodeURI",
+            Self::EncodeUriComponent => "encodeURIComponent",
+            Self::DecodeUri => "decodeURI",
+            Self::DecodeUriComponent => "decodeURIComponent",
+        }
+    }
+}
+
 /// The `Uint8Array` base64 / hex builtins of DESIGN.md §7.9.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Base64Op {
@@ -1478,6 +1616,52 @@ impl ReflectFn {
     }
 }
 
+/// The `%Set.prototype%` set methods (`union` ..), each taking one set-like
+/// argument read through `GetSetRecord` (DESIGN.md §7.9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SetMethodOp {
+    /// `Set.prototype.union`.
+    Union,
+    /// `Set.prototype.intersection`.
+    Intersection,
+    /// `Set.prototype.difference`.
+    Difference,
+    /// `Set.prototype.symmetricDifference`.
+    SymmetricDifference,
+    /// `Set.prototype.isSubsetOf`.
+    IsSubsetOf,
+    /// `Set.prototype.isSupersetOf`.
+    IsSupersetOf,
+    /// `Set.prototype.isDisjointFrom`.
+    IsDisjointFrom,
+}
+
+impl SetMethodOp {
+    /// Every set method, in `%Set.prototype%` installation order.
+    pub(super) const ALL: [SetMethodOp; 7] = [
+        Self::Union,
+        Self::Intersection,
+        Self::Difference,
+        Self::SymmetricDifference,
+        Self::IsSubsetOf,
+        Self::IsSupersetOf,
+        Self::IsDisjointFrom,
+    ];
+
+    /// The method's name.
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Union => "union",
+            Self::Intersection => "intersection",
+            Self::Difference => "difference",
+            Self::SymmetricDifference => "symmetricDifference",
+            Self::IsSubsetOf => "isSubsetOf",
+            Self::IsSupersetOf => "isSupersetOf",
+            Self::IsDisjointFrom => "isDisjointFrom",
+        }
+    }
+}
+
 /// The `Iterator` builtins of DESIGN.md §7.9.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum IteratorOp {
@@ -1505,6 +1689,13 @@ pub(super) enum IteratorOp {
     HelperReturn,
     /// An eager `Iterator.prototype` helper: consumes the iterator.
     Eager(EagerKind),
+    /// `Iterator.concat(...items)`: a helper object sequencing the items.
+    Concat,
+    /// `Iterator.zip(iterables[, options])`: a helper object yielding arrays.
+    Zip,
+    /// `Iterator.zipKeyed(iterables[, options])`: a helper object yielding
+    /// null-prototype objects.
+    ZipKeyed,
 }
 
 /// The eager `Iterator.prototype` helpers (DESIGN.md §7.9).
@@ -1522,6 +1713,10 @@ pub(super) enum EagerKind {
     Every,
     /// `find(predicate)`.
     Find,
+    /// `includes(searchElement[, skippedElements])`.
+    Includes,
+    /// `join(separator)`.
+    Join,
 }
 
 impl EagerKind {
@@ -1534,6 +1729,8 @@ impl EagerKind {
             Self::Some => "some",
             Self::Every => "every",
             Self::Find => "find",
+            Self::Includes => "includes",
+            Self::Join => "join",
         }
     }
 }
@@ -1551,6 +1748,10 @@ pub(super) enum HelperKind {
     Drop,
     /// `flatMap(mapper)`.
     FlatMap,
+    /// `chunks(chunkSize)`.
+    Chunks,
+    /// `windows(windowSize[, undersized])`.
+    Windows,
 }
 
 impl HelperKind {
@@ -1562,13 +1763,15 @@ impl HelperKind {
             Self::Take => "take",
             Self::Drop => "drop",
             Self::FlatMap => "flatMap",
+            Self::Chunks => "chunks",
+            Self::Windows => "windows",
         }
     }
 }
 
 impl IteratorOp {
     /// Every op, in [`Builtin::ALL`] order.
-    const ALL: [IteratorOp; 20] = [
+    const ALL: [IteratorOp; 27] = [
         Self::From,
         Self::WrapNext,
         Self::WrapReturn,
@@ -1589,6 +1792,13 @@ impl IteratorOp {
         Self::Eager(EagerKind::Some),
         Self::Eager(EagerKind::Every),
         Self::Eager(EagerKind::Find),
+        Self::Concat,
+        Self::Zip,
+        Self::ZipKeyed,
+        Self::Helper(HelperKind::Chunks),
+        Self::Helper(HelperKind::Windows),
+        Self::Eager(EagerKind::Includes),
+        Self::Eager(EagerKind::Join),
     ];
 
     /// The builtin's `name`.
@@ -1603,20 +1813,29 @@ impl IteratorOp {
             Self::TagSet => "set [Symbol.toStringTag]",
             Self::Helper(kind) => kind.name(),
             Self::Eager(kind) => kind.name(),
+            Self::Concat => "concat",
+            Self::Zip => "zip",
+            Self::ZipKeyed => "zipKeyed",
         }
     }
 
     /// The builtin's `length`.
     fn length(self) -> u32 {
         match self {
-            Self::From | Self::ConstructorSet | Self::TagSet | Self::Helper(_) => 1,
+            Self::From
+            | Self::ConstructorSet
+            | Self::TagSet
+            | Self::Helper(_)
+            | Self::Zip
+            | Self::ZipKeyed => 1,
             Self::Eager(kind) => u32::from(kind != EagerKind::ToArray),
             Self::WrapNext
             | Self::WrapReturn
             | Self::ConstructorGet
             | Self::TagGet
             | Self::HelperNext
-            | Self::HelperReturn => 0,
+            | Self::HelperReturn
+            | Self::Concat => 0,
         }
     }
 
@@ -1631,14 +1850,25 @@ impl IteratorOp {
     }
 }
 
+/// The `Iterator` statics, in installation order.
+const ITERATOR_STATICS: [Builtin; 4] = [
+    Builtin::Iterator(IteratorOp::From),
+    Builtin::Iterator(IteratorOp::Concat),
+    Builtin::Iterator(IteratorOp::Zip),
+    Builtin::Iterator(IteratorOp::ZipKeyed),
+];
+
 /// The `Promise` statics, in installation order.
-const PROMISE_STATICS: [Builtin; 6] = [
+const PROMISE_STATICS: [Builtin; 9] = [
     Builtin::PromiseStatic(PromiseStaticOp::Combinator(CombinatorOp::All)),
+    Builtin::PromiseStatic(PromiseStaticOp::Combinator(CombinatorOp::AllKeyed)),
     Builtin::PromiseStatic(PromiseStaticOp::Combinator(CombinatorOp::AllSettled)),
+    Builtin::PromiseStatic(PromiseStaticOp::Combinator(CombinatorOp::AllSettledKeyed)),
     Builtin::PromiseStatic(PromiseStaticOp::Combinator(CombinatorOp::Any)),
     Builtin::PromiseStatic(PromiseStaticOp::Combinator(CombinatorOp::Race)),
     Builtin::PromiseStatic(PromiseStaticOp::Resolve),
     Builtin::PromiseStatic(PromiseStaticOp::Reject),
+    Builtin::PromiseStatic(PromiseStaticOp::Try),
 ];
 
 /// The `Promise` statics.
@@ -1648,7 +1878,10 @@ pub(super) enum PromiseStaticOp {
     Resolve,
     /// `Promise.reject`.
     Reject,
-    /// `Promise.all` / `allSettled` / `any` / `race`.
+    /// `Promise.try`.
+    Try,
+    /// `Promise.all` / `allSettled` / `any` / `race` / `allKeyed` /
+    /// `allSettledKeyed`.
     Combinator(CombinatorOp),
 }
 
@@ -1658,13 +1891,14 @@ impl PromiseStaticOp {
         match self {
             Self::Resolve => "resolve",
             Self::Reject => "reject",
+            Self::Try => "try",
             Self::Combinator(op) => op.name(),
         }
     }
 }
 
-/// The `Promise` combinators over an iterable (DESIGN.md
-/// §6.7).
+/// The `Promise` combinators over an iterable, and the keyed ones over the
+/// own enumerable properties of an object (DESIGN.md §6.7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CombinatorOp {
     /// `Promise.all`.
@@ -1675,11 +1909,22 @@ pub(super) enum CombinatorOp {
     Any,
     /// `Promise.race`.
     Race,
+    /// `Promise.allKeyed`.
+    AllKeyed,
+    /// `Promise.allSettledKeyed`.
+    AllSettledKeyed,
 }
 
 impl CombinatorOp {
     /// Every op, in [`Builtin::ALL`] order.
-    const ALL: [CombinatorOp; 4] = [Self::All, Self::AllSettled, Self::Any, Self::Race];
+    const ALL: [CombinatorOp; 6] = [
+        Self::All,
+        Self::AllSettled,
+        Self::Any,
+        Self::Race,
+        Self::AllKeyed,
+        Self::AllSettledKeyed,
+    ];
 
     /// The builtin's `name`.
     pub(super) fn name(self) -> &'static str {
@@ -1688,7 +1933,20 @@ impl CombinatorOp {
             Self::AllSettled => "allSettled",
             Self::Any => "any",
             Self::Race => "race",
+            Self::AllKeyed => "allKeyed",
+            Self::AllSettledKeyed => "allSettledKeyed",
         }
+    }
+
+    /// Whether the combinator walks the own enumerable properties of an
+    /// object rather than an iterable.
+    pub(super) fn keyed(self) -> bool {
+        matches!(self, Self::AllKeyed | Self::AllSettledKeyed)
+    }
+
+    /// Whether the combinator records `{ status, value | reason }` objects.
+    pub(super) fn settled(self) -> bool {
+        matches!(self, Self::AllSettled | Self::AllSettledKeyed)
     }
 }
 
@@ -1727,9 +1985,11 @@ pub(super) enum SpeciesOp {
     /// A resolve / reject element function of a `Promise` combinator: `env`
     /// is `[state, index, alreadyCalled]`, `state` the combinator's shared
     /// `[values, remainingElements, settle]` (`settle` the capability's
-    /// `resolve`, or its `reject` for `any`).
+    /// `resolve`, or its `reject` for `any`; a keyed combinator appends its
+    /// `keys`).
     Element {
-        /// The combinator (`all`, `allSettled` or `any`).
+        /// The combinator (`all`, `allSettled`, `any`, `allKeyed` or
+        /// `allSettledKeyed`).
         combinator: CombinatorOp,
         /// The rejection element (`allSettled`'s `onRejected`, `any`'s
         /// reject element) rather than the fulfillment one.
@@ -1739,7 +1999,7 @@ pub(super) enum SpeciesOp {
 
 impl SpeciesOp {
     /// Every op, in [`Builtin::ALL`] order.
-    const ALL: [SpeciesOp; 15] = [
+    const ALL: [SpeciesOp; 18] = [
         Self::Getter(BuiltinCtor::Array),
         Self::Getter(BuiltinCtor::Map),
         Self::Getter(BuiltinCtor::Set),
@@ -1765,6 +2025,18 @@ impl SpeciesOp {
         },
         Self::Element {
             combinator: CombinatorOp::Any,
+            reject: true,
+        },
+        Self::Element {
+            combinator: CombinatorOp::AllKeyed,
+            reject: false,
+        },
+        Self::Element {
+            combinator: CombinatorOp::AllSettledKeyed,
+            reject: false,
+        },
+        Self::Element {
+            combinator: CombinatorOp::AllSettledKeyed,
             reject: true,
         },
     ];
@@ -1916,6 +2188,97 @@ pub(super) enum ProtocolOp {
     /// `IterableToList`: `this` is the iterated value; returns a fresh array
     /// of the values its iterator yields.
     ToList,
+}
+
+/// An explicit-resource-management builtin (DESIGN.md §7.10.2, §7.10.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DisposalOp {
+    /// `__dispose_method`: `GetDisposeMethod` of the resource in `this` for
+    /// the lookup. Not installed on any intrinsic.
+    Method(DisposeLookup),
+    /// `%IteratorPrototype%[@@dispose]`.
+    IteratorDispose,
+    /// `%AsyncIteratorPrototype%[@@asyncDispose]`.
+    AsyncIteratorDispose,
+    /// A `DisposableStack` (`is_async` `false`) or `AsyncDisposableStack`
+    /// constructor or prototype member.
+    Stack { is_async: bool, op: StackOp },
+    /// A step of the `disposeAsync()` state machine (`env` its state
+    /// block). Not installed on any intrinsic.
+    AsyncStep(AsyncDisposeStep),
+}
+
+/// A `DisposableStack` / `AsyncDisposableStack` member (DESIGN.md §7.10.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StackOp {
+    /// The constructor.
+    Ctor,
+    /// `get disposed`.
+    Disposed,
+    /// `use(value)`.
+    Use,
+    /// `adopt(value, onDispose)`.
+    Adopt,
+    /// `defer(onDispose)`.
+    Defer,
+    /// `move()`.
+    Move,
+    /// `dispose()` / `disposeAsync()` (also `@@dispose` / `@@asyncDispose`).
+    Dispose,
+}
+
+impl StackOp {
+    /// Every member, in builtin order.
+    pub(super) const ALL: [StackOp; 7] = [
+        Self::Ctor,
+        Self::Disposed,
+        Self::Use,
+        Self::Adopt,
+        Self::Defer,
+        Self::Move,
+        Self::Dispose,
+    ];
+
+    /// The member's key on the prototype (the constructor's global name).
+    pub(super) fn key(self, is_async: bool) -> &'static str {
+        match (self, is_async) {
+            (Self::Ctor, false) => "DisposableStack",
+            (Self::Ctor, true) => "AsyncDisposableStack",
+            (Self::Disposed, _) => "disposed",
+            (Self::Use, _) => "use",
+            (Self::Adopt, _) => "adopt",
+            (Self::Defer, _) => "defer",
+            (Self::Move, _) => "move",
+            (Self::Dispose, false) => "dispose",
+            (Self::Dispose, true) => "disposeAsync",
+        }
+    }
+
+    /// The function's `length`.
+    fn length(self) -> u32 {
+        match self {
+            Self::Use | Self::Defer => 1,
+            Self::Adopt => 2,
+            Self::Ctor | Self::Disposed | Self::Move | Self::Dispose => 0,
+        }
+    }
+}
+
+/// A step of the `disposeAsync()` state machine (DESIGN.md §7.10.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AsyncDisposeStep {
+    /// Dispose records from the top until one awaits, or settle the result
+    /// promise.
+    Run,
+    /// The fulfillment reaction of an await: run on.
+    Resume,
+    /// The rejection reaction of an await: record the reason, run on.
+    Reject,
+}
+
+/// The stack builtin `op` of the family `is_async`.
+pub(super) const fn stack_builtin(is_async: bool, op: StackOp) -> Builtin {
+    Builtin::Disposal(DisposalOp::Stack { is_async, op })
 }
 
 /// An iteration builtin: an iterator-creating method, a builtin iterator
@@ -2550,7 +2913,7 @@ impl StringOp {
 
 impl Builtin {
     /// Every builtin, in funcref-table (and `__fn_info`) order.
-    pub(super) const ALL: [Builtin; 506] = [
+    pub(super) const ALL: [Builtin; 562] = [
         Self::FunctionPrototype,
         Self::HasOwnProperty,
         Self::ObjectToString,
@@ -2882,6 +3245,13 @@ impl Builtin {
         },
         Self::CollectionForEach { set: true },
         Self::CollectionSize { set: true },
+        Self::SetMethod(SetMethodOp::ALL[0]),
+        Self::SetMethod(SetMethodOp::ALL[1]),
+        Self::SetMethod(SetMethodOp::ALL[2]),
+        Self::SetMethod(SetMethodOp::ALL[3]),
+        Self::SetMethod(SetMethodOp::ALL[4]),
+        Self::SetMethod(SetMethodOp::ALL[5]),
+        Self::SetMethod(SetMethodOp::ALL[6]),
         Self::WeakOp {
             set: false,
             op: MapOp::Delete,
@@ -2938,6 +3308,10 @@ impl Builtin {
         Self::IsFinite,
         Self::ParseFloat,
         Self::ParseInt,
+        Self::Uri(UriOp::ALL[0]),
+        Self::Uri(UriOp::ALL[1]),
+        Self::Uri(UriOp::ALL[2]),
+        Self::Uri(UriOp::ALL[3]),
         Self::Symbol(SymbolOp::For),
         Self::Symbol(SymbolOp::KeyFor),
         Self::Symbol(SymbolOp::ToString),
@@ -3004,6 +3378,13 @@ impl Builtin {
         Self::Iterator(IteratorOp::ALL[17]),
         Self::Iterator(IteratorOp::ALL[18]),
         Self::Iterator(IteratorOp::ALL[19]),
+        Self::Iterator(IteratorOp::ALL[20]),
+        Self::Iterator(IteratorOp::ALL[21]),
+        Self::Iterator(IteratorOp::ALL[22]),
+        Self::Iterator(IteratorOp::ALL[23]),
+        Self::Iterator(IteratorOp::ALL[24]),
+        Self::Iterator(IteratorOp::ALL[25]),
+        Self::Iterator(IteratorOp::ALL[26]),
         Self::PromiseStatic(PromiseStaticOp::Combinator(CombinatorOp::ALL[0])),
         Self::PromiseStatic(PromiseStaticOp::Combinator(CombinatorOp::ALL[1])),
         Self::PromiseStatic(PromiseStaticOp::Combinator(CombinatorOp::ALL[2])),
@@ -3153,6 +3534,56 @@ impl Builtin {
         Self::RegExp(RegExpOp::ALL[19]),
         Self::RegExp(RegExpOp::ALL[20]),
         Self::RegExp(RegExpOp::ALL[21]),
+        Self::PromiseStatic(PromiseStaticOp::Try),
+        Self::PromiseStatic(PromiseStaticOp::Combinator(CombinatorOp::ALL[4])),
+        Self::PromiseStatic(PromiseStaticOp::Combinator(CombinatorOp::ALL[5])),
+        Self::Species(SpeciesOp::ALL[15]),
+        Self::Species(SpeciesOp::ALL[16]),
+        Self::Species(SpeciesOp::ALL[17]),
+        Self::ErrorIsError,
+        Self::Ctor(BuiltinCtor::Error(ErrorKind::SuppressedError)),
+        Self::Disposal(DisposalOp::Method(DisposeLookup::ALL[0])),
+        Self::Disposal(DisposalOp::Method(DisposeLookup::ALL[1])),
+        Self::Disposal(DisposalOp::Method(DisposeLookup::ALL[2])),
+        Self::Disposal(DisposalOp::IteratorDispose),
+        Self::Disposal(DisposalOp::AsyncIteratorDispose),
+        Self::JsonRawJson,
+        Self::JsonIsRawJson,
+        Self::MapUpsert {
+            weak: false,
+            computed: false,
+        },
+        Self::MapUpsert {
+            weak: false,
+            computed: true,
+        },
+        Self::MapUpsert {
+            weak: true,
+            computed: false,
+        },
+        Self::MapUpsert {
+            weak: true,
+            computed: true,
+        },
+        Self::GroupBy { map: false },
+        Self::GroupBy { map: true },
+        stack_builtin(false, StackOp::ALL[0]),
+        stack_builtin(false, StackOp::ALL[1]),
+        stack_builtin(false, StackOp::ALL[2]),
+        stack_builtin(false, StackOp::ALL[3]),
+        stack_builtin(false, StackOp::ALL[4]),
+        stack_builtin(false, StackOp::ALL[5]),
+        stack_builtin(false, StackOp::ALL[6]),
+        stack_builtin(true, StackOp::ALL[0]),
+        stack_builtin(true, StackOp::ALL[1]),
+        stack_builtin(true, StackOp::ALL[2]),
+        stack_builtin(true, StackOp::ALL[3]),
+        stack_builtin(true, StackOp::ALL[4]),
+        stack_builtin(true, StackOp::ALL[5]),
+        stack_builtin(true, StackOp::ALL[6]),
+        Self::Disposal(DisposalOp::AsyncStep(AsyncDisposeStep::Run)),
+        Self::Disposal(DisposalOp::AsyncStep(AsyncDisposeStep::Resume)),
+        Self::Disposal(DisposalOp::AsyncStep(AsyncDisposeStep::Reject)),
     ];
 
     /// The function's `name`.
@@ -3163,10 +3594,18 @@ impl Builtin {
             | Self::MethodCall
             | Self::BoundCall
             | Self::Protocol(_)
+            | Self::Disposal(DisposalOp::Method(_) | DisposalOp::AsyncStep(_))
             | Self::AsyncGeneratorDrain
             | Self::AsyncGeneratorStep
             | Self::AsyncGeneratorReaction(_)
             | Self::Proxy(ProxyOp::Revoke | ProxyOp::Call) => "",
+            Self::Disposal(DisposalOp::IteratorDispose) => "[Symbol.dispose]",
+            Self::Disposal(DisposalOp::AsyncIteratorDispose) => "[Symbol.asyncDispose]",
+            Self::Disposal(DisposalOp::Stack {
+                op: StackOp::Disposed,
+                ..
+            }) => "get disposed",
+            Self::Disposal(DisposalOp::Stack { is_async, op }) => op.key(is_async),
             Self::ProtoGet => "get __proto__",
             Self::ProtoSet => "set __proto__",
             Self::CollectionSize { .. } => "get size",
@@ -3177,6 +3616,13 @@ impl Builtin {
             Self::TypedArray(op) => op.name(),
             Self::Reflect(op) => op.name(),
             Self::RegExp(op) => op.name(),
+            Self::JsonRawJson => "rawJSON",
+            Self::JsonIsRawJson => "isRawJSON",
+            Self::MapUpsert {
+                computed: false, ..
+            } => "getOrInsert",
+            Self::MapUpsert { computed: true, .. } => "getOrInsertComputed",
+            Self::GroupBy { .. } => "groupBy",
             method => method.method_name(),
         }
     }
@@ -3205,9 +3651,11 @@ impl Builtin {
             Self::Symbol(op) => op.name(),
             Self::BigInt(op) => op.name(),
             Self::Base64(op) => op.name(),
+            Self::Uri(op) => op.name(),
             Self::DateMethod(op) => op.name(),
             Self::DateBody(op) => op.name(),
             Self::CollectionOp { op, .. } | Self::WeakOp { op, .. } => op.name(),
+            Self::SetMethod(op) => op.name(),
             Self::WeakCell(WeakCellOp::Deref) => "deref",
             Self::WeakCell(WeakCellOp::Register) => "register",
             Self::WeakCell(WeakCellOp::Unregister) => "unregister",
@@ -3244,6 +3692,7 @@ impl Builtin {
             Self::ObjectStatic(ObjectBuiltinOp::Entries) => "entries",
             Self::ObjectReflect(op) => op.name(),
             Self::IsArray => "isArray",
+            Self::ErrorIsError => "isError",
             Self::ArrayOf => "of",
             Self::ArrayFrom => "from",
             Self::PromiseStatic(op) => op.name(),
@@ -3291,6 +3740,12 @@ impl Builtin {
             | Self::MethodCall
             | Self::BoundCall
             | Self::Protocol(_)
+            | Self::Disposal(
+                DisposalOp::Method(_)
+                | DisposalOp::IteratorDispose
+                | DisposalOp::AsyncIteratorDispose
+                | DisposalOp::AsyncStep(AsyncDisposeStep::Run),
+            )
             | Self::AsyncGeneratorDrain
             | Self::AsyncGeneratorStep
             | Self::Proxy(ProxyOp::Revoke | ProxyOp::Call)
@@ -3353,6 +3808,8 @@ impl Builtin {
             | Self::ArrayCopy(ArrayCopyOp::With | ArrayCopyOp::ToSpliced)
             | Self::CollectionOp { op: MapOp::Set, .. }
             | Self::WeakOp { op: MapOp::Set, .. }
+            | Self::MapUpsert { .. }
+            | Self::GroupBy { .. }
             | Self::WeakCell(WeakCellOp::Register)
             | Self::PromiseThen
             | Self::DefineAccessor { .. }
@@ -3369,7 +3826,11 @@ impl Builtin {
             Self::TypedArray(op) => op.length(),
             Self::Reflect(op) => op.length(),
             Self::RegExp(op) => op.length(),
-            Self::JsonStringify | Self::Ctor(BuiltinCtor::Typed(_)) => 3,
+            Self::Disposal(DisposalOp::Stack { op, .. }) => op.length(),
+            Self::JsonStringify
+            | Self::Ctor(BuiltinCtor::Typed(_) | BuiltinCtor::Error(ErrorKind::SuppressedError)) => {
+                3
+            }
             // Every other builtin takes one argument.
             _ => 1,
         }
@@ -3419,7 +3880,10 @@ impl Builtin {
             Self::CollectionOp { set, .. } | Self::CollectionForEach { set } => {
                 Some(collection(set))
             }
-            Self::WeakOp { set: false, .. } => Some(BuiltinCtor::WeakMap),
+            Self::WeakOp { set: false, .. } | Self::MapUpsert { weak: true, .. } => {
+                Some(BuiltinCtor::WeakMap)
+            }
+            Self::MapUpsert { weak: false, .. } => Some(BuiltinCtor::Map),
             Self::WeakOp { set: true, .. } => Some(BuiltinCtor::WeakSet),
             Self::WeakCell(WeakCellOp::Deref) => Some(BuiltinCtor::WeakRef),
             Self::WeakCell(_) => Some(BuiltinCtor::FinalizationRegistry),
@@ -3504,6 +3968,22 @@ pub(super) struct Entry {
 }
 
 impl Entry {
+    /// Whether the entry belongs to explicit resource management (DESIGN.md
+    /// §7.10.5): an own property of `%SuppressedError%`, a stack intrinsic
+    /// or their prototypes, a disposal builtin (the symbol-keyed iterator
+    /// dispose methods), or the global binding of one of those
+    /// constructors. Runtime shaking ignores such an entry while the
+    /// disposal gate is closed.
+    pub(super) fn is_disposal(&self) -> bool {
+        self.intrinsic.is_disposal()
+            || matches!(self.value, Value::Method(builtin) if builtin.is_disposal())
+            || matches!(
+                self.value,
+                Value::Accessor { get, .. } if get.is_disposal()
+            )
+            || matches!(self.value, Value::Intrinsic(intrinsic) if intrinsic.is_disposal())
+    }
+
     /// Whether the entry belongs to binary data (DESIGN.md §6.4): it is an
     /// own property of a binary-data constructor or prototype, or its value
     /// is one, or a builtin of a binary-data family. Runtime shaking ignores
@@ -3542,6 +4022,17 @@ impl Intrinsic {
     pub(super) fn is_binary(self) -> bool {
         matches!(self, Self::Ctor(ctor) | Self::Prototype(ctor) if is_binary_ctor(ctor))
     }
+
+    /// Whether this is `%SuppressedError%`, its prototype, or a stack
+    /// intrinsic (DESIGN.md §7.10.5): reachable only through the disposal
+    /// gate's names, the global object or a `using` scope, so the image
+    /// leaves them out while the gate is closed ([`DisposalScope`]).
+    pub(super) fn is_disposal(self) -> bool {
+        let suppressed = ErrorKind::SuppressedError;
+        self == Self::Ctor(BuiltinCtor::Error(suppressed))
+            || self == Self::ErrorPrototype(suppressed)
+            || DSTACK_INTRINSICS.contains(&self)
+    }
 }
 
 impl Builtin {
@@ -3568,6 +4059,138 @@ impl Builtin {
     /// [`Helpers::regexp`].
     pub(super) fn is_regexp(self) -> bool {
         matches!(self, Self::RegExp(_))
+    }
+
+    /// Whether this is an explicit-resource-management builtin (DESIGN.md
+    /// §7.10.5): `%SuppressedError%` or a [`DisposalOp`], gated by
+    /// [`Helpers::disposal`](super::Helpers).
+    pub(super) fn is_disposal(self) -> bool {
+        matches!(
+            self,
+            Self::Disposal(_) | Self::Ctor(BuiltinCtor::Error(ErrorKind::SuppressedError))
+        )
+    }
+
+    /// The name gate of this builtin (DESIGN.md §6.4), if it has one.
+    pub(super) fn name_gate(self) -> Option<NameGate> {
+        match self {
+            Self::SetMethod(_) => Some(NameGate::SetMethods),
+            Self::Uri(_) => Some(NameGate::Uri),
+            Self::PromiseStatic(
+                PromiseStaticOp::Try
+                | PromiseStaticOp::Combinator(CombinatorOp::AllKeyed | CombinatorOp::AllSettledKeyed),
+            ) => Some(NameGate::PromiseKeyed),
+            Self::Iterator(IteratorOp::Concat | IteratorOp::Zip | IteratorOp::ZipKeyed) => {
+                Some(NameGate::IteratorZip)
+            }
+            Self::Iterator(IteratorOp::Helper(HelperKind::Chunks | HelperKind::Windows)) => {
+                Some(NameGate::IteratorChunks)
+            }
+            Self::Iterator(IteratorOp::Eager(EagerKind::Includes | EagerKind::Join)) => {
+                Some(NameGate::IteratorSearch)
+            }
+            Self::MapUpsert { .. } => Some(NameGate::Upsert),
+            Self::GroupBy { .. } => Some(NameGate::GroupBy),
+            _ => None,
+        }
+    }
+}
+
+/// A built-in family reachable only by the keys of its builtins (DESIGN.md
+/// §6.4 name gates): unless the program names one of [`Self::names`] (an
+/// identifier, a member or property key, a string) or meets a condition that
+/// leaves the module whole, the family's builtins are `unreachable` stubs,
+/// its static strings are not interned and its helper arms are left out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NameGate {
+    /// The `%Set.prototype%` set methods.
+    SetMethods,
+    /// The global URI functions.
+    Uri,
+    /// `Promise.try`, `Promise.allKeyed` and `Promise.allSettledKeyed`.
+    PromiseKeyed,
+    /// `Iterator.concat`, `Iterator.zip` and `Iterator.zipKeyed`, with the
+    /// concat / zip arms of `%IteratorHelperPrototype%`'s `next` / `return`.
+    IteratorZip,
+    /// `Iterator.prototype.chunks` / `windows`, with their arms of
+    /// `%IteratorHelperPrototype%`'s `next` / `return`.
+    IteratorChunks,
+    /// `Iterator.prototype.includes` / `join`.
+    IteratorSearch,
+    /// `getOrInsert` / `getOrInsertComputed` of `%Map.prototype%` and
+    /// `%WeakMap.prototype%`.
+    Upsert,
+    /// `Object.groupBy` / `Map.groupBy`.
+    GroupBy,
+}
+
+impl NameGate {
+    /// Every name gate.
+    pub(super) const ALL: [Self; 8] = [
+        Self::SetMethods,
+        Self::Uri,
+        Self::PromiseKeyed,
+        Self::IteratorZip,
+        Self::IteratorChunks,
+        Self::IteratorSearch,
+        Self::Upsert,
+        Self::GroupBy,
+    ];
+
+    /// The keys of the gate's builtins: naming one opens the gate.
+    pub(super) fn names(self) -> &'static [&'static str] {
+        match self {
+            Self::SetMethods => &[
+                "union",
+                "intersection",
+                "difference",
+                "symmetricDifference",
+                "isSubsetOf",
+                "isSupersetOf",
+                "isDisjointFrom",
+            ],
+            Self::Uri => &[
+                "decodeURI",
+                "decodeURIComponent",
+                "encodeURI",
+                "encodeURIComponent",
+            ],
+            Self::PromiseKeyed => &["try", "allKeyed", "allSettledKeyed"],
+            Self::IteratorZip => &["concat", "zip", "zipKeyed"],
+            Self::IteratorChunks => &["chunks", "windows"],
+            Self::IteratorSearch => &["includes", "join"],
+            Self::Upsert => &["getOrInsert", "getOrInsertComputed"],
+            Self::GroupBy => &["groupBy"],
+        }
+    }
+
+    /// The gate's bit in a [`NameGates`] set.
+    const fn bit(self) -> u8 {
+        1 << self as u8
+    }
+}
+
+/// The open [`NameGate`]s of a program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct NameGates(u8);
+
+impl NameGates {
+    /// Every gate open (a program left whole).
+    pub(super) const ALL: Self = Self(u8::MAX);
+
+    /// The set of the gates for which `open` is true.
+    pub(super) fn from_fn(open: impl Fn(NameGate) -> bool) -> Self {
+        Self(
+            NameGate::ALL
+                .into_iter()
+                .filter(|&gate| open(gate))
+                .fold(0, |bits, gate| bits | gate.bit()),
+        )
+    }
+
+    /// Whether `gate` is open.
+    pub(super) const fn open(self, gate: NameGate) -> bool {
+        self.0 & gate.bit() != 0
     }
 }
 
@@ -3631,7 +4254,7 @@ const NUMBER_CONSTANTS: [(&str, f64); 8] = [
 
 /// The global object's own properties, one line per global binding (design
 /// 4.2).
-const GLOBALS: [(&str, u32, Value); 53] = [
+const GLOBALS: [(&str, u32, Value); 60] = [
     (
         "globalThis",
         METHOD_ATTRS,
@@ -3722,6 +4345,13 @@ const GLOBALS: [(&str, u32, Value); 53] = [
         ))),
     ),
     (
+        "SuppressedError",
+        METHOD_ATTRS,
+        Value::Intrinsic(Intrinsic::Ctor(BuiltinCtor::Error(
+            ErrorKind::SuppressedError,
+        ))),
+    ),
+    (
         "Map",
         METHOD_ATTRS,
         Value::Intrinsic(Intrinsic::Ctor(BuiltinCtor::Map)),
@@ -3779,6 +4409,26 @@ const GLOBALS: [(&str, u32, Value); 53] = [
         Value::Method(Builtin::ParseFloat),
     ),
     ("parseInt", METHOD_ATTRS, Value::Method(Builtin::ParseInt)),
+    (
+        "decodeURI",
+        METHOD_ATTRS,
+        Value::Method(Builtin::Uri(UriOp::DecodeUri)),
+    ),
+    (
+        "decodeURIComponent",
+        METHOD_ATTRS,
+        Value::Method(Builtin::Uri(UriOp::DecodeUriComponent)),
+    ),
+    (
+        "encodeURI",
+        METHOD_ATTRS,
+        Value::Method(Builtin::Uri(UriOp::EncodeUri)),
+    ),
+    (
+        "encodeURIComponent",
+        METHOD_ATTRS,
+        Value::Method(Builtin::Uri(UriOp::EncodeUriComponent)),
+    ),
     (
         "ArrayBuffer",
         METHOD_ATTRS,
@@ -3863,6 +4513,16 @@ const GLOBALS: [(&str, u32, Value); 53] = [
         Value::Intrinsic(Intrinsic::Ctor(BuiltinCtor::Typed(ElementKind::BigUint64))),
     ),
     ("RegExp", METHOD_ATTRS, Value::Intrinsic(Intrinsic::RegExp)),
+    (
+        "DisposableStack",
+        METHOD_ATTRS,
+        Value::Intrinsic(Intrinsic::DisposableStack(false)),
+    ),
+    (
+        "AsyncDisposableStack",
+        METHOD_ATTRS,
+        Value::Intrinsic(Intrinsic::DisposableStack(true)),
+    ),
 ];
 
 /// The `%Object.prototype%` methods, in slot order.
@@ -3879,9 +4539,24 @@ const OBJECT_PROTOTYPE_METHODS: [Builtin; 10] = [
     Builtin::LookupAccessor { set: true },
 ];
 
-/// The registry: every own property of every intrinsic, in slot order per
-/// intrinsic.
+/// The registry: every own property of every intrinsic of the image, in
+/// slot order per intrinsic. Behind the closed disposal gate
+/// ([`DisposalScope`]) nothing can reach an [`Intrinsic::is_disposal`]
+/// object, so neither its entries nor the entries naming it are in it (the
+/// iterator dispose methods stay, their symbol keys listable).
 pub(super) fn registry() -> Vec<Entry> {
+    let mut entries = full_registry();
+    if !DISPOSAL.get() {
+        entries.retain(|e| {
+            !e.intrinsic.is_disposal()
+                && !matches!(e.value, Value::Intrinsic(intrinsic) if intrinsic.is_disposal())
+        });
+    }
+    entries
+}
+
+/// Every own property of every intrinsic, in slot order per intrinsic.
+fn full_registry() -> Vec<Entry> {
     use Intrinsic::{FunctionPrototype, ObjectPrototype};
     let entry = |intrinsic, key, attrs, value| Entry {
         intrinsic,
@@ -3962,7 +4637,10 @@ pub(super) fn registry() -> Vec<Entry> {
     for builtin in Builtin::ALL {
         let namespace = match builtin {
             Builtin::Math(_) | Builtin::MathSumPrecise => Intrinsic::Math,
-            Builtin::JsonStringify | Builtin::JsonParse => Intrinsic::Json,
+            Builtin::JsonStringify
+            | Builtin::JsonParse
+            | Builtin::JsonRawJson
+            | Builtin::JsonIsRawJson => Intrinsic::Json,
             Builtin::ConsoleLog => Intrinsic::Console,
             _ => continue,
         };
@@ -3970,6 +4648,7 @@ pub(super) fn registry() -> Vec<Entry> {
         entries.push(entry(namespace, builtin.name(), METHOD_ATTRS, method));
     }
     constructor_entries(&mut entries);
+    set_method_entries(&mut entries);
     array_buffer_entries(&mut entries);
     data_view_entries(&mut entries);
     proxy_entries(&mut entries);
@@ -3977,8 +4656,49 @@ pub(super) fn registry() -> Vec<Entry> {
     reflect_entries(&mut entries);
     bigint_entries(&mut entries);
     regexp_entries(&mut entries);
+    disposable_stack_entries(&mut entries);
     entries.extend(GLOBALS.map(|(key, attrs, value)| entry(Intrinsic::Global, key, attrs, value)));
     entries
+}
+
+/// The static methods installed on the constructor `ctor`.
+fn ctor_statics(ctor: BuiltinCtor) -> &'static [Builtin] {
+    match ctor {
+        BuiltinCtor::Object => &OBJECT_STATICS,
+        BuiltinCtor::Array => &[
+            Builtin::IsArray,
+            Builtin::ArrayOf,
+            Builtin::ArrayFrom,
+            Builtin::Iter(IterOp::Async(AsyncIterOp::FromAsync(FromAsyncOp::Entry))),
+        ],
+        BuiltinCtor::String => &[
+            Builtin::StringFromCharCode,
+            Builtin::StringFromCodePoint,
+            Builtin::StringRaw,
+        ],
+        BuiltinCtor::Promise => &PROMISE_STATICS,
+        BuiltinCtor::Error(ErrorKind::Error) => &[Builtin::ErrorIsError],
+        BuiltinCtor::Map => &[Builtin::GroupBy { map: true }],
+        BuiltinCtor::Date => &[
+            Builtin::DateNow,
+            Builtin::DateBody(DateBodyOp::Utc),
+            Builtin::DateBody(DateBodyOp::Parse),
+        ],
+        BuiltinCtor::Iterator => &ITERATOR_STATICS,
+        BuiltinCtor::Symbol => &[
+            Builtin::Symbol(SymbolOp::For),
+            Builtin::Symbol(SymbolOp::KeyFor),
+        ],
+        BuiltinCtor::Number => &[
+            Builtin::NumberIs(NumberTest::Integer),
+            Builtin::NumberIs(NumberTest::SafeInteger),
+            Builtin::NumberIs(NumberTest::Finite),
+            Builtin::NumberIs(NumberTest::NaN),
+            Builtin::ParseFloat,
+            Builtin::ParseInt,
+        ],
+        _ => &[],
+    }
 }
 
 /// The constructors' own properties (`length`, `name`, the non-writable
@@ -4012,40 +4732,7 @@ fn constructor_entries(entries: &mut Vec<Entry>) {
             CONST_ATTRS,
             Value::Intrinsic(prototype),
         ));
-        let statics: &[Builtin] = match ctor {
-            BuiltinCtor::Object => &OBJECT_STATICS,
-            BuiltinCtor::Array => &[
-                Builtin::IsArray,
-                Builtin::ArrayOf,
-                Builtin::ArrayFrom,
-                Builtin::Iter(IterOp::Async(AsyncIterOp::FromAsync(FromAsyncOp::Entry))),
-            ],
-            BuiltinCtor::String => &[
-                Builtin::StringFromCharCode,
-                Builtin::StringFromCodePoint,
-                Builtin::StringRaw,
-            ],
-            BuiltinCtor::Promise => &PROMISE_STATICS,
-            BuiltinCtor::Date => &[
-                Builtin::DateNow,
-                Builtin::DateBody(DateBodyOp::Utc),
-                Builtin::DateBody(DateBodyOp::Parse),
-            ],
-            BuiltinCtor::Iterator => &[Builtin::Iterator(IteratorOp::From)],
-            BuiltinCtor::Symbol => &[
-                Builtin::Symbol(SymbolOp::For),
-                Builtin::Symbol(SymbolOp::KeyFor),
-            ],
-            BuiltinCtor::Number => &[
-                Builtin::NumberIs(NumberTest::Integer),
-                Builtin::NumberIs(NumberTest::SafeInteger),
-                Builtin::NumberIs(NumberTest::Finite),
-                Builtin::NumberIs(NumberTest::NaN),
-                Builtin::ParseFloat,
-                Builtin::ParseInt,
-            ],
-            _ => &[],
-        };
+        let statics = ctor_statics(ctor);
         for &builtin in statics {
             let method = Value::Method(builtin);
             entries.push(entry(intrinsic, builtin.name(), METHOD_ATTRS, method));
@@ -4089,6 +4776,19 @@ fn constructor_entries(entries: &mut Vec<Entry>) {
     species_entries(entries);
 }
 
+/// The set methods of `%Set.prototype%` (DESIGN.md §7.9), last in its table
+/// so the lookups of its other keys scan as far as before.
+fn set_method_entries(entries: &mut Vec<Entry>) {
+    for op in SetMethodOp::ALL {
+        entries.push(Entry {
+            intrinsic: Intrinsic::Prototype(BuiltinCtor::Set),
+            key: Key::Str(op.name()),
+            attrs: METHOD_ATTRS,
+            value: Value::Method(Builtin::SetMethod(op)),
+        });
+    }
+}
+
 /// The own properties of `%Proxy%` (DESIGN.md §6.11).
 fn proxy_entries(entries: &mut Vec<Entry>) {
     let entry = |key, attrs, value| Entry {
@@ -4106,6 +4806,80 @@ fn proxy_entries(entries: &mut Vec<Entry>) {
             Value::Method(Builtin::Proxy(ProxyOp::Revocable)),
         ),
     ]);
+}
+
+/// The own properties of `%DisposableStack%` / `%AsyncDisposableStack%`
+/// (`length`, `name`, the non-writable `prototype`) and of their prototypes
+/// (DESIGN.md §7.10.4), in the spec's section order: `adopt`,
+/// `constructor`, `defer`, `dispose` / `disposeAsync`, `get disposed`,
+/// `move`, `use`, then `@@dispose` / `@@asyncDispose` (the same method
+/// block as `dispose` / `disposeAsync`) and `@@toStringTag`.
+fn disposable_stack_entries(entries: &mut Vec<Entry>) {
+    for is_async in [false, true] {
+        let ctor = Intrinsic::DisposableStack(is_async);
+        let proto = Intrinsic::DisposableStackPrototype(is_async);
+        let entry = |intrinsic, key, attrs, value| Entry {
+            intrinsic,
+            key,
+            attrs,
+            value,
+        };
+        let method = |op: StackOp| {
+            entry(
+                proto,
+                Key::Str(op.key(is_async)),
+                METHOD_ATTRS,
+                Value::Method(stack_builtin(is_async, op)),
+            )
+        };
+        let (dispose_symbol, tag) = if is_async {
+            (WellKnown::AsyncDispose, "AsyncDisposableStack")
+        } else {
+            (WellKnown::Dispose, "DisposableStack")
+        };
+        entries.extend([
+            entry(ctor, Key::Str("length"), FN_FACT_ATTRS, Value::Num(0.0)),
+            entry(ctor, Key::Str("name"), FN_FACT_ATTRS, Value::Str(tag)),
+            entry(
+                ctor,
+                Key::Str("prototype"),
+                CONST_ATTRS,
+                Value::Intrinsic(proto),
+            ),
+            method(StackOp::Adopt),
+            entry(
+                proto,
+                Key::Str("constructor"),
+                METHOD_ATTRS,
+                Value::Intrinsic(ctor),
+            ),
+            method(StackOp::Defer),
+            method(StackOp::Dispose),
+            entry(
+                proto,
+                Key::Str("disposed"),
+                ACCESSOR_ATTRS,
+                Value::Accessor {
+                    get: stack_builtin(is_async, StackOp::Disposed),
+                    set: None,
+                },
+            ),
+            method(StackOp::Move),
+            method(StackOp::Use),
+            entry(
+                proto,
+                Key::Symbol(dispose_symbol),
+                METHOD_ATTRS,
+                Value::Method(stack_builtin(is_async, StackOp::Dispose)),
+            ),
+            entry(
+                proto,
+                Key::Symbol(WellKnown::ToStringTag),
+                FN_FACT_ATTRS,
+                Value::Str(tag),
+            ),
+        ]);
+    }
 }
 
 /// The own properties of `%RegExp%` (`length`, `name`, the non-writable
@@ -4452,7 +5226,8 @@ fn well_known_entries(entries: &mut Vec<Entry>) {
 /// (`=== values`), `%Map.prototype%` (`=== entries`), `%Set.prototype%`
 /// (`=== values`, as is `keys`) and `%String.prototype%`, and the
 /// `[@@iterator]` / `[@@asyncIterator]` returning `this` of
-/// `%IteratorPrototype%` / `%AsyncIteratorPrototype%`.
+/// `%IteratorPrototype%` / `%AsyncIteratorPrototype%`, and their
+/// `[@@dispose]` / `[@@asyncDispose]` (DESIGN.md §7.10.4).
 fn iterator_entries(entries: &mut Vec<Entry>) {
     let symbol = |intrinsic, symbol, builtin| Entry {
         intrinsic,
@@ -4503,6 +5278,16 @@ fn iterator_entries(entries: &mut Vec<Entry>) {
             Intrinsic::AsyncIteratorPrototype,
             WellKnown::AsyncIterator,
             Builtin::Iter(IterOp::AsyncIteratorSelf),
+        ),
+        symbol(
+            Intrinsic::IteratorPrototype,
+            WellKnown::Dispose,
+            Builtin::Disposal(DisposalOp::IteratorDispose),
+        ),
+        symbol(
+            Intrinsic::AsyncIteratorPrototype,
+            WellKnown::AsyncDispose,
+            Builtin::Disposal(DisposalOp::AsyncIteratorDispose),
         ),
     ]);
 }
@@ -4586,7 +5371,7 @@ fn bigint_entries(entries: &mut Vec<Entry>) {
 }
 
 /// The statics of `Object`, in slot order.
-const OBJECT_STATICS: [Builtin; 22] = [
+const OBJECT_STATICS: [Builtin; 23] = [
     Builtin::ObjectStatic(ObjectBuiltinOp::Keys),
     Builtin::ObjectStatic(ObjectBuiltinOp::Values),
     Builtin::ObjectStatic(ObjectBuiltinOp::Entries),
@@ -4609,6 +5394,7 @@ const OBJECT_STATICS: [Builtin; 22] = [
     Builtin::ObjectReflect(ReflectOp::ALL[16]),
     Builtin::ObjectReflect(ReflectOp::ALL[17]),
     Builtin::ObjectReflect(ReflectOp::ALL[18]),
+    Builtin::GroupBy { map: false },
 ];
 
 /// The builtin method `intrinsic.key` of the registry, if any.
@@ -4624,7 +5410,8 @@ pub(super) fn method_of(intrinsic: Intrinsic, key: &str) -> Option<Builtin> {
 }
 
 /// Every static string the image references (keys, string values, builtin
-/// names). Interned in every program.
+/// names). Interned in every program; the disposal builtins' names only
+/// while the disposal gate is open ([`DisposalScope`]).
 pub(super) fn strings() -> impl Iterator<Item = &'static str> {
     registry()
         .into_iter()
@@ -4646,7 +5433,12 @@ pub(super) fn strings() -> impl Iterator<Item = &'static str> {
             [key, value]
         })
         .flatten()
-        .chain(Builtin::ALL.map(Builtin::name))
+        .chain(
+            Builtin::ALL
+                .into_iter()
+                .filter(|b| DISPOSAL.get() || !b.is_disposal())
+                .map(Builtin::name),
+        )
         .chain(WellKnown::ALL.map(WellKnown::description))
 }
 
@@ -4871,6 +5663,28 @@ pub(super) fn image(base: i32, first_slot: u32, strings: &StrOffsets) -> Vec<u8>
 mod tests {
     use super::*;
 
+    /// A name gate's names are exactly the names of its builtins, so naming
+    /// any of them, and only them, opens it (DESIGN.md §6.4).
+    #[test]
+    fn name_gates_list_their_builtins_names() {
+        for gate in NameGate::ALL {
+            let mut builtins: Vec<&str> = Builtin::ALL
+                .into_iter()
+                .filter(|b| b.name_gate() == Some(gate))
+                .map(Builtin::name)
+                .collect();
+            builtins.sort_unstable();
+            builtins.dedup();
+            let mut listed = gate.names().to_vec();
+            listed.sort_unstable();
+            assert_eq!(builtins, listed, "{gate:?}");
+        }
+        let gates = NameGates::from_fn(|gate| gate == NameGate::Uri);
+        assert!(gates.open(NameGate::Uri));
+        assert!(!gates.open(NameGate::SetMethods));
+        assert!(NameGate::ALL.into_iter().all(|g| NameGates::ALL.open(g)));
+    }
+
     /// Static-string offsets for every realm string, as `collect_strings`
     /// would assign them.
     fn offsets() -> StrOffsets {
@@ -5079,6 +5893,7 @@ mod tests {
                     | Intrinsic::RegExp
                     | Intrinsic::RegExpPrototype
                     | Intrinsic::RegExpStringIteratorPrototype
+                    | Intrinsic::DisposableStackPrototype(_)
             );
             assert_eq!(
                 tflags & abi::PROPS_HAS_SYMBOL_KEYS != 0,
@@ -5220,9 +6035,9 @@ mod tests {
         let ctor = Intrinsic::Ctor(BuiltinCtor::ArrayBuffer);
         let proto = Intrinsic::Prototype(BuiltinCtor::ArrayBuffer);
         // The binary pairs, then `%BigInt.prototype%`, `%RegExp%`,
-        // `%RegExp.prototype%` and `%RegExpStringIteratorPrototype%`, close
-        // the image.
-        let binary = all.len() - 4 - 2 * BINARY_CTORS.len();
+        // `%RegExp.prototype%`, `%RegExpStringIteratorPrototype%` and the
+        // stack intrinsics close the image.
+        let binary = all.len() - 4 - DSTACK_INTRINSICS.len() - 2 * BINARY_CTORS.len();
         assert_eq!(all[binary..binary + 2], [ctor, proto]);
         assert_eq!(all.iter().filter(|i| **i == ctor).count(), 1);
         assert_eq!(
@@ -5380,6 +6195,7 @@ mod tests {
                 Intrinsic::RegExpPrototype,
                 Intrinsic::RegExpStringIteratorPrototype,
             ])
+            .chain(DSTACK_INTRINSICS)
             .collect();
         assert_eq!(all[all.len() - tail.len()..], tail[..]);
         assert_eq!(BINARY_CTORS[2], BuiltinCtor::TypedArray);
@@ -5608,6 +6424,152 @@ mod tests {
         assert_eq!(ElementKind::Float16.kind(), 7);
         assert_eq!(ElementKind::Float16.size(), 2);
         assert!(Intrinsic::Ctor(float16).is_binary());
+    }
+
+    #[test]
+    fn disposable_stack_intrinsics_close_the_image() {
+        // DESIGN.md §7.10.4: both families, `SELF_ALLOC` constructors of
+        // `length` 0, their members in the spec's section order, the
+        // dispose alias sharing the method block, every entry a disposal
+        // entry.
+        let all: Vec<Intrinsic> = intrinsics().collect();
+        assert_eq!(all[all.len() - 4..], DSTACK_INTRINSICS[..]);
+        let registry = registry();
+        for is_async in [false, true] {
+            let ctor = Intrinsic::DisposableStack(is_async);
+            let proto = Intrinsic::DisposableStackPrototype(is_async);
+            assert_eq!(
+                ctor.flags(),
+                abi::FUNC_FLAG_CONSTRUCTOR | abi::FUNC_FLAG_SELF_ALLOC
+            );
+            assert_eq!(ctor.call(), Some(stack_builtin(is_async, StackOp::Ctor)));
+            assert_eq!(ctor.proto(), Some(Intrinsic::FunctionPrototype));
+            assert_eq!(proto.proto(), Some(Intrinsic::ObjectPrototype));
+            assert_eq!(ctor.watch_bit(), None);
+            let keys: Vec<Key> = registry
+                .iter()
+                .filter(|e| e.intrinsic == proto)
+                .map(|e| e.key)
+                .collect();
+            let (dispose, symbol, tag) = if is_async {
+                (
+                    "disposeAsync",
+                    WellKnown::AsyncDispose,
+                    "AsyncDisposableStack",
+                )
+            } else {
+                ("dispose", WellKnown::Dispose, "DisposableStack")
+            };
+            assert_eq!(
+                keys,
+                [
+                    Key::Str("adopt"),
+                    Key::Str("constructor"),
+                    Key::Str("defer"),
+                    Key::Str(dispose),
+                    Key::Str("disposed"),
+                    Key::Str("move"),
+                    Key::Str("use"),
+                    Key::Symbol(symbol),
+                    Key::Symbol(WellKnown::ToStringTag),
+                ]
+            );
+            let dispose_builtin = stack_builtin(is_async, StackOp::Dispose);
+            assert_eq!(method_of(proto, dispose), Some(dispose_builtin));
+            assert_eq!(dispose_builtin.name(), dispose);
+            let alias = registry.iter().find_map(|e| {
+                (e.intrinsic == proto && e.key == Key::Symbol(symbol)).then_some(e.value)
+            });
+            assert_eq!(alias, Some(Value::Method(dispose_builtin)));
+            for (op, length) in [
+                (StackOp::Use, 1),
+                (StackOp::Adopt, 2),
+                (StackOp::Defer, 1),
+                (StackOp::Move, 0),
+                (StackOp::Dispose, 0),
+                (StackOp::Disposed, 0),
+                (StackOp::Ctor, 0),
+            ] {
+                assert_eq!(stack_builtin(is_async, op).length(), length, "{op:?}");
+            }
+            assert_eq!(
+                stack_builtin(is_async, StackOp::Disposed).name(),
+                "get disposed"
+            );
+            let global = registry
+                .iter()
+                .find(|e| e.intrinsic == Intrinsic::Global && e.key == Key::Str(tag))
+                .map(|e| (e.attrs, e.value));
+            assert_eq!(global, Some((METHOD_ATTRS, Value::Intrinsic(ctor))));
+            for entry in registry
+                .iter()
+                .filter(|e| e.intrinsic == ctor || e.intrinsic == proto)
+            {
+                assert!(entry.is_disposal(), "{entry:?}");
+            }
+            assert!(
+                registry
+                    .iter()
+                    .filter(|e| e.value == Value::Intrinsic(ctor))
+                    .all(Entry::is_disposal)
+            );
+        }
+        // The internal steps of `disposeAsync()` are installed nowhere.
+        for step in [
+            AsyncDisposeStep::Run,
+            AsyncDisposeStep::Resume,
+            AsyncDisposeStep::Reject,
+        ] {
+            let builtin = Builtin::Disposal(DisposalOp::AsyncStep(step));
+            assert!(Builtin::ALL.contains(&builtin));
+            assert!(builtin.is_disposal());
+            assert!(registry.iter().all(|e| e.value != Value::Method(builtin)));
+        }
+    }
+
+    #[test]
+    fn closed_disposal_gate_leaves_the_disposal_objects_out() {
+        // DESIGN.md §7.10.5: behind the closed gate the image holds no
+        // `%SuppressedError%`, prototype or stack intrinsic, no entry on or
+        // naming one, and none of their names; the iterator dispose methods
+        // stay (their symbol keys are listable) and every offset stays inside
+        // the smaller image.
+        let open_size = image_size();
+        let open_strings: Vec<&str> = strings().collect();
+        let closed = DisposalScope::enter(false);
+        assert!(intrinsics().all(|i| !i.is_disposal()));
+        let registry = registry();
+        assert!(registry.iter().all(|e| {
+            !e.intrinsic.is_disposal()
+                && !matches!(e.value, Value::Intrinsic(intrinsic) if intrinsic.is_disposal())
+        }));
+        let iterator_dispose = Builtin::Disposal(DisposalOp::IteratorDispose);
+        assert!(methods(&registry).any(|b| b == iterator_dispose));
+        assert!(methods(&registry).all(|b| {
+            !matches!(b, Builtin::Disposal(DisposalOp::Stack { .. }))
+                && b != Builtin::Ctor(BuiltinCtor::Error(ErrorKind::SuppressedError))
+        }));
+        let size = image_size();
+        assert!(size < open_size, "{size} < {open_size}");
+        let closed_strings: Vec<&str> = strings().collect();
+        for text in [
+            "DisposableStack",
+            "AsyncDisposableStack",
+            "SuppressedError",
+            "disposeAsync",
+            "get disposed",
+            "adopt",
+        ] {
+            assert!(open_strings.contains(&text), "{text}");
+            assert!(!closed_strings.contains(&text), "{text}");
+        }
+        let image = image(4096, 9, &offsets());
+        assert_eq!(i32::try_from(image.len()).ok(), Some(size));
+        for intrinsic in intrinsics() {
+            assert!(intrinsic_offset(&registry, intrinsic).cast_signed() < size);
+        }
+        drop(closed);
+        assert_eq!(image_size(), open_size, "the scope restores the full image");
     }
 
     #[test]
