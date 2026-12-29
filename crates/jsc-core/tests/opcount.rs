@@ -63,7 +63,12 @@ fn corpus_dir() -> PathBuf {
 /// below `imports` is a WASI call (`host_calls`); `prop_calls` counts calls to the
 /// property-access helpers `__get`/`__set`/`__has`/`__delete`.
 fn measure(src: &str) -> Row {
-    let program = jsc_core::frontend::parse(src, jsc_core::frontend::Dialect::Js).expect("parse");
+    let program = jsc_core::frontend::parse(
+        src,
+        jsc_core::frontend::Dialect::Js,
+        jsc_core::frontend::Goal::Detect,
+    )
+    .expect("parse");
     let ir = jsc_core::codegen::lower(&program).expect("lower");
     let user_bodies = ir.functions.len() + 1;
     let wasm = jsc_core::emit::emit(&ir, jsc_core::emit::CompileOptions::default());

@@ -1,11 +1,10 @@
-//! In-house intermediate representation for the numeric-program subset.
+//! In-house intermediate representation between the frontend and the emitter.
 //!
-//! The compiler works over a tiny, f64-only slice of JavaScript. [`IrNode`] is
-//! the expression tree the frontend lowers into and the backend later walks;
-//! [`IrProgram`] wraps a sequence of [`IrStmt`] statements (variable
-//! declarations and expression statements) plus the count of `f64` locals the
-//! function needs. These are pure data types with no parsing or codegen
-//! behaviour of their own.
+//! [`IrNode`] is the expression tree and [`IrStmt`] the statement tree the
+//! codegen lowers the AST into and the emitter walks; [`IrFunction`] is one
+//! function body and [`IrProgram`] the whole program. Every value is a
+//! NaN-boxed `i64` jsval (DESIGN.md §4). These are pure data types with no
+//! parsing or codegen behaviour of their own.
 
 /// The flavour of an [`IrNode::IndexOpSet`] read-modify-write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

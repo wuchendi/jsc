@@ -498,6 +498,20 @@ impl<'a> LowerCtx<'a> {
         })
     }
 
+    /// Resolve `name` to a lexical top-level binding of an earlier preload
+    /// script, unless a top-level function of this program shadows it. Its
+    /// script completed, so it is initialized.
+    fn resolve_earlier(&self, name: &str) -> Option<Resolved> {
+        if self.shared.funcs.contains_key(name) {
+            return None;
+        }
+        let &(slot, mutable) = self.shared.earlier.get(name)?;
+        Some(Resolved {
+            kind: AccessKind::Cell(IrNode::ModuleCell(slot)),
+            mutable,
+        })
+    }
+
     /// The binding a `var` declaration of `name` assigns (DESIGN.md §7.1):
     /// the one hoisted on entry to the function or script, or an enclosing
     /// catch parameter of that name (Annex B), which shadows it; a top-level
@@ -560,11 +574,21 @@ impl<'a> LowerCtx<'a> {
         Some(IrNode::CellGet(Box::new(IrNode::EnvLoad(slot))))
     }
 
+    /// `this` outside any function: the global object in a script,
+    /// `undefined` in a module.
+    pub(super) fn top_level_this(&self) -> IrNode {
+        if self.shared.module {
+            IrNode::Undefined
+        } else {
+            IrNode::Intrinsic(GlobalIntrinsic::Global)
+        }
+    }
+
     /// `this` inside an arrow (DESIGN.md §7.4): the `this` of the nearest
     /// enclosing non-arrow function, never the arrow's own receiver. An
     /// ordinary function's snapshot is captured BY VALUE (it is never
     /// reassigned); a generator/async body's `this` cell is captured by
-    /// reference. At top level it is the global object. `None` outside an
+    /// reference. At top level see [`Self::top_level_this`]. `None` outside an
     /// arrow (the current frame binds its own `this`).
     pub(super) fn lexical_this(&mut self) -> Option<IrNode> {
         let top = self.top();
@@ -573,7 +597,7 @@ impl<'a> LowerCtx<'a> {
             return None;
         }
         if fi == 0 && self.main_ctx {
-            return Some(IrNode::Intrinsic(GlobalIntrinsic::Global));
+            return Some(self.top_level_this());
         }
         let id = this_id(fi);
         if self.frames[fi].env_backed {
@@ -646,7 +670,9 @@ impl<'a> LowerCtx<'a> {
     /// `undefined`).
     pub(super) fn resolve(&mut self, name: &str) -> Option<Resolved> {
         let Some((fi, binding)) = self.find_binding(name) else {
-            return self.resolve_module(name);
+            return self
+                .resolve_module(name)
+                .or_else(|| self.resolve_earlier(name));
         };
         // A parameter or block-scoped binding still in its TDZ (DESIGN.md
         // §7.1, §7.4): a reference from its own frame runs before the binding,
@@ -667,8 +693,9 @@ impl<'a> LowerCtx<'a> {
         }
         let kind = if let Some(slot) = binding.module {
             // `main` (or an arrow/method nested in it) reads its module binding
-            // directly: `main` code only runs after the declaration.
-            AccessKind::Cell(IrNode::ModuleCell(slot))
+            // directly once lowered past the declaration.
+            let ptr = IrNode::ModuleCell(slot);
+            AccessKind::Cell(if pending { tdz_guard(ptr, name) } else { ptr })
         } else if fi == self.top() {
             if let Some(slot) = binding.env_slot {
                 // A generator local: its cell lives in this frame's own

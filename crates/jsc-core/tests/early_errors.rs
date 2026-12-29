@@ -512,10 +512,8 @@ fn using_is_rejected_at_the_top_level_and_directly_in_a_case() {
         "using x = null;",
         "`using` declarations are not allowed at the top level of a script",
     );
-    assert_early_error(
-        "await using x = null;",
-        "`await using` declarations are not allowed",
-    );
+    // Module syntax: the source is a module, whose top level allows both.
+    assert_runs("await using x = null; using y = null;");
     assert_early_error(
         "switch (0) { case 0: using x = null; }",
         "`using` declarations are not allowed directly in a `case` or `default` clause",

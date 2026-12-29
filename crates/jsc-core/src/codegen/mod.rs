@@ -54,91 +54,228 @@ pub(super) fn prefixed_name(prefix: &str, name: &JsStr) -> JsStr {
         .collect()
 }
 
+/// The error of [`lower_all`]: which program it is in, and what it is.
+#[derive(Debug)]
+pub struct LowerError {
+    /// The index of the program: a preload script's, or the number of preload
+    /// scripts for the entry.
+    pub program: usize,
+    /// The error.
+    pub error: anyhow::Error,
+}
+
 /// Lower a parsed [`Program`] into an [`IrProgram`].
 ///
 /// The program is lowered as a sequence of statements: `let`/`const`
 /// declarations and expression statements. Both [`Program::Script`] and
-/// [`Program::Module`] bodies are supported (module-level import/export items
-/// are rejected as unsupported).
+/// [`Program::Module`] bodies are supported (import and re-export
+/// declarations are rejected as not supported yet).
 ///
 /// # Errors
 ///
 /// Returns an error if the program contains a statement outside the supported
 /// subset, references an undeclared variable, or uses an expression construct
 /// outside the supported numeric subset.
-#[allow(clippy::too_many_lines)]
 pub fn lower(program: &Program) -> anyhow::Result<IrProgram> {
-    early::check(program)?;
-    let body: Vec<&Stmt> = match program {
-        Program::Script(script) => script.body.iter().collect(),
-        Program::Module(module) => module
-            .body
-            .iter()
-            .map(|item| {
-                item.as_stmt().ok_or_else(|| {
-                    anyhow::Error::from(CompileError::spanned(
-                        item.span(),
-                        "unsupported module item",
-                    ))
-                })
-            })
-            .collect::<anyhow::Result<_>>()?,
-    };
+    lower_all(&[], program).map_err(|e| e.error)
+}
 
-    // Pass 1a: collect EVERY top-level function declaration and the non-function
-    // statements, so capture analysis can see the whole program before deciding
-    // which of `main`'s bindings the declarations reference.
-    let mut all_fn_decls: Vec<&FnDecl> = Vec::new();
-    let mut scan_top_stmts: Vec<&Stmt> = Vec::new();
-    for stmt in &body {
-        if let Stmt::Decl(Decl::Fn(fn_decl)) = stmt {
-            all_fn_decls.push(fn_decl);
+/// [`lower`] `entry` run after the scripts `preloads`, in order and in the
+/// same realm (design/modules.md §2.5): their top-level `var`s and functions
+/// are global-object properties, and `entry` sees their lexical bindings.
+///
+/// # Errors
+///
+/// As [`lower`], for the first failing program.
+pub fn lower_all(preloads: &[Program], entry: &Program) -> Result<IrProgram, LowerError> {
+    let programs = || preloads.iter().chain(std::iter::once(entry));
+    let bodies: Vec<Vec<Stmt>> = programs().map(module::statements).collect();
+    for (index, (program, body)) in programs().zip(&bodies).enumerate() {
+        let checked = early::check(program, body).and_then(|()| match program {
+            Program::Module(module) => module::reject_unsupported(module),
+            Program::Script(_) => Ok(()),
+        });
+        checked.map_err(|error| LowerError {
+            program: index,
+            error,
+        })?;
+    }
+
+    let mut globals = GlobalFacts::scan(programs());
+    let units: Vec<Unit<'_>> = programs()
+        .zip(&bodies)
+        .enumerate()
+        .map(|(index, (program, body))| {
+            Unit::new(
+                body,
+                program.is_module(),
+                index < preloads.len(),
+                &mut globals,
+            )
+        })
+        .collect();
+
+    // The fixed positional-argument arity `K` of the uniform ABI: the
+    // widest source arity across *every* function — top-level declarations AND
+    // any nested arrow function, which lift to Table-registered functions
+    // sharing the same signature. Scanning the whole program up front fixes `K`
+    // before any body is lowered, so a single `call_indirect` type serves them
+    // all and no arrow's params can overflow the fixed argument slots.
+    // A generator's — and an `async` function's or arrow's — state machine is
+    // driven with two positional arguments (`sent`, the handle), so `K` must be at
+    // least 2 for the second slot to exist, regardless of the widest
+    // source arity.
+    let has_state_machine = programs().any(has_state_machine);
+    // A builtin reached through its function value reads its arguments from
+    // the same `K` slots, so `K` then also covers the widest call.
+    let max_arity = bodies
+        .iter()
+        .flatten()
+        .map(scan_stmt_arity)
+        .max()
+        .unwrap_or(0)
+        .max(if has_state_machine { 2 } else { 0 })
+        // The `%AsyncFromSyncIteratorPrototype%` builtin bodies a `for await`
+        // reaches need a positional slot, also for a top-level loop in `main`.
+        .max(usize::from(programs().any(has_for_await)))
+        .max(if globals.reaches_builtins() {
+            globals.call_arity()
         } else {
-            scan_top_stmts.push(stmt);
+            0
+        });
+
+    let mut ir = IrProgram {
+        locals: 0,
+        stmts: Vec::new(),
+        functions: Vec::new(),
+        module_cells: 0,
+        arity: u32::try_from(max_arity).unwrap_or(u32::MAX),
+    };
+    let mut earlier = HashMap::new();
+    for (program, unit) in units.iter().enumerate() {
+        lower_unit(unit, max_arity, &globals, &mut earlier, &mut ir)
+            .map_err(|error| LowerError { program, error })?;
+    }
+    Ok(ir)
+}
+
+/// One program's top-level code: a preload script, or the entry.
+struct Unit<'a> {
+    /// The statements it evaluates.
+    body: &'a [Stmt],
+    /// Its top-level function declarations.
+    fn_decls: Vec<&'a FnDecl>,
+    /// Its other statements.
+    top_stmts: Vec<&'a Stmt>,
+    /// Its hoisted `var`s (DESIGN.md §7.1).
+    top_vars: Vec<(String, u32)>,
+    /// See [`Shared::module`].
+    module: bool,
+    /// Whether it is a preload script: later programs see its top level.
+    preload: bool,
+    /// See [`Shared::global_decls`].
+    global_decls: bool,
+}
+
+impl<'a> Unit<'a> {
+    fn new(body: &'a [Stmt], module: bool, preload: bool, globals: &mut GlobalFacts) -> Self {
+        // Collect EVERY top-level function declaration and the non-function
+        // statements, so capture analysis can see the whole program before
+        // deciding which of `main`'s bindings the declarations reference.
+        let mut fn_decls: Vec<&FnDecl> = Vec::new();
+        let mut top_stmts: Vec<&Stmt> = Vec::new();
+        for stmt in body {
+            if let Stmt::Decl(Decl::Fn(fn_decl)) = stmt {
+                fn_decls.push(fn_decl);
+            } else {
+                top_stmts.push(stmt);
+            }
+        }
+
+        // When the program can observe the global object (`globalThis`,
+        // top-level `this`), or a `var` shares its name with a top-level
+        // function, a script's `var`s and top-level functions are
+        // global-object properties (DESIGN.md §6.4): every reference resolves
+        // to the global object, as an unresolved name does. Otherwise, and
+        // always in a module, they are ordinary `main` bindings.
+        let top_vars = hoisted_vars(top_stmts.iter().copied());
+        let global_decls = !module
+            && (preload
+                || globals.observes_global()
+                || top_vars.iter().any(|(name, _)| {
+                    fn_decls
+                        .iter()
+                        .any(|f| f.ident.sym.as_ref() == name.as_str())
+                }));
+        if global_decls {
+            globals.declare_globals(top_vars.iter().map(|(name, _)| name.as_str()));
+        }
+        if preload {
+            // Another program resolves the name to the property, never to the
+            // declaration, so it must not take it for the builtin.
+            globals.declare_globals(
+                fn_decls
+                    .iter()
+                    .map(|f| f.ident.sym.as_ref())
+                    .filter(|name| {
+                        GlobalIntrinsic::from_name(name).is_some()
+                            || convert_builtin_op(name).is_some()
+                            || ErrorKind::from_name(name).is_some()
+                    }),
+            );
+        }
+        Self {
+            body,
+            fn_decls,
+            top_stmts,
+            top_vars,
+            module,
+            preload,
+            global_decls,
         }
     }
+}
 
-    // The script's hoisted `var`s (DESIGN.md §7.1). When the program can
-    // observe the global object (`globalThis`, top-level `this`), or a `var`
-    // shares its name with a top-level function, they and the top-level
-    // functions are global-object properties (DESIGN.md §6.4): every
-    // reference resolves to the global object, as an unresolved name does.
-    // Otherwise they are ordinary `main` bindings.
-    let mut globals = GlobalFacts::scan(program);
-    let top_vars = hoisted_vars(scan_top_stmts.iter().copied());
-    let global_decls = globals.observes_global()
-        || top_vars.iter().any(|(name, _)| {
-            all_fn_decls
-                .iter()
-                .any(|f| f.ident.sym.as_ref() == name.as_str())
-        });
-    if global_decls {
-        globals.declare_vars(top_vars.iter().map(|(name, _)| name.as_str()));
-    }
+/// Lower `unit` with the program-wide arity `max_arity` and facts `globals`,
+/// appending its statements, functions and module cells to `ir`. `earlier`
+/// holds the lexical top-level bindings of the preload scripts lowered so
+/// far; `unit` adds its own when it is one.
+#[allow(clippy::too_many_lines)]
+fn lower_unit(
+    unit: &Unit<'_>,
+    max_arity: usize,
+    globals: &GlobalFacts,
+    earlier: &mut HashMap<String, (u32, bool)>,
+    ir: &mut IrProgram,
+) -> anyhow::Result<()> {
+    let Unit {
+        body,
+        fn_decls,
+        top_stmts,
+        top_vars,
+        global_decls,
+        ..
+    } = unit;
+    let (body, global_decls) = (*body, *global_decls);
 
     // Capture analysis: which bindings are boxed into cells, and which
     // top-level bindings are referenced from top-level functions (module
     // bindings). Runs before any body is lowered so a captured binding's
     // declaration knows to allocate its cell up front.
     let analysis = analyze_captures(
-        &scan_top_stmts,
-        &all_fn_decls,
-        if global_decls { &[] } else { &top_vars },
+        top_stmts,
+        fn_decls,
+        if global_decls { &[] } else { top_vars },
+        unit.preload,
     );
 
-    // Pass 1b: register every hoisted top-level function declaration for the
-    // direct-call fast path. A declaration referencing top-level bindings reaches
-    // them through module cells, so it needs no closure environment.
+    // Register every hoisted top-level function declaration for the
+    // direct-call fast path. A declaration referencing top-level bindings
+    // reaches them through module cells, so it needs no closure environment.
     let mut funcs: HashMap<String, FnSig> = HashMap::new();
-    let mut fn_decls: Vec<&FnDecl> = Vec::new();
-    let mut top_stmts: Vec<&Stmt> = Vec::new();
     // Index 0 is `main`, so user functions are numbered from 1 upward.
-    let mut next_index: u32 = 1;
-    for stmt in &body {
-        let Stmt::Decl(Decl::Fn(fn_decl)) = stmt else {
-            top_stmts.push(stmt);
-            continue;
-        };
+    let mut next_index = u32::try_from(ir.functions.len()).unwrap_or(u32::MAX - 1) + 1;
+    for fn_decl in fn_decls {
         let name = fn_decl.ident.sym.as_ref().to_string();
         if funcs
             .insert(name.clone(), FnSig { index: next_index })
@@ -151,42 +288,34 @@ pub fn lower(program: &Program) -> anyhow::Result<IrProgram> {
             .into());
         }
         next_index += 1;
-        fn_decls.push(fn_decl);
     }
-
-    // The fixed positional-argument arity `K` of the uniform ABI: the
-    // widest source arity across *every* function — top-level declarations AND
-    // any nested arrow function, which lift to Table-registered functions
-    // sharing the same signature. Scanning the whole program up front fixes `K`
-    // before any body is lowered, so a single `call_indirect` type serves them
-    // all and no arrow's params can overflow the fixed argument slots.
-    // A generator's — and an `async` function's or arrow's — state machine is
-    // driven with two positional arguments (`sent`, the handle), so `K` must be at
-    // least 2 for the second slot to exist, regardless of the widest
-    // source arity.
-    let has_state_machine = has_state_machine(program);
-    // A builtin reached through its function value reads its arguments from
-    // the same `K` slots, so `K` then also covers the widest call.
-    let max_arity = body
-        .iter()
-        .map(|s| scan_stmt_arity(s))
-        .max()
-        .unwrap_or(0)
-        .max(if has_state_machine { 2 } else { 0 })
-        // The `%AsyncFromSyncIteratorPrototype%` builtin bodies a `for await`
-        // reaches need a positional slot, also for a top-level loop in `main`.
-        .max(usize::from(has_for_await(program)))
-        .max(if globals.reaches_builtins() {
-            globals.call_arity()
-        } else {
-            0
-        });
 
     // Shared lowering state: the resolved declaration signatures, the uniform
     // arity, and the accumulator that lifted arrow functions append themselves
     // to. `arrow_base` is the wasm index of the first lifted arrow (right after
     // the declarations), so an arrow at accumulator position `p` gets funcref
-    // table index `arrow_base - 1 + p`.
+    // table index `arrow_base - 1 + p`. The module bindings' cells follow the
+    // cells of the programs before this one.
+    let module_slots: HashMap<String, u32> = analysis
+        .module_names
+        .iter()
+        .zip(ir.module_cells..)
+        .map(|(name, slot)| (name.clone(), slot))
+        .collect();
+    if unit.preload {
+        for (name, span) in top_level_names(unit) {
+            if earlier.contains_key(&name) {
+                return Err(CompileError::spanned(
+                    span,
+                    format!("`{name}` has already been declared by an earlier preload script"),
+                )
+                .into());
+            }
+        }
+    }
+    let site_base = ir
+        .module_cells
+        .saturating_add(u32::try_from(analysis.module_names.len()).unwrap_or(u32::MAX));
     let shared = Shared {
         funcs: &funcs,
         arrows: RefCell::new(Vec::new()),
@@ -195,31 +324,31 @@ pub fn lower(program: &Program) -> anyhow::Result<IrProgram> {
         captured: analysis.captured,
         classes: RefCell::new(HashMap::new()),
         hidden_ids: Cell::new(0),
-        module_slots: analysis
-            .module_names
-            .iter()
-            .zip(0u32..)
-            .map(|(name, slot)| (name.clone(), slot))
-            .collect(),
+        module_slots,
         module_mutable: analysis.module_mutable,
+        earlier,
+        site_base,
         site_cells: Cell::new(0),
         completion: Cell::new(None),
         globals,
         global_decls,
+        module: unit.module,
     };
 
-    // Pass 2: the top-level statements become `main`'s body, lowered in a single
+    // The top-level statements join `main`'s body, lowered in a single
     // function frame (`main` has no env parameter; captured top-level bindings
-    // still become boxed cells sourced from its locals). `main` is lowered BEFORE
-    // the declaration bodies so every class shape and module-binding mutability
-    // they consult is already recorded.
+    // still become boxed cells sourced from its locals), after the locals of
+    // the programs before this one. They are lowered BEFORE the declaration
+    // bodies so every class shape and module-binding mutability those consult
+    // is already recorded.
     let mut ctx = LowerCtx::new(&shared);
     ctx.main_ctx = true;
-    let mut stmts = Vec::new();
+    ctx.frame().next = ir.locals;
+    let stmts = &mut ir.stmts;
     if global_decls {
         // GlobalDeclarationInstantiation: the functions' properties, then the
         // `var`s' (an existing property is kept), before any statement.
-        for fn_decl in &fn_decls {
+        for fn_decl in fn_decls {
             let name = fn_decl.ident.sym.as_ref();
             let index = funcs.get(name).map_or(0, |sig| sig.index - 1);
             let local = ctx.fresh();
@@ -231,7 +360,7 @@ pub fn lower(program: &Program) -> anyhow::Result<IrProgram> {
                 },
             });
         }
-        for (name, _) in &top_vars {
+        for (name, _) in top_vars {
             if !funcs.contains_key(name) {
                 let local = ctx.fresh();
                 stmts.push(IrStmt::Decl {
@@ -245,43 +374,58 @@ pub fn lower(program: &Program) -> anyhow::Result<IrProgram> {
         }
     } else {
         // The hoisted `var`s bind `undefined` before any statement.
-        for (name, id) in &top_vars {
+        for (name, id) in top_vars {
             let local = ctx.declare(name, true, *id);
             ctx.frame().var_ids.insert(*id);
-            ctx.push_binding(local, IrNode::Undefined, &mut stmts);
+            ctx.push_binding(local, IrNode::Undefined, stmts);
         }
     }
-    for stmt in top_stmts {
-        ctx.lower_stmt(stmt, &mut stmts)?;
+    if unit.module {
+        ctx.lower_module_stmts(body, top_stmts, stmts)?;
+    } else {
+        for stmt in top_stmts {
+            ctx.lower_stmt(stmt, stmts)?;
+        }
     }
-    let locals = ctx.frame().next;
+    ir.locals = ctx.frame().next;
     // Release the shared borrow so the arrow accumulator can be moved out.
     drop(ctx);
 
-    // Pass 3: lower each function body over its own locals, laid out for the
-    // uniform ABI (`max_arity` argument slots, the env slot, then body locals).
-    let mut functions = Vec::with_capacity(fn_decls.len());
-    for fn_decl in &fn_decls {
-        functions.push(lower_function(fn_decl, &shared)?);
+    // Lower each function body over its own locals, laid out for the uniform
+    // ABI (`max_arity` argument slots, the env slot, then body locals).
+    for fn_decl in fn_decls {
+        ir.functions.push(lower_function(fn_decl, &shared)?);
     }
 
     // The caching sites' cells follow the module bindings' cells.
-    let module_cells = u32::try_from(analysis.module_names.len())
-        .unwrap_or(u32::MAX)
-        .saturating_add(shared.site_cells.get());
+    ir.module_cells = site_base.saturating_add(shared.site_cells.get());
 
     // Lifted arrow functions follow the declarations in the functions vector, so
     // their positions match the funcref table indices handed out at their use
     // sites.
-    functions.extend(shared.arrows.into_inner());
+    ir.functions.extend(shared.arrows.take());
 
-    Ok(IrProgram {
-        locals,
-        stmts,
-        functions,
-        module_cells,
-        arity: u32::try_from(max_arity).unwrap_or(u32::MAX),
-    })
+    if unit.preload {
+        let bindings: Vec<_> = shared
+            .module_slots
+            .iter()
+            .filter_map(|(name, slot)| {
+                let mutable = shared.module_mutable.get(name)?;
+                Some((name.clone(), (*slot, *mutable)))
+            })
+            .collect();
+        earlier.extend(bindings);
+    }
+    Ok(())
+}
+
+/// Every top-level name `unit` declares, with its span.
+fn top_level_names(unit: &Unit<'_>) -> Vec<(String, swc_common::Span)> {
+    let mut names = early::lexical_names(unit.body.iter(), true);
+    unit.body
+        .iter()
+        .for_each(|stmt| early::var_names(stmt, &mut names));
+    names
 }
 
 /// Shared lowering state threaded through every [`LowerCtx`]: the resolved
@@ -322,9 +466,14 @@ struct Shared<'a> {
     module_slots: HashMap<String, u32>,
     /// Mutability of each module binding (see [`CaptureAnalysis::module_mutable`]).
     module_mutable: HashMap<String, bool>,
+    /// The lexical top-level bindings of the preload scripts before this
+    /// program: each name's module-cell slot and mutability.
+    earlier: &'a HashMap<String, (u32, bool)>,
+    /// The module cell of the program's first caching site.
+    site_base: u32,
     /// The number of caching sites lowered so far (tagged templates and
     /// regular expression literals): site `n` caches its template object or
-    /// compiled program in module cell `module_slots.len() + n` (see
+    /// compiled program in module cell `site_base + n` (see
     /// [`LowerCtx::site_cell`]).
     site_cells: Cell<u32>,
     /// The `main` local tracking the completion value (for `-p`) of the
@@ -334,12 +483,14 @@ struct Shared<'a> {
     /// statement body reaches `main`'s result.
     completion: Cell<Option<u32>>,
     /// The program-level global facts (DESIGN.md §6.4).
-    globals: GlobalFacts,
+    globals: &'a GlobalFacts,
     /// Whether the top-level `var`s and function declarations are
     /// global-object properties rather than `main` bindings (DESIGN.md §6.4):
     /// a `var` then always resolves to the global object, and a function
     /// declaration keeps its direct-call fast path only while `sealed`.
     global_decls: bool,
+    /// Whether the program is a module: top-level `this` is `undefined`.
+    module: bool,
 }
 
 /// The lowered shape of a `class` declaration: the instance field names the
@@ -740,6 +891,7 @@ mod expr;
 mod function;
 mod generator;
 mod globals;
+mod module;
 mod op;
 mod scope;
 mod stmt;

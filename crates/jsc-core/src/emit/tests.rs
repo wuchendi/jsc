@@ -96,7 +96,12 @@ fn probe_thrown(bytes: &[u8]) -> Vec<u8> {
 /// Lower `src`.
 fn lower_js(src: &str) -> IrProgram {
     crate::codegen::lower(
-        &crate::frontend::parse(src, crate::frontend::Dialect::Js).expect("parse"),
+        &crate::frontend::parse(
+            src,
+            crate::frontend::Dialect::Js,
+            crate::frontend::Goal::Detect,
+        )
+        .expect("parse"),
     )
     .expect("lower")
 }
@@ -930,6 +935,7 @@ fn emits_valid_closure_module_with_cells_and_env() {
         &crate::frontend::parse(
             "function adder(x){ return y => x + y } adder(5)(37)",
             crate::frontend::Dialect::Js,
+            crate::frontend::Goal::Detect,
         )
         .expect("parse"),
     )
@@ -943,7 +949,12 @@ fn emits_valid_closure_module_with_cells_and_env() {
 /// Lower and emit JavaScript `src`.
 fn emit_js(src: &str) -> Vec<u8> {
     let program = crate::codegen::lower(
-        &crate::frontend::parse(src, crate::frontend::Dialect::Js).expect("parse"),
+        &crate::frontend::parse(
+            src,
+            crate::frontend::Dialect::Js,
+            crate::frontend::Goal::Detect,
+        )
+        .expect("parse"),
     )
     .expect("lower");
     emit(&program)
@@ -957,6 +968,7 @@ fn static_string_blobs_are_8_aligned() {
         &crate::frontend::parse(
             "let a = 'a'; let b = 'abc'; let c = 'abcdefghi'; a + b + c",
             crate::frontend::Dialect::Js,
+            crate::frontend::Goal::Detect,
         )
         .expect("parse"),
     )
@@ -1369,7 +1381,12 @@ fn dirty_bit_sets(bytes: &[u8]) -> usize {
 
 /// Compile `src` through the front end and codegen.
 fn compile(src: &str) -> Vec<u8> {
-    let program = crate::frontend::parse(src, crate::frontend::Dialect::Js).expect("parse");
+    let program = crate::frontend::parse(
+        src,
+        crate::frontend::Dialect::Js,
+        crate::frontend::Goal::Detect,
+    )
+    .expect("parse");
     emit(&crate::codegen::lower(&program).expect("lower"))
 }
 
@@ -1983,7 +2000,12 @@ fn gc_stress_interval_after_prefix() {
                } \
                sum + keep.length + keep[199].i + keep[199].s.length";
     let program = crate::codegen::lower(
-        &crate::frontend::parse(src, crate::frontend::Dialect::Js).expect("parse"),
+        &crate::frontend::parse(
+            src,
+            crate::frontend::Dialect::Js,
+            crate::frontend::Goal::Detect,
+        )
+        .expect("parse"),
     )
     .expect("lower");
     let module = |gc_stress| {

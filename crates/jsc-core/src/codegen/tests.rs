@@ -1,12 +1,12 @@
 use super::lower;
-use crate::frontend::{Dialect, parse};
+use crate::frontend::{Dialect, Goal, parse};
 use crate::ir::{
     BinOp, CalleeError, ConvertOp, ErrorKind, GlobalIntrinsic, GlobalRef, IrNode, IrStmt, MathOp,
     ObjectBuiltinOp, OpSetKind, PropKey, ProtoKind,
 };
 
 fn lower_src(src: &str) -> anyhow::Result<crate::ir::IrProgram> {
-    lower(&parse(src, Dialect::Js)?)
+    lower(&parse(src, Dialect::Js, Goal::Detect)?)
 }
 
 /// Lower a single-expression-statement program and return its expression.

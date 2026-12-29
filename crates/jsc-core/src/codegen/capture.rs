@@ -22,10 +22,13 @@ pub(super) fn binding_id(ident: &swc_ecma_ast::BindingIdent) -> u32 {
 /// every function. Top-level function NAMES are not entered as bindings, so a
 /// call to a sibling top-level function is a static reference, not a capture.
 /// Nested arrows and function expressions/declarations push a further scope.
+/// Every lexical top-level binding of a `preload` script is a module binding:
+/// the programs after it may name it.
 pub(super) fn analyze_captures(
     top_stmts: &[&Stmt],
     fn_decls: &[&FnDecl],
     top_vars: &[(String, u32)],
+    preload: bool,
 ) -> CaptureAnalysis {
     let mut resolver = CaptureResolver::default();
     // `main`'s outermost-scope bindings and their mutability, known up front so a
@@ -41,6 +44,15 @@ pub(super) fn analyze_captures(
                     resolver
                         .top_bindings
                         .insert(name, v.kind != VarDeclKind::Const);
+                }
+            }
+            Stmt::Decl(Decl::Using(u)) => {
+                let mut names = std::collections::HashSet::new();
+                for d in &u.decls {
+                    pat_names(&d.name, &mut names);
+                }
+                for name in names {
+                    resolver.top_bindings.insert(name, false);
                 }
             }
             Stmt::Decl(Decl::Class(c)) => {
@@ -74,6 +86,13 @@ pub(super) fn analyze_captures(
         );
     }
     resolver.exit_function();
+    if preload {
+        let mut names: Vec<String> = resolver.top_bindings.keys().cloned().collect();
+        names.sort_unstable();
+        for name in names {
+            resolver.add_module_name(&name);
+        }
+    }
     let module_mutable = resolver
         .module_names
         .iter()

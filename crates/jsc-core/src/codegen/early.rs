@@ -40,10 +40,12 @@
 //! - an `AwaitExpression` in an arrow function's parameters (an arrow nested
 //!   in an async body, where `await` parses as one; nested functions and
 //!   arrows are not searched, per `Contains`);
-//! - a `using` / `await using` declaration directly in the script's (or
-//!   module's) outermost statement list or directly in a `case` / `default`
-//!   clause (DESIGN.md §7.10.1; its other rules are swc's, and its bound
-//!   names join the lexical checks above like a `const`'s).
+//! - a `using` / `await using` declaration directly in the script's outermost
+//!   statement list or directly in a `case` / `default` clause (DESIGN.md
+//!   §7.10.1; its other rules are swc's, and its bound names join the lexical
+//!   checks above like a `const`'s);
+//! - in a module: a top-level name declared twice, functions and imports
+//!   included, and the export errors of [`module::check_exports`].
 
 use std::collections::HashMap;
 
@@ -58,20 +60,21 @@ use swc_ecma_ast::{
 };
 use swc_ecma_visit::{Visit, VisitWith};
 
+use super::module;
 use crate::error::CompileError;
 
-/// Check `program` for the early errors listed in the module docs.
-pub(super) fn check(program: &Program) -> anyhow::Result<()> {
+/// Check `program`, whose body is `stmts` (see [`module::statements`]), for
+/// the early errors listed in the module docs.
+pub(super) fn check(program: &Program, stmts: &[Stmt]) -> anyhow::Result<()> {
     let mut checker = Checker::default();
     match program {
-        Program::Script(script) => {
-            checker.no_using(script.body.iter(), "at the top level of a script");
-            checker.body(&[], script.body.iter());
+        Program::Script(_) => {
+            checker.no_using(stmts.iter(), "at the top level of a script");
+            checker.body(&[], stmts.iter());
         }
         Program::Module(module) => {
-            let stmts = module.body.iter().filter_map(|item| item.as_stmt());
-            checker.no_using(stmts.clone(), "at the top level of a script");
-            checker.body(&[], stmts);
+            checker.error = module::check_exports(module, stmts);
+            checker.module_scope(&module::import_names(module), stmts);
         }
     }
     checker.error.map_or(Ok(()), |e| Err(e.into()))
@@ -150,6 +153,33 @@ impl Checker {
             if let Some(&span) = lexical.get(name) {
                 self.fail(span, already_declared(name));
             }
+        }
+    }
+
+    /// Check and visit a module body importing the names `imports`: its
+    /// functions are lexical, and an import conflicts with every declaration.
+    fn module_scope(&mut self, imports: &[(String, Span)], stmts: &[Stmt]) {
+        let mut names = std::collections::HashSet::new();
+        for (name, span) in imports {
+            if !names.insert(name.as_str()) {
+                self.fail(*span, already_declared(name));
+            }
+            if matches!(name.as_str(), "eval" | "arguments") {
+                self.fail(*span, format!("`{name}` cannot be an import binding"));
+            }
+        }
+        let mut vars = Vec::new();
+        for stmt in stmts {
+            var_names(stmt, &mut vars);
+        }
+        for (name, span) in &vars {
+            if names.contains(name.as_str()) {
+                self.fail(*span, already_declared(name));
+            }
+        }
+        self.scope(stmts.iter(), true, imports);
+        for stmt in stmts {
+            stmt.visit_with(self);
         }
     }
 
@@ -673,7 +703,10 @@ fn already_declared(name: &str) -> String {
 
 /// The lexically declared names of a statement list (`let`/`const`/`using`/
 /// `class`, and function declarations when `block`), in source order.
-fn lexical_names<'a>(stmts: impl Iterator<Item = &'a Stmt>, block: bool) -> Vec<(String, Span)> {
+pub(super) fn lexical_names<'a>(
+    stmts: impl Iterator<Item = &'a Stmt>,
+    block: bool,
+) -> Vec<(String, Span)> {
     let mut out = Vec::new();
     for stmt in stmts {
         match stmt {

@@ -9,8 +9,12 @@ use jsc_core::run::{Capture, Sinks};
 #[test]
 fn print_completion_matches_cli_p() {
     for src in ["40 + 2", "'a'", "[1, { b: 2 }]", "console.log(1); 2"] {
-        let program =
-            jsc_core::frontend::parse(src, jsc_core::frontend::Dialect::Js).expect("parses");
+        let program = jsc_core::frontend::parse(
+            src,
+            jsc_core::frontend::Dialect::Js,
+            jsc_core::frontend::Goal::Detect,
+        )
+        .expect("parses");
         let ir = jsc_core::codegen::lower(&program).expect("lowers");
         let wasm = jsc_core::emit::emit(
             &ir,

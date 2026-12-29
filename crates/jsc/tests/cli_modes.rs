@@ -326,3 +326,73 @@ fn unusable_cache_directory_still_runs() {
     assert_eq!(output.stdout, b"1\n");
     assert!(output.stderr.is_empty() && output.status.success());
 }
+
+/// The goal of a source: by extension, by module syntax, by flag.
+#[test]
+fn goal_selection() {
+    let src = "console.log(typeof this)";
+    let run = |name: &str, src: &str, flags: &[&str]| {
+        let path = temp_source(name, src);
+        let mut args = flags.to_vec();
+        args.push(path.to_str().expect("utf-8 path"));
+        jsc_raw_stdout(&args)
+    };
+    assert_eq!(run("goal.js", src, &[]), "object\n");
+    assert_eq!(run("goal.mjs", src, &[]), "undefined\n");
+    assert_eq!(run("goal.mts", src, &[]), "undefined\n");
+    assert_eq!(run("goal.cjs", src, &[]), "object\n");
+    assert_eq!(run("goal2.mjs", src, &["--script"]), "object\n");
+    assert_eq!(run("goal2.js", src, &["--module"]), "undefined\n");
+    assert_eq!(
+        run("goal3.js", &format!("{src}; export {{}}"), &[]),
+        "undefined\n"
+    );
+    assert_eq!(
+        jsc_raw_stdout(&["-e", "await 0; console.log(typeof this)"]),
+        "undefined\n"
+    );
+    let forced = temp_source("goal4.js", "export {}");
+    let out = jsc_output(&["--script", forced.to_str().expect("utf-8 path")]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(
+        jsc_output(&["--module", "--script", "-e", "1"])
+            .status
+            .code(),
+        Some(2)
+    );
+}
+
+/// `-p` prints a script's completion value; a module has none.
+#[test]
+fn print_rejects_a_module() {
+    for args in [&["-p", "await 1"][..], &["--module", "-p", "1"]] {
+        let out = jsc_output(args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("--print"),
+            "{args:?}"
+        );
+    }
+}
+
+/// `--preload` scripts run first, in order, also in a built module; their
+/// errors name their file.
+#[test]
+fn preload_runs_first() {
+    let one = temp_source("preload1.js", "var log = ['one']");
+    let two = temp_source("preload2.js", "log.push('two')");
+    let bad = temp_source("preload3.js", "let a = ;");
+    let entry = temp_source("preload_entry.mjs", "console.log(log.join())");
+    let path = |p: &PathBuf| p.to_str().expect("utf-8 path").to_owned();
+    let (one, two, bad, entry) = (path(&one), path(&two), path(&bad), path(&entry));
+    assert_eq!(
+        jsc_raw_stdout(&["--preload", &one, "--preload", &two, &entry]),
+        "one,two\n"
+    );
+    let out = jsc_output(&["--preload", &bad, &entry]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("preload3.js:1:9"));
+    let built = jsc_output(&["build", "--preload", &one, &entry, "-o", "-"]);
+    assert!(built.status.success());
+    assert!(built.stdout.starts_with(b"\0asm"));
+}

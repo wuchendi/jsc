@@ -87,14 +87,18 @@ pub(super) struct GlobalFacts {
 }
 
 impl GlobalFacts {
-    /// Scan `program`.
-    pub(super) fn scan(program: &Program) -> Self {
+    /// Scan `programs`, which share one realm.
+    pub(super) fn scan<'p>(programs: impl Iterator<Item = &'p Program>) -> Self {
         let mut scan = Scan {
             facts: Self::default(),
             fn_depth: 0,
             target: false,
         };
-        program.visit_with(&mut scan);
+        for program in programs {
+            // A module's top-level `this` is `undefined`.
+            scan.fn_depth = u32::from(program.is_module());
+            program.visit_with(&mut scan);
+        }
         scan.facts
     }
 
@@ -109,10 +113,10 @@ impl GlobalFacts {
         self.global >= GlobalUse::Observed
     }
 
-    /// Record the top-level `var`s `names` as written: they are
+    /// Record the top-level declarations `names` as written: they are
     /// global-object properties, so a global of the same name is not
     /// `sealed`.
-    pub(super) fn declare_vars<'n>(&mut self, names: impl IntoIterator<Item = &'n str>) {
+    pub(super) fn declare_globals<'n>(&mut self, names: impl IntoIterator<Item = &'n str>) {
         self.assigned.extend(names.into_iter().map(str::to_owned));
     }
 

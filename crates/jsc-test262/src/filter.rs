@@ -46,16 +46,35 @@ pub enum Mode {
     /// `async` flag: like [`Mode::Strict`] plus a host `print` prelude and
     /// `doneprintHandle.js`; judged by the `$DONE` completion line on stdout.
     Async,
+    /// `module` flag: the test file itself, run as a module after a preload
+    /// script holding what [`Mode::Strict`] prepends.
+    Module,
+    /// `module` and `async` flags: [`Mode::Module`] with the prelude and the
+    /// verdict of [`Mode::Async`].
+    ModuleAsync,
 }
 
-/// Harness file defining `$DONE`, prepended to every [`Mode::Async`] test.
+impl Mode {
+    /// Whether the test reports through `$DONE`.
+    pub fn is_async(self) -> bool {
+        matches!(self, Self::Async | Self::ModuleAsync)
+    }
+
+    /// Whether the test runs as a module.
+    pub fn is_module(self) -> bool {
+        matches!(self, Self::Module | Self::ModuleAsync)
+    }
+}
+
+/// Harness file defining `$DONE`, loaded before every async test.
 pub const DONE_PRINT: &str = "doneprintHandle.js";
 
 /// Why a test was not run.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SkipReason {
-    /// Unsupported flag (`module`, `CanBlockIs*`, or `async` together with
-    /// `raw`, which leaves no place to prepend `doneprintHandle.js`).
+    /// Unsupported flag (`CanBlockIs*`, or `async` together with `raw`, which
+    /// leaves no place to prepend `doneprintHandle.js`), or `resolution` for a
+    /// test that must fail to link (imports are not supported yet).
     Flag(String),
     /// Sloppy-mode-only test.
     NoStrict,
@@ -86,7 +105,7 @@ pub fn classify(
     compiling: &BTreeSet<String>,
 ) -> Result<Mode, SkipReason> {
     let has = |flag: &str| meta.flags.iter().any(|f| f == flag);
-    for flag in ["module", "CanBlockIsFalse", "CanBlockIsTrue"] {
+    for flag in ["CanBlockIsFalse", "CanBlockIsTrue"] {
         if has(flag) {
             return Err(SkipReason::Flag(flag.to_owned()));
         }
@@ -101,7 +120,7 @@ pub fn classify(
         .as_ref()
         .is_some_and(|n| n.phase == "resolution")
     {
-        return Err(SkipReason::Flag("module".to_owned()));
+        return Err(SkipReason::Flag("resolution".to_owned()));
     }
     if !raw && has("noStrict") {
         return Err(SkipReason::NoStrict);
@@ -109,7 +128,8 @@ pub fn classify(
     if let Some(f) = meta.features.iter().find(|f| deny.matches(f)) {
         return Err(SkipReason::Feature(f.clone()));
     }
-    if raw {
+    let module = has("module");
+    if raw && !module {
         return Ok(Mode::Raw);
     }
     let implicit = is_async.then_some(DONE_PRINT);
@@ -120,7 +140,12 @@ pub fn classify(
     {
         return Err(SkipReason::Include(i.to_owned()));
     }
-    Ok(if is_async { Mode::Async } else { Mode::Strict })
+    Ok(match (module, is_async) {
+        (true, true) => Mode::ModuleAsync,
+        (true, false) => Mode::Module,
+        (false, true) => Mode::Async,
+        (false, false) => Mode::Strict,
+    })
 }
 
 #[cfg(test)]
@@ -146,7 +171,7 @@ mod tests {
 
     #[test]
     fn flag_rules() {
-        for f in ["module", "CanBlockIsFalse", "CanBlockIsTrue"] {
+        for f in ["CanBlockIsFalse", "CanBlockIsTrue"] {
             assert_eq!(run(&meta(&[f], &[], &[])), Err(SkipReason::Flag(f.into())));
         }
         let mut m = meta(&[], &[], &[]);
@@ -154,7 +179,10 @@ mod tests {
             phase: "resolution".into(),
             kind: "SyntaxError".into(),
         });
-        assert_eq!(run(&m).map_err(|r| r.label()), Err("flag:module".into()));
+        assert_eq!(
+            run(&m).map_err(|r| r.label()),
+            Err("flag:resolution".into())
+        );
         assert_eq!(
             run(&meta(&["noStrict"], &[], &[])),
             Err(SkipReason::NoStrict)
@@ -173,6 +201,16 @@ mod tests {
     }
 
     #[test]
+    fn module_flag_is_eligible() {
+        assert_eq!(run(&meta(&["module"], &[], &[])), Ok(Mode::Module));
+        assert_eq!(run(&meta(&["module", "raw"], &[], &[])), Ok(Mode::Module));
+        assert_eq!(
+            run(&meta(&["module"], &["Symbol"], &[])),
+            Err(SkipReason::Feature("Symbol".into()))
+        );
+    }
+
+    #[test]
     fn async_tests() {
         assert_eq!(run(&meta(&["async"], &[], &[])), Ok(Mode::Async));
         assert_eq!(
@@ -185,7 +223,7 @@ mod tests {
         );
         assert_eq!(
             run(&meta(&["async", "module"], &[], &[])),
-            Err(SkipReason::Flag("module".into()))
+            Ok(Mode::ModuleAsync)
         );
         assert_eq!(
             run(&meta(&["async"], &[], &["asyncHelpers.js"])).map_err(|r| r.label()),

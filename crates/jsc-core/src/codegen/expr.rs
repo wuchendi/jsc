@@ -321,11 +321,10 @@ impl LowerCtx<'_> {
                 if let Some(this) = self.generator_this() {
                     return Ok(this);
                 }
-                // Only the top-level `main` frame binds no `this`: there it is
-                // the global object.
+                // Only the top-level `main` frame binds no `this`.
                 Ok(match self.ensure_this_local() {
                     Some(local) => IrNode::Local(local),
-                    None => IrNode::Intrinsic(GlobalIntrinsic::Global),
+                    None => self.top_level_this(),
                 })
             }
             Expr::SuperProp(super_prop) => {
@@ -1145,9 +1144,7 @@ impl LowerCtx<'_> {
     fn site_cell(&self) -> u32 {
         let site = self.shared.site_cells.get();
         self.shared.site_cells.set(site + 1);
-        u32::try_from(self.shared.module_slots.len())
-            .unwrap_or(u32::MAX)
-            .saturating_add(site)
+        self.shared.site_base.saturating_add(site)
     }
 
     /// A regular expression literal (design/regexp.md §3.5): a fresh
@@ -3314,6 +3311,7 @@ fn simple_target(target: &SimpleAssignTarget, span: Span) -> anyhow::Result<Targ
 /// user-facing diagnostic message. Never renders the raw swc AST.
 fn unsupported_expr_msg(expr: &Expr) -> &'static str {
     match expr {
+        Expr::MetaProp(_) => "`import.meta` is not supported yet",
         Expr::This(_) => "`this` is not supported",
         _ => "this expression is not supported",
     }

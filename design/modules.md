@@ -1,6 +1,7 @@
 # Phase 5d design: ECMAScript modules
 
-**Status: Design, pending approval.**
+**Status: approved with the default of every question (§15); stage M0 is
+implemented (DESIGN §7.11).**
 
 Design for the "ES modules" item of DESIGN §14 phase 5 (ECMA-262 §16.2
 Modules, §10.4.6 Module Namespace Exotic Objects, §13.3.10 `import()`,

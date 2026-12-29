@@ -5,18 +5,27 @@
 //! turned into a [`swc_ecma_ast::Program`]. TypeScript input has its types
 //! stripped here, so later compiler passes only ever see plain ECMAScript.
 
-use swc_common::{BytePos, FileName, GLOBALS, Globals, Mark, SourceMap, Span, Spanned, sync::Lrc};
-use swc_ecma_ast::{
-    AutoAccessor, ClassMethod, ClassProp, ForStmt, GetterProp, Ident, IdentName, MethodProp,
-    ModuleExportName, PrivateMethod, PrivateName, PrivateProp, Program, SetterProp, Str, TaggedTpl,
-    Tpl,
+use swc_common::{
+    BytePos, FileName, GLOBALS, Globals, Mark, SourceFile, SourceMap, Span, Spanned, sync::Lrc,
 };
-use swc_ecma_parser::{EsSyntax, Parser, StringInput, Syntax, TsSyntax, lexer::Lexer};
+use swc_ecma_ast::{
+    ArrowExpr, AutoAccessor, AwaitExpr, ClassMethod, ClassProp, ForOfStmt, ForStmt, Function,
+    GetterProp, Ident, IdentName, MetaPropExpr, MetaPropKind, MethodProp, Module, ModuleDecl,
+    ModuleExportName, NamedExport, PrivateMethod, PrivateName, PrivateProp, SetterProp, Str,
+    TaggedTpl, Tpl, UsingDecl,
+};
+use swc_ecma_parser::{
+    EsSyntax, Parser, StringInput, Syntax, TsSyntax,
+    error::{Error, SyntaxError},
+    lexer::Lexer,
+};
 use swc_ecma_transforms_base::resolver;
 use swc_ecma_transforms_typescript::strip;
 use swc_ecma_visit::{Visit, VisitWith};
 
 use crate::error::CompileError;
+
+pub use swc_ecma_ast::Program;
 
 /// Source language accepted by [`parse`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,15 +36,27 @@ pub enum Dialect {
     Ts,
 }
 
-/// Parse `src` in `dialect` into an swc [`Program`].
+/// The goal symbol [`parse`] parses a source with (design/modules.md §2.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Goal {
+    /// `Script`, unless the source uses module syntax: an import / export
+    /// declaration, `import.meta` or a top-level `await`.
+    Detect,
+    /// `Script`.
+    Script,
+    /// `Module`.
+    Module,
+}
+
+/// Parse `src` in `dialect` with `goal` into an swc [`Program`].
 ///
-/// The returned [`swc_ecma_ast::Program`] is swc's top-level AST node — either
-/// a `Module` or a `Script` depending on the source — and is always plain
-/// ECMAScript: [`Dialect::Ts`] input is run through swc's resolver and
-/// TypeScript strip pass. Both fatal and recoverable swc parse errors reject
-/// the source as a spanned [`CompileError`] rather than panicking or silently
-/// accepting invalid input.
-pub fn parse(src: &str, dialect: Dialect) -> anyhow::Result<Program> {
+/// The returned [`swc_ecma_ast::Program`] is swc's top-level AST node — a
+/// `Module` or a `Script` per `goal` — and is always plain ECMAScript:
+/// [`Dialect::Ts`] input is run through swc's resolver and TypeScript strip
+/// pass. Both fatal and recoverable swc parse errors reject the source as a
+/// spanned [`CompileError`] rather than panicking or silently accepting
+/// invalid input.
+pub fn parse(src: &str, dialect: Dialect, goal: Goal) -> anyhow::Result<Program> {
     let cm: Lrc<SourceMap> = Lrc::default();
     let fm = cm.new_source_file(Lrc::new(FileName::Anon), src.to_string());
 
@@ -48,28 +69,14 @@ pub fn parse(src: &str, dialect: Dialect) -> anyhow::Result<Program> {
         }),
         Dialect::Ts => Syntax::Typescript(TsSyntax::default()),
     };
-    let lexer = Lexer::new(
-        syntax,
-        swc_ecma_ast::EsVersion::default(),
-        StringInput::from(&*fm),
-        None,
-    );
-
-    let mut parser = Parser::new_from(lexer);
-    // Route swc parser failures through the SAME spanned-diagnostic path as
-    // codegen rejections: the parser error carries a source span (via
-    // `Spanned`) and a human-readable `kind().msg()`, so the CLI can render a
-    // caret block pointing at the offending location. A fatal error wins (it
-    // is the most relevant); otherwise swc may still have collected
-    // recoverable errors (e.g. strict-mode early errors), and the first one in
-    // source order rejects the program.
-    let to_compile_error = |e: swc_ecma_parser::error::Error| {
-        CompileError::spanned(e.span(), e.kind().msg().into_owned())
-    };
-    let mut program = parser.parse_program().map_err(to_compile_error)?;
-    if let Some(e) = parser.take_errors().into_iter().next() {
-        return Err(to_compile_error(e).into());
+    let mut program = match goal {
+        Goal::Detect => parse_detecting(syntax, &fm),
+        Goal::Script => parse_goal(syntax, &fm, false),
+        Goal::Module => parse_goal(syntax, &fm, true),
     }
+    // swc's error carries a source span and a message, so it takes the same
+    // spanned-diagnostic path as a codegen rejection.
+    .map_err(|e| CompileError::spanned(e.span(), e.kind().msg().into_owned()))?;
     check_async_methods(&program, src, fm.start_pos)?;
     check_source_text(&program, src, fm.start_pos)?;
     if dialect == Dialect::Ts {
@@ -81,6 +88,89 @@ pub fn parse(src: &str, dialect: Dialect) -> anyhow::Result<Program> {
         });
     }
     Ok(program)
+}
+
+/// Parse `fm` as a `Module` or a `Script`. A fatal error wins (it is the most
+/// relevant); otherwise swc may have collected recoverable errors (e.g.
+/// strict-mode early errors), and the first one rejects the program.
+fn parse_goal(syntax: Syntax, fm: &SourceFile, module: bool) -> Result<Program, Error> {
+    let lexer = Lexer::new(
+        syntax,
+        swc_ecma_ast::EsVersion::default(),
+        StringInput::from(fm),
+        None,
+    );
+    let mut parser = Parser::new_from(lexer);
+    let program = if module {
+        parser.parse_module().map(Program::Module)
+    } else {
+        parser.parse_script().map(Program::Script)
+    }?;
+    match parser.take_errors().into_iter().next() {
+        Some(e) => Err(e),
+        None => Ok(program),
+    }
+}
+
+/// Parse `fm` with [`Goal::Detect`]: as a `Script`, and when that fails on
+/// module syntax, as a `Module`.
+fn parse_detecting(syntax: Syntax, fm: &SourceFile) -> Result<Program, Error> {
+    let error = match parse_goal(syntax, fm, false) {
+        Ok(program) => return Ok(program),
+        Err(error) => error,
+    };
+    let module = parse_goal(syntax, fm, true);
+    match (&module, error.kind()) {
+        (_, SyntaxError::ImportExportInScript | SyntaxError::ImportMetaInScript) => module,
+        (Ok(Program::Module(m)), _) if uses_module_syntax(m) => module,
+        _ => Err(error),
+    }
+}
+
+/// Whether `module` has an import / export declaration, `import.meta` or a
+/// top-level `await` (which a `Script` rejects under various messages).
+fn uses_module_syntax(module: &Module) -> bool {
+    #[derive(Default)]
+    struct Scan {
+        found: bool,
+        /// Nesting depth of functions (`await` there is not top-level).
+        depth: u32,
+    }
+    impl Scan {
+        fn nested<T: VisitWith<Self>>(&mut self, node: &T) {
+            self.depth += 1;
+            node.visit_children_with(self);
+            self.depth -= 1;
+        }
+    }
+    impl Visit for Scan {
+        fn visit_module_decl(&mut self, _: &ModuleDecl) {
+            self.found = true;
+        }
+        fn visit_meta_prop_expr(&mut self, node: &MetaPropExpr) {
+            self.found |= node.kind == MetaPropKind::ImportMeta;
+        }
+        fn visit_await_expr(&mut self, _: &AwaitExpr) {
+            self.found |= self.depth == 0;
+        }
+        fn visit_for_of_stmt(&mut self, node: &ForOfStmt) {
+            self.found |= node.is_await && self.depth == 0;
+            node.visit_children_with(self);
+        }
+        fn visit_using_decl(&mut self, node: &UsingDecl) {
+            self.found |= node.is_await && self.depth == 0;
+            node.visit_children_with(self);
+        }
+        fn visit_function(&mut self, node: &Function) {
+            self.nested(node);
+        }
+        fn visit_arrow_expr(&mut self, node: &ArrowExpr) {
+            self.nested(node);
+        }
+    }
+    let mut scan = Scan::default();
+    module.visit_with(&mut scan);
+    scan.found
 }
 
 #[cfg(test)]
@@ -159,7 +249,8 @@ fn line_break_after_async(head: &str) -> bool {
 ///   followed by a decimal digit, a legacy octal escape, or a `_` in a
 ///   `\u{…}` escape;
 /// - a missing `;` after a `for` statement's condition (`for (a; b\n)`: ASI
-///   never inserts a `;` in a `for` head).
+///   never inserts a `;` in a `for` head), or after an `export { … }` whose
+///   next token is on the same line.
 fn check_source_text(program: &Program, src: &str, start: BytePos) -> anyhow::Result<()> {
     let mut scan = SourceScan {
         src,
@@ -262,6 +353,25 @@ impl Visit for SourceScan<'_> {
         if let ModuleExportName::Ident(ident) = node {
             self.name(ident.span, &ident.sym, false);
         }
+    }
+
+    fn visit_named_export(&mut self, node: &NamedExport) {
+        let after = self
+            .src
+            .get(self.offset(node.span.hi)..)
+            .unwrap_or_default();
+        let rest = skip_trivia(after);
+        let terminated = self.text(node.span.lo, node.span.hi).ends_with(';')
+            || rest.is_empty()
+            || rest.starts_with(';')
+            || after[..after.len() - rest.len()].contains(['\n', '\r', '\u{2028}', '\u{2029}']);
+        if !terminated {
+            self.fail(
+                node.span,
+                "expected `;` after an `export` declaration".to_owned(),
+            );
+        }
+        node.visit_children_with(self);
     }
 
     fn visit_private_name(&mut self, node: &PrivateName) {

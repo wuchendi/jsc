@@ -20,7 +20,7 @@ use crate::error::CompileError;
 pub(super) fn lower_function(fn_decl: &FnDecl, shared: &Shared<'_>) -> anyhow::Result<IrFunction> {
     let mut ctx = LowerCtx::new(shared);
     let param_pats: Vec<&Pat> = fn_decl.function.params.iter().map(|p| &p.pat).collect();
-    let name = &JsStr::from(fn_decl.ident.sym.as_ref());
+    let name = &module::binding_function_name(fn_decl.ident.sym.as_ref());
     let block = fn_decl
         .function
         .body
