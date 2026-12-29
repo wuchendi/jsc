@@ -8,6 +8,6 @@ mod harness;
 #[cfg(test)]
 mod tests;
 
-pub use harness::{Capture, RunOutcome, Sinks, run};
+pub use harness::{Capture, RunOutcome, Sinks, run, run_cached};
 #[cfg(test)]
 pub(crate) use harness::{THROWN_PROBE_EXPORT, run_inspect};

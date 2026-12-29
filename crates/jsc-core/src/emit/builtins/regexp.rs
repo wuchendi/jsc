@@ -529,7 +529,9 @@ pub(in crate::emit) fn emit_rx_exec(
     );
     wasm!(f;
         LocalGet(v.dst), I32Const(abi::STR_DATA_OFFSET.cast_signed()), I32Add,
-        LocalGet(v.sb), I32Const(abi::STR_DATA_OFFSET.cast_signed()), I32Add,
+    );
+    emit_str_data(&mut f, v.sb);
+    wasm!(f;
         LocalGet(v.at), LocalGet(v.w), I32Shl, I32Add,
         LocalGet(v.k), LocalGet(v.w), I32Shl,
         MemoryCopy { src_mem: 0, dst_mem: 0 },

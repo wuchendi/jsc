@@ -64,6 +64,7 @@ fn spawn_and_wait(
 ) -> io::Result<Status> {
     let mut child = Command::new(jsc)
         .arg(src)
+        .env("JSC_NO_CACHE", "1")
         .stdin(Stdio::null())
         .stdout(File::create(out)?)
         .stderr(File::create(err)?)

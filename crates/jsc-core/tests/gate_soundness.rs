@@ -9,13 +9,13 @@
 
 mod common;
 use common::{exec_with, gc_stress_from_env};
-use jsc_core::emit::CompileOptions;
+use jsc_core::emit::{CompileOptions, StackGuard};
 
 fn options(full_runtime: bool) -> CompileOptions {
     CompileOptions {
         print_completion: false,
         gc_stress: gc_stress_from_env(),
-        no_stack_guard: false,
+        stack_guard: StackGuard::Runner,
         full_runtime,
     }
 }

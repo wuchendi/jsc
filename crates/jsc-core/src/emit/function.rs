@@ -275,7 +275,8 @@ pub(super) fn emit_function(
     let scratch = func.locals;
     // Fresh unwinding state for this function body.
     helpers.unwind.borrow_mut().reset();
-    emit_stack_guard(&mut function, scratch, helpers);
+    let frame = call_frame(func);
+    emit_stack_guard(&mut function, scratch, frame, helpers);
     let body = |function: &mut FnBuilder<'_>| {
         emit_stmts(&func.body, function, scratch, strings, helpers, None, None);
     };
@@ -283,7 +284,7 @@ pub(super) fn emit_function(
         Some(this) => object::with_object_local(this, || body(&mut function)),
         None => body(&mut function),
     }
-    emit_call_depth_leave(&mut function, helpers);
+    charge_stack(&mut function, -frame, helpers);
     function.instruction(&Instruction::I64Const(UNDEFINED_BITS));
     function.instruction(&Instruction::End);
     finish_builder(function)
@@ -307,38 +308,64 @@ fn constructed_this(func: &IrFunction) -> Option<u32> {
     })
 }
 
-/// Count a user function out of `$__call_depth` on an exit that falls off
-/// its end: [`emit_stack_guard`] only covers the `Return` instructions.
-pub(super) fn emit_call_depth_leave(function: &mut FnBuilder<'_>, helpers: Helpers<'_>) {
+/// The estimated host stack bytes of one call of `func`.
+pub(super) fn call_frame(func: &IrFunction) -> i32 {
+    let params = func.params.saturating_mul(abi::CALL_FRAME_PARAM);
+    let locals = (func.locals - func.params).saturating_mul(abi::CALL_FRAME_LOCAL);
+    abi::CALL_FRAME_BASE
+        .saturating_add(params)
+        .saturating_add(locals)
+        .min(abi::RUNNER_STACK_BUDGET)
+        .cast_signed()
+}
+
+/// Add `bytes` to the call-stack guard's `$__stack_used`: a frame the guard
+/// itself does not see ([`emit_stack_guard`]), or, negative, an exit that is
+/// not a `Return` instruction.
+pub(super) fn charge_stack(function: &mut impl Sink, bytes: i32, helpers: Helpers<'_>) {
     if helpers.stack_guard.is_some() {
         for op in [
-            Instruction::GlobalGet(CALL_DEPTH_GLOBAL),
-            Instruction::I32Const(1),
-            Instruction::I32Sub,
-            Instruction::GlobalSet(CALL_DEPTH_GLOBAL),
+            Instruction::GlobalGet(STACK_USED_GLOBAL),
+            Instruction::I32Const(bytes),
+            Instruction::I32Add,
+            Instruction::GlobalSet(STACK_USED_GLOBAL),
         ] {
             function.instruction(&op);
         }
     }
 }
 
-/// The call-stack guard at a user function's entry: count the call in
-/// `$__call_depth` (every later `Return` counts it out), and throw a
-/// `RangeError` when more than [`abi::CALL_DEPTH_LIMIT`] calls are active or
-/// the shadow stack cannot hold this function's largest frame plus
-/// [`abi::SHADOW_STACK_MARGIN`].
-pub(super) fn emit_stack_guard(function: &mut FnBuilder<'_>, scratch: u32, helpers: Helpers<'_>) {
+/// `call_indirect` a user function from a runtime helper, charging the
+/// helper's own frames while it runs.
+pub(super) fn emit_callback(function: &mut impl Sink, helpers: Helpers<'_>) {
+    let frames = abi::HELPER_CALL_FRAMES.cast_signed();
+    charge_stack(function, frames, helpers);
+    function.instruction(&Instruction::CallIndirect {
+        type_index: helpers.fn_type,
+        table_index: 0,
+    });
+    charge_stack(function, -frames, helpers);
+}
+
+/// The call-stack guard at a user function's entry: add its estimated host
+/// `frame` to `$__stack_used` (every later `Return` takes it off), and throw a
+/// `RangeError` when the active calls exceed the stack budget
+/// ([`StackGuard`]) or the shadow stack cannot hold this function's largest
+/// frame plus [`abi::SHADOW_STACK_MARGIN`].
+pub(super) fn emit_stack_guard(
+    function: &mut FnBuilder<'_>,
+    scratch: u32,
+    frame: i32,
+    helpers: Helpers<'_>,
+) {
     let Some(limit) = helpers.stack_guard else {
         return;
     };
-    function.count_exits(CALL_DEPTH_GLOBAL);
+    function.count_exits(STACK_USED_GLOBAL, frame);
+    charge_stack(function, frame, helpers);
     let floor = abi::SHADOW_STACK_MARGIN.saturating_add(scratch.saturating_mul(8));
     for op in [
-        Instruction::GlobalGet(CALL_DEPTH_GLOBAL),
-        Instruction::I32Const(1),
-        Instruction::I32Add,
-        Instruction::GlobalSet(CALL_DEPTH_GLOBAL),
-        Instruction::GlobalGet(CALL_DEPTH_GLOBAL),
+        Instruction::GlobalGet(STACK_USED_GLOBAL),
         Instruction::I32Const(limit.cast_signed()),
         Instruction::I32GtU,
         Instruction::GlobalGet(SP_GLOBAL),

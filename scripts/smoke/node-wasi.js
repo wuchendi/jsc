@@ -9,3 +9,12 @@ async function f() {
 }
 f()
 console.log('sync done')
+// Unbounded recursion is a RangeError before the host's stack runs out.
+function recurse() {
+  return 1 + recurse()
+}
+try {
+  recurse()
+} catch (e) {
+  console.log(e.name)
+}

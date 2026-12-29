@@ -19,6 +19,7 @@
 use super::*;
 
 use std::cell::Cell;
+use std::sync::OnceLock;
 
 thread_local! {
     /// Whether the module being emitted can reach explicit resource
@@ -4544,15 +4545,100 @@ const OBJECT_PROTOTYPE_METHODS: [Builtin; 10] = [
 /// ([`DisposalScope`]) nothing can reach an [`Intrinsic::is_disposal`]
 /// object, so neither its entries nor the entries naming it are in it (the
 /// iterator dispose methods stay, their symbol keys listable).
-pub(super) fn registry() -> Vec<Entry> {
-    let mut entries = full_registry();
-    if !DISPOSAL.get() {
-        entries.retain(|e| {
-            !e.intrinsic.is_disposal()
-                && !matches!(e.value, Value::Intrinsic(intrinsic) if intrinsic.is_disposal())
-        });
+pub(super) fn registry() -> &'static [Entry] {
+    &layout().registry
+}
+
+/// The registry and the block offsets it implies, from the image base.
+struct Layout {
+    registry: Vec<Entry>,
+    /// Each intrinsic's block offset and entry count, in image order.
+    intrinsics: Vec<(Intrinsic, u32, u32)>,
+    /// The builtins with a static method block (a method or an accessor
+    /// half), in image order.
+    methods: Vec<Builtin>,
+    /// Per [`Builtin::ALL`] index: the method block offset (`u32::MAX`: none).
+    method_offsets: Vec<u32>,
+    /// The registry indices of the accessor entries, in image order.
+    accessors: Vec<usize>,
+    /// The offset of the first accessor block.
+    accessors_offset: u32,
+    /// The offset of the first well-known symbol block.
+    symbols_offset: u32,
+}
+
+/// The layout under the current disposal gate. It depends on nothing else, so
+/// each of the two is computed once per process.
+fn layout() -> &'static Layout {
+    static LAYOUTS: [OnceLock<Layout>; 2] = [const { OnceLock::new() }; 2];
+    LAYOUTS[usize::from(DISPOSAL.get())].get_or_init(Layout::new)
+}
+
+impl Layout {
+    fn new() -> Self {
+        let mut registry = full_registry();
+        if !DISPOSAL.get() {
+            registry.retain(|e| {
+                !e.intrinsic.is_disposal()
+                    && !matches!(e.value, Value::Intrinsic(intrinsic) if intrinsic.is_disposal())
+            });
+        }
+        let mut at = 0;
+        let intrinsics = intrinsics()
+            .map(|intrinsic| {
+                let entries = registry.iter().filter(|e| e.intrinsic == intrinsic);
+                let count = u32::try_from(entries.count()).unwrap_or(u32::MAX);
+                let offset = at;
+                at +=
+                    intrinsic.prefix_size() + abi::PROPS_HEADER_SIZE + abi::PROP_ENTRY_SIZE * count;
+                (intrinsic, offset, count)
+            })
+            .collect();
+        let mut has_block = vec![false; Builtin::ALL.len()];
+        for entry in &registry {
+            let halves = match entry.value {
+                Value::Method(method) => [Some(method), None],
+                Value::Accessor { get, set } => [Some(get), set],
+                _ => [None, None],
+            };
+            for builtin in halves.into_iter().flatten() {
+                has_block[builtin.index() as usize] = true;
+            }
+        }
+        let mut methods = Vec::new();
+        let mut method_offsets = vec![u32::MAX; Builtin::ALL.len()];
+        for (i, builtin) in Builtin::ALL.into_iter().enumerate() {
+            if has_block[i] {
+                methods.push(builtin);
+                method_offsets[i] = at;
+                at += abi::FUNC_BLOCK_SIZE;
+            }
+        }
+        let accessors: Vec<usize> = (0..registry.len())
+            .filter(|&i| matches!(registry[i].value, Value::Accessor { .. }))
+            .collect();
+        let accessors_offset = at;
+        let blocks = u32::try_from(accessors.len()).unwrap_or(0);
+        Self {
+            registry,
+            intrinsics,
+            methods,
+            method_offsets,
+            accessors,
+            accessors_offset,
+            symbols_offset: at + abi::ACCESSOR_BLOCK_SIZE * blocks,
+        }
     }
-    entries
+
+    /// The offset and entry count of `intrinsic`.
+    fn intrinsic(&self, intrinsic: Intrinsic) -> (u32, u32) {
+        self.intrinsics
+            .iter()
+            .find(|(i, ..)| *i == intrinsic)
+            .map_or((self.accessors_offset, 0), |&(_, offset, count)| {
+                (offset, count)
+            })
+    }
 }
 
 /// Every own property of every intrinsic, in slot order per intrinsic.
@@ -5399,7 +5485,7 @@ const OBJECT_STATICS: [Builtin; 23] = [
 
 /// The builtin method `intrinsic.key` of the registry, if any.
 pub(super) fn method_of(intrinsic: Intrinsic, key: &str) -> Option<Builtin> {
-    registry().into_iter().find_map(|e| match e.value {
+    registry().iter().find_map(|e| match e.value {
         Value::Method(builtin)
             if e.intrinsic == intrinsic && matches!(e.key, Key::Str(k) if k == key) =>
         {
@@ -5414,7 +5500,7 @@ pub(super) fn method_of(intrinsic: Intrinsic, key: &str) -> Option<Builtin> {
 /// while the disposal gate is open ([`DisposalScope`]).
 pub(super) fn strings() -> impl Iterator<Item = &'static str> {
     registry()
-        .into_iter()
+        .iter()
         .flat_map(|e| {
             let value = match e.value {
                 Value::Str(s) => Some(s),
@@ -5443,81 +5529,46 @@ pub(super) fn strings() -> impl Iterator<Item = &'static str> {
 }
 
 /// The number of registry entries of `intrinsic`.
-fn entry_count(registry: &[Entry], intrinsic: Intrinsic) -> u32 {
-    let n = registry.iter().filter(|e| e.intrinsic == intrinsic).count();
-    u32::try_from(n).unwrap_or(u32::MAX)
-}
-
-/// The byte size of `intrinsic`'s block plus its property table.
-fn block_size(registry: &[Entry], intrinsic: Intrinsic) -> u32 {
-    intrinsic.prefix_size()
-        + abi::PROPS_HEADER_SIZE
-        + abi::PROP_ENTRY_SIZE * entry_count(registry, intrinsic)
+fn entry_count(intrinsic: Intrinsic) -> u32 {
+    layout().intrinsic(intrinsic).1
 }
 
 /// The builtins with a static method block (a method or an accessor half), in
 /// image order.
-fn methods(registry: &[Entry]) -> impl Iterator<Item = Builtin> + '_ {
-    Builtin::ALL.into_iter().filter(|b| {
-        registry.iter().any(|e| match e.value {
-            Value::Method(m) => m == *b,
-            Value::Accessor { get, set } => get == *b || set == Some(*b),
-            _ => false,
-        })
-    })
-}
-
-/// The registry indices of the accessor entries, in image order.
-fn accessors(registry: &[Entry]) -> impl Iterator<Item = usize> + '_ {
-    (0..registry.len()).filter(|&i| matches!(registry[i].value, Value::Accessor { .. }))
+fn methods() -> impl Iterator<Item = Builtin> {
+    layout().methods.iter().copied()
 }
 
 /// The byte offset of `intrinsic`'s block from the image base.
-fn intrinsic_offset(registry: &[Entry], intrinsic: Intrinsic) -> u32 {
-    intrinsics()
-        .take_while(|i| *i != intrinsic)
-        .map(|i| block_size(registry, i))
-        .sum()
+fn intrinsic_offset(intrinsic: Intrinsic) -> u32 {
+    layout().intrinsic(intrinsic).0
 }
 
-/// The byte offset of the method block of `builtin` from the image base.
-fn method_offset(registry: &[Entry], builtin: Builtin) -> u32 {
-    let objects: u32 = intrinsics().map(|i| block_size(registry, i)).sum();
-    let before = methods(registry).take_while(|b| *b != builtin).count();
-    objects + abi::FUNC_BLOCK_SIZE * u32::try_from(before).unwrap_or(0)
+/// The byte offset of the method block of `builtin` from the image base (the
+/// end of the method blocks when it has none).
+fn method_offset(builtin: Builtin) -> u32 {
+    let layout = layout();
+    layout.method_offsets[builtin.index() as usize].min(layout.accessors_offset)
 }
 
 /// The byte offset of the accessor block of registry entry `entry` from the
 /// image base.
-fn accessor_offset(registry: &[Entry], entry: usize) -> u32 {
-    let methods = u32::try_from(methods(registry).count()).unwrap_or(0);
-    let objects: u32 = intrinsics().map(|i| block_size(registry, i)).sum();
-    let before = accessors(registry).take_while(|i| *i != entry).count();
-    objects
-        + abi::FUNC_BLOCK_SIZE * methods
-        + abi::ACCESSOR_BLOCK_SIZE * u32::try_from(before).unwrap_or(0)
-}
-
-/// The byte offset of the first well-known symbol block from the image base
-/// (right after the accessor blocks).
-fn symbols_offset(registry: &[Entry]) -> u32 {
-    let methods = u32::try_from(methods(registry).count()).unwrap_or(0);
-    let accessors = u32::try_from(accessors(registry).count()).unwrap_or(0);
-    intrinsics().map(|i| block_size(registry, i)).sum::<u32>()
-        + abi::FUNC_BLOCK_SIZE * methods
-        + abi::ACCESSOR_BLOCK_SIZE * accessors
+fn accessor_offset(entry: usize) -> u32 {
+    let layout = layout();
+    let before = layout.accessors.partition_point(|i| *i < entry);
+    layout.accessors_offset + abi::ACCESSOR_BLOCK_SIZE * u32::try_from(before).unwrap_or(0)
 }
 
 /// The byte offset of the well-known symbol block of `symbol` from the image
 /// base.
-fn symbol_offset(registry: &[Entry], symbol: WellKnown) -> u32 {
-    symbols_offset(registry) + abi::SYMBOL_BLOCK_SIZE * symbol.index()
+fn symbol_offset(symbol: WellKnown) -> u32 {
+    layout().symbols_offset + abi::SYMBOL_BLOCK_SIZE * symbol.index()
 }
 
 /// The byte size of the whole image (a multiple of 8, like every block).
 pub(super) fn image_size() -> i32 {
     let symbols = u32::try_from(WellKnown::ALL.len()).unwrap_or(0);
-    (symbols_offset(&registry()) + abi::SYMBOL_BLOCK_SIZE * symbols).cast_signed()
+    (layout().symbols_offset + abi::SYMBOL_BLOCK_SIZE * symbols).cast_signed()
 }
 
 /// The addresses of the image's object-family blocks at `base`, for the
@@ -5525,17 +5576,16 @@ pub(super) fn image_size() -> i32 {
 /// intrinsic (the `Symbol.for` registry included), then every builtin
 /// method block. The accessor and symbol blocks are immutable and left out.
 pub(super) fn static_objects(base: i32) -> Vec<u32> {
-    let registry = registry();
     let base = base.cast_unsigned();
     intrinsics()
-        .map(|intrinsic| base + intrinsic_offset(&registry, intrinsic))
-        .chain(methods(&registry).map(|builtin| base + method_offset(&registry, builtin)))
+        .map(|intrinsic| base + intrinsic_offset(intrinsic))
+        .chain(methods().map(|builtin| base + method_offset(builtin)))
         .collect()
 }
 
 /// The heap-pointer jsval of `intrinsic` in the image at `base`.
 pub(super) fn intrinsic_addr_bits(base: i32, intrinsic: Intrinsic) -> i64 {
-    let addr = base.cast_unsigned() + intrinsic_offset(&registry(), intrinsic);
+    let addr = base.cast_unsigned() + intrinsic_offset(intrinsic);
     HEAP_BITS | i64::from(addr)
 }
 
@@ -5548,14 +5598,14 @@ pub(super) fn intrinsic_bits(intrinsic: Intrinsic, helpers: Helpers<'_>) -> i64 
 /// The address of `symbol`'s static `TYPE_SYMBOL` block: its property key (a
 /// compile-time constant).
 pub(super) fn symbol_addr(symbol: WellKnown, helpers: Helpers<'_>) -> i32 {
-    (helpers.realm().cast_unsigned() + symbol_offset(&registry(), symbol)).cast_signed()
+    (helpers.realm().cast_unsigned() + symbol_offset(symbol)).cast_signed()
 }
 
 /// The heap-pointer jsval of `builtin`'s static method block (a
 /// compile-time constant).
 pub(super) fn method_bits(builtin: Builtin, helpers: Helpers<'_>) -> i64 {
     shake::note_builtin(builtin);
-    let addr = helpers.realm().cast_unsigned() + method_offset(&registry(), builtin);
+    let addr = helpers.realm().cast_unsigned() + method_offset(builtin);
     HEAP_BITS | i64::from(addr)
 }
 
@@ -5566,7 +5616,7 @@ pub(super) fn image(base: i32, first_slot: u32, strings: &StrOffsets) -> Vec<u8>
     let at = |s: &str| strings.get(s).copied().unwrap_or(HEAP_BASE).cast_unsigned();
     let heap = |addr: u32| abi::HEAP | u64::from(addr);
     let base = base.cast_unsigned();
-    let function_proto = heap(base + intrinsic_offset(&registry, Intrinsic::FunctionPrototype));
+    let function_proto = heap(base + intrinsic_offset(Intrinsic::FunctionPrototype));
     let mut blob = Vec::new();
     // A `TYPE_FUNCTION` block's payload after its prefix: the funcref slot, a
     // reserved word, and an `undefined` environment.
@@ -5576,10 +5626,10 @@ pub(super) fn image(base: i32, first_slot: u32, strings: &StrOffsets) -> Vec<u8>
         blob.extend_from_slice(&abi::UNDEFINED.to_le_bytes());
     };
     for intrinsic in intrinsics() {
-        let addr = base + intrinsic_offset(&registry, intrinsic);
+        let addr = base + intrinsic_offset(intrinsic);
         let proto = intrinsic
             .proto()
-            .map_or(abi::NULL, |p| heap(base + intrinsic_offset(&registry, p)));
+            .map_or(abi::NULL, |p| heap(base + intrinsic_offset(p)));
         blob.extend_from_slice(&intrinsic.header());
         blob.extend_from_slice(&(addr + intrinsic.prefix_size()).to_le_bytes());
         blob.extend_from_slice(&proto.to_le_bytes());
@@ -5589,7 +5639,7 @@ pub(super) fn image(base: i32, first_slot: u32, strings: &StrOffsets) -> Vec<u8>
             // `length` 0, no element store.
             blob.extend_from_slice(&0u64.to_le_bytes());
         }
-        let count = entry_count(&registry, intrinsic);
+        let count = entry_count(intrinsic);
         let (watched, bit) = intrinsic
             .watch_bit()
             .map_or((0, 0), |bit| (abi::PROPS_WATCHED, bit));
@@ -5613,40 +5663,38 @@ pub(super) fn image(base: i32, first_slot: u32, strings: &StrOffsets) -> Vec<u8>
             .filter(|(_, e)| e.intrinsic == intrinsic)
         {
             let value = match e.value {
-                Value::Method(b) => heap(base + method_offset(&registry, b)),
+                Value::Method(b) => heap(base + method_offset(b)),
                 Value::Str(s) => heap(at(s)),
                 Value::Num(n) if n.is_nan() => abi::QNAN,
                 Value::Num(n) => n.to_bits(),
                 Value::Undefined => abi::UNDEFINED,
                 Value::Bool(true) => abi::TRUE,
                 Value::Bool(false) => abi::FALSE,
-                Value::Intrinsic(i) => heap(base + intrinsic_offset(&registry, i)),
-                Value::Symbol(symbol) => heap(base + symbol_offset(&registry, symbol)),
-                Value::Accessor { .. } => heap(base + accessor_offset(&registry, i)),
+                Value::Intrinsic(i) => heap(base + intrinsic_offset(i)),
+                Value::Symbol(symbol) => heap(base + symbol_offset(symbol)),
+                Value::Accessor { .. } => heap(base + accessor_offset(i)),
             };
             let key = match e.key {
                 Key::Str(key) => at(key),
-                Key::Symbol(symbol) => base + symbol_offset(&registry, symbol),
+                Key::Symbol(symbol) => base + symbol_offset(symbol),
             };
             blob.extend_from_slice(&key.to_le_bytes());
             blob.extend_from_slice(&e.attrs.to_le_bytes());
             blob.extend_from_slice(&value.to_le_bytes());
         }
     }
-    for builtin in methods(&registry) {
+    for builtin in methods() {
         blob.extend_from_slice(&[abi::TYPE_FUNCTION, 0, abi::FUNC_FLAG_LAZY, 0]);
         blob.extend_from_slice(&0u32.to_le_bytes());
         blob.extend_from_slice(&function_proto.to_le_bytes());
         fn_payload(&mut blob, builtin);
     }
-    for i in accessors(&registry) {
+    for &i in &layout().accessors {
         if let Value::Accessor { get, set } = registry[i].value {
             blob.extend_from_slice(&[abi::TYPE_ACCESSOR, 0, 0, 0]);
             blob.extend_from_slice(&0u32.to_le_bytes());
             for half in [Some(get), set] {
-                let method = half.map_or(abi::UNDEFINED, |half| {
-                    heap(base + method_offset(&registry, half))
-                });
+                let method = half.map_or(abi::UNDEFINED, |half| heap(base + method_offset(half)));
                 blob.extend_from_slice(&method.to_le_bytes());
             }
         }
@@ -5717,7 +5765,7 @@ mod tests {
         assert_eq!(image_size() % 8, 0, "8-aligned size");
         let registry = registry();
         for intrinsic in intrinsics() {
-            let offset = intrinsic_offset(&registry, intrinsic);
+            let offset = intrinsic_offset(intrinsic);
             assert_eq!(offset % 8, 0, "{intrinsic:?}: 8-aligned");
             // The address is the base plus a layout-only offset.
             let bits = intrinsic_addr_bits(base, intrinsic);
@@ -5742,7 +5790,7 @@ mod tests {
             assert_eq!(proto, expected, "{intrinsic:?}: proto");
             // A full table of the intrinsic's entries, keyed by interned strings.
             let table = offset + prefix;
-            let count = entry_count(&registry, intrinsic);
+            let count = entry_count(intrinsic);
             assert_eq!(image[table as usize], abi::TYPE_PROPS);
             let tflags = image[(table + abi::PROPS_TFLAGS_OFFSET) as usize];
             let bit = image[(table + abi::PROPS_WATCH_BIT_OFFSET) as usize];
@@ -5759,9 +5807,9 @@ mod tests {
                 let key = u32_at(&image, entry + abi::PROP_KEY_OFFSET);
                 let expected = match e.key {
                     Key::Str(key) => strings.get(key).copied(),
-                    Key::Symbol(symbol) => Some(
-                        (base.cast_unsigned() + symbol_offset(&registry, symbol)).cast_signed(),
-                    ),
+                    Key::Symbol(symbol) => {
+                        Some((base.cast_unsigned() + symbol_offset(symbol)).cast_signed())
+                    }
                 };
                 assert_eq!(Some(key.cast_signed()), expected);
             }
@@ -5769,8 +5817,8 @@ mod tests {
         // Every method block is a lazy function inheriting %Function.prototype%,
         // pointing at its builtin's funcref slot.
         let function_proto = intrinsic_addr_bits(base, Intrinsic::FunctionPrototype);
-        for builtin in methods(&registry) {
-            let at = method_offset(&registry, builtin);
+        for builtin in methods() {
+            let at = method_offset(builtin);
             assert_eq!(
                 &image[at as usize..at as usize + 4],
                 &[abi::TYPE_FUNCTION, 0, abi::FUNC_FLAG_LAZY, 0]
@@ -5792,10 +5840,9 @@ mod tests {
         let image = image(base, 9, &strings);
         let registry = registry();
         let thrower = (HEAP_BITS
-            | i64::from(base + method_offset(&registry, Builtin::ThrowTypeError).cast_signed()))
+            | i64::from(base + method_offset(Builtin::ThrowTypeError).cast_signed()))
         .cast_unsigned();
-        let table =
-            intrinsic_offset(&registry, Intrinsic::FunctionPrototype) + abi::FUNC_BLOCK_SIZE;
+        let table = intrinsic_offset(Intrinsic::FunctionPrototype) + abi::FUNC_BLOCK_SIZE;
         let mut found = Vec::new();
         for (k, e) in (0..).zip(
             registry
@@ -5822,7 +5869,7 @@ mod tests {
         // %ThrowTypeError% is a plain (non-constructor) function: length 0, name "".
         assert_eq!(Builtin::ThrowTypeError.length(), 0);
         assert_eq!(Builtin::ThrowTypeError.name(), "");
-        let at = method_offset(&registry, Builtin::ThrowTypeError) as usize;
+        let at = method_offset(Builtin::ThrowTypeError) as usize;
         assert_eq!(image[at + 2] & abi::FUNC_FLAG_CONSTRUCTOR, 0);
     }
 
@@ -5832,7 +5879,7 @@ mod tests {
         let image = image(base, 9, &strings);
         let registry = registry();
         for symbol in WellKnown::ALL {
-            let at = symbol_offset(&registry, symbol);
+            let at = symbol_offset(symbol);
             assert_eq!(at % 8, 0, "{symbol:?}: 8-aligned");
             assert_eq!(
                 &image[at as usize..at as usize + 8],
@@ -5853,7 +5900,7 @@ mod tests {
         }
         // Only a table holding a symbol key is flagged HAS_SYMBOL_KEYS.
         for intrinsic in intrinsics() {
-            let table = intrinsic_offset(&registry, intrinsic) + intrinsic.prefix_size();
+            let table = intrinsic_offset(intrinsic) + intrinsic.prefix_size();
             let tflags = image[(table + abi::PROPS_TFLAGS_OFFSET) as usize];
             let symbol_keys = matches!(
                 intrinsic,
@@ -6544,8 +6591,8 @@ mod tests {
                 && !matches!(e.value, Value::Intrinsic(intrinsic) if intrinsic.is_disposal())
         }));
         let iterator_dispose = Builtin::Disposal(DisposalOp::IteratorDispose);
-        assert!(methods(&registry).any(|b| b == iterator_dispose));
-        assert!(methods(&registry).all(|b| {
+        assert!(methods().any(|b| b == iterator_dispose));
+        assert!(methods().all(|b| {
             !matches!(b, Builtin::Disposal(DisposalOp::Stack { .. }))
                 && b != Builtin::Ctor(BuiltinCtor::Error(ErrorKind::SuppressedError))
         }));
@@ -6566,7 +6613,7 @@ mod tests {
         let image = image(4096, 9, &offsets());
         assert_eq!(i32::try_from(image.len()).ok(), Some(size));
         for intrinsic in intrinsics() {
-            assert!(intrinsic_offset(&registry, intrinsic).cast_signed() < size);
+            assert!(intrinsic_offset(intrinsic).cast_signed() < size);
         }
         drop(closed);
         assert_eq!(image_size(), open_size, "the scope restores the full image");

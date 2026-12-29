@@ -42,8 +42,8 @@ use super::{
     KEPT_OBJECTS_GLOBAL, LeafSet, PROC_EXIT_IMPORT, PROMISE_SEQ_GLOBAL, RAW_I32,
     REJECTED_HEAD_GLOBAL, ROOT_BASE, ROOT_JS, SPREAD_ARGS_GLOBAL, Sink, StrOffsets, THIS_GLOBAL,
     TRUE_BITS, UNDEFINED_BITS, abi, elem_slot, emit_alloc_const, emit_argc, emit_array_elems,
-    emit_is_function, emit_is_object, emit_is_pointer, emit_load_type_byte, emit_settler_value,
-    finish_builder, helper_builder, intrinsic_bits, static_key,
+    emit_callback, emit_is_function, emit_is_object, emit_is_pointer, emit_load_type_byte,
+    emit_settler_value, finish_builder, helper_builder, intrinsic_bits, static_key,
 };
 
 /// Emit each listed instruction in order.
@@ -746,8 +746,8 @@ fn call_then(
     emit_argc(2, f);
     wasm!(f;
         LocalGet(then), I32WrapI64, I32Load(m32(abi::FUNC_INDEX_OFFSET)),
-        CallIndirect { type_index: helpers.fn_type, table_index: 0 },
     );
+    emit_callback(f, helpers);
 }
 
 /// `__drain()`: pop and run jobs until the queue is empty (a loop, never

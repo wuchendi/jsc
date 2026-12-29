@@ -9,7 +9,7 @@
 #![allow(clippy::expect_used, clippy::panic)]
 #![allow(dead_code)]
 
-use jsc_core::emit::CompileOptions;
+use jsc_core::emit::{CompileOptions, StackGuard};
 use jsc_core::run::{Capture, Sinks};
 
 /// The observable result of running a program.
@@ -38,7 +38,7 @@ pub(crate) fn compile(src: &str, print_completion: bool) -> anyhow::Result<Vec<u
         CompileOptions {
             print_completion,
             gc_stress: gc_stress_from_env(),
-            no_stack_guard: false,
+            stack_guard: StackGuard::Runner,
             full_runtime: false,
         },
     )
@@ -63,7 +63,7 @@ pub(crate) fn exec(src: &str, print_completion: bool) -> anyhow::Result<Finished
         CompileOptions {
             print_completion,
             gc_stress: gc_stress_from_env(),
-            no_stack_guard: false,
+            stack_guard: StackGuard::Runner,
             full_runtime: false,
         },
     )
@@ -77,7 +77,7 @@ pub(crate) fn exec_gc_stress(src: &str, print_completion: bool) -> anyhow::Resul
         CompileOptions {
             print_completion,
             gc_stress: 1,
-            no_stack_guard: false,
+            stack_guard: StackGuard::Runner,
             full_runtime: false,
         },
     )

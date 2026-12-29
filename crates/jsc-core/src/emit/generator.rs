@@ -318,10 +318,7 @@ pub(super) fn emit_gen_drive<S: Sink>(
         align: 2,
         memory_index: 0,
     }));
-    function.instruction(&Instruction::CallIndirect {
-        type_index: helpers.fn_type,
-        table_index: 0,
-    });
+    emit_callback(function, helpers);
     // The state machine can throw; unwind if it left an exception pending.
     function.instruction(&Instruction::LocalSet(sm_result));
     set_running(function, false);
@@ -400,7 +397,8 @@ pub(super) fn emit_generator_sm(
     // uncaught throw completes the generator (below) instead of returning with
     // `state` unchanged.
     open_landing_pad(&mut function, helpers);
-    emit_stack_guard(&mut function, scratch, helpers);
+    let frame = call_frame(func);
+    emit_stack_guard(&mut function, scratch, frame, helpers);
     // A `loop` wraps the whole dispatch so a `Jump`/`Branch` terminator can store
     // the next block index and `br` back to re-dispatch (CFG flattening). Inside
     // it, one `block` per basic block plus a trailing out-of-range default, then a
@@ -496,7 +494,7 @@ pub(super) fn emit_generator_sm(
     close_landing_pad(&mut function, helpers);
     store_gen_i32(&mut function, gen_local, GEN_DONE_OFFSET, 1);
     store_gen_i32(&mut function, gen_local, GEN_STATE_OFFSET, n.cast_signed());
-    emit_call_depth_leave(&mut function, helpers);
+    charge_stack(&mut function, -frame, helpers);
     function.instruction(&Instruction::I64Const(UNDEFINED_BITS));
     function.instruction(&Instruction::End);
     finish_builder(function)
@@ -713,10 +711,7 @@ pub(super) fn emit_gen_to_array(helpers: Helpers<'_>, leaves: &LeafSet) -> Funct
         align: 2,
         memory_index: 0,
     }));
-    function.instruction(&Instruction::CallIndirect {
-        type_index: helpers.fn_type,
-        table_index: 0,
-    });
+    emit_callback(&mut function, helpers);
     function.instruction(&Instruction::LocalSet(val));
     // If the generator threw, stop draining (the exception stays pending) — this
     // also breaks the loop a non-terminating throw would otherwise spin.
@@ -800,10 +795,7 @@ pub(super) fn emit_async_step(helpers: Helpers<'_>, leaves: &LeafSet) -> Functio
         align: 2,
         memory_index: 0,
     }));
-    function.instruction(&Instruction::CallIndirect {
-        type_index: helpers.fn_type,
-        table_index: 0,
-    });
+    emit_callback(&mut function, helpers);
     // The SM's value is on the stack; the driver reads `done`/`$exc_pending`.
     function.instruction(&Instruction::End);
     finish_builder(function)

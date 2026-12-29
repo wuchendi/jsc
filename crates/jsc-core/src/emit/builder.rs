@@ -177,8 +177,9 @@ pub(super) struct FnBuilder<'a> {
     defs: Vec<(u32, ValueClass)>,
     open_temps: u32,
     error: Option<BuilderError>,
-    /// An `i32` global every `Return` decrements first ([`Self::count_exits`]).
-    exit_counter: Option<u32>,
+    /// An `i32` global and the amount every `Return` first takes off it
+    /// ([`Self::count_exits`]).
+    exit_counter: Option<(u32, i32)>,
 }
 
 impl<'a> FnBuilder<'a> {
@@ -216,9 +217,9 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
-    /// Decrement the `i32` global `counter` before every later `Return`.
-    pub(super) fn count_exits(&mut self, counter: u32) {
-        self.exit_counter = Some(counter);
+    /// Take `amount` off the `i32` global `counter` before every later `Return`.
+    pub(super) fn count_exits(&mut self, counter: u32, amount: i32) {
+        self.exit_counter = Some((counter, amount));
     }
 
     /// Call `callee` on a path that returns without reading a local again:
@@ -258,13 +259,13 @@ impl<'a> FnBuilder<'a> {
 
 impl Sink for FnBuilder<'_> {
     fn instruction(&mut self, instruction: &Instruction<'_>) -> &mut Self {
-        if let (Instruction::Return, Some(counter)) = (instruction, self.exit_counter) {
+        if let (Instruction::Return, Some((counter, amount))) = (instruction, self.exit_counter) {
             self.exit_counter = None;
             self.instruction(&Instruction::GlobalGet(counter));
-            self.instruction(&Instruction::I32Const(1));
+            self.instruction(&Instruction::I32Const(amount));
             self.instruction(&Instruction::I32Sub);
             self.instruction(&Instruction::GlobalSet(counter));
-            self.exit_counter = Some(counter);
+            self.exit_counter = Some((counter, amount));
         }
         let kind = match instruction {
             Instruction::LocalGet(l) => {

@@ -1208,7 +1208,7 @@ mod regexp_vm {
     use wasmparser::{Parser, Payload};
 
     use crate::emit::{
-        CompileOptions, EXC_PENDING_GLOBAL, FnLayout, HEAP_BITS, Helpers, SP_GLOBAL,
+        CompileOptions, EXC_PENDING_GLOBAL, FnLayout, HEAP_BITS, Helpers, SP_GLOBAL, StackGuard,
         UNDEFINED_BITS, Unwind, collect_strings, realm::DisposalScope,
         sections::build_type_and_function_sections,
     };
@@ -1442,7 +1442,7 @@ mod regexp_vm {
             CompileOptions {
                 print_completion: true,
                 gc_stress,
-                no_stack_guard: false,
+                stack_guard: StackGuard::Runner,
                 full_runtime: true,
             },
         );

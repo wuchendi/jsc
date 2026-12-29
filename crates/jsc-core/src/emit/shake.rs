@@ -486,7 +486,7 @@ pub(super) fn shake(
     let unconditional = |entry: &Entry| {
         matches!(entry.key, Key::Symbol(_)) || matches!(entry.value, Value::Accessor { .. })
     };
-    for entry in &registry {
+    for entry in registry {
         if live(entry) && !held(entry) && unconditional(entry) {
             shaker.obtain_value(entry.value);
         }
@@ -494,7 +494,7 @@ pub(super) fn shake(
     shaker.obtain(Intrinsic::FunctionPrototype);
     loop {
         shaker.drain();
-        for entry in &registry {
+        for entry in registry {
             if !live(entry) {
                 continue;
             }

@@ -3,7 +3,7 @@
 //! stack-typing error in any helper fails here without running the module.
 
 mod common;
-use jsc_core::emit::CompileOptions;
+use jsc_core::emit::{CompileOptions, StackGuard};
 
 /// Programs that keep different slices of the runtime: the trivial ones every
 /// program pays for, the `BigInt` paths (literal, `typeof`, `===`, `==`, a
@@ -65,7 +65,7 @@ fn validate(src: &str, full_runtime: bool, gc_stress: u32) {
         CompileOptions {
             print_completion: true,
             gc_stress,
-            no_stack_guard: false,
+            stack_guard: StackGuard::Runner,
             full_runtime,
         },
     );

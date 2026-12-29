@@ -3,7 +3,7 @@
 
 use std::process::Command;
 
-use jsc_core::emit::CompileOptions;
+use jsc_core::emit::{CompileOptions, StackGuard};
 use jsc_core::run::{Capture, Sinks};
 
 #[test]
@@ -17,7 +17,7 @@ fn print_completion_matches_cli_p() {
             CompileOptions {
                 print_completion: true,
                 gc_stress: 0,
-                no_stack_guard: false,
+                stack_guard: StackGuard::Runner,
                 full_runtime: false,
             },
         );

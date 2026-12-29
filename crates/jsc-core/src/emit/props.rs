@@ -417,8 +417,8 @@ pub(super) fn emit_accessor_call(
     emit_argc(usize::from(arg.is_some()), function);
     wasm!(function;
         LocalGet(base), I32Load(m32(FUNC_INDEX_OFFSET)),
-        CallIndirect { type_index: helpers.fn_type, table_index: 0 },
     );
+    emit_callback(function, helpers);
     if spill {
         wasm!(function; End);
     }
@@ -457,8 +457,8 @@ fn emit_mark_dirty(function: &mut impl Sink, table: u32) {
 pub(super) fn emit_str_hash(leaves: &LeafSet) -> Function {
     let mut f = helper_builder(leaves, &[ROOT_BASE], &[RAW_I32, RAW_I32, RAW_I32]);
     let (s, h, p, end) = (0, 1, 2, 3);
-    wasm!(f; I32Const(FNV_OFFSET.cast_signed()), LocalSet(h), LocalGet(s));
-    emit_str_data(&mut f);
+    wasm!(f; I32Const(FNV_OFFSET.cast_signed()), LocalSet(h));
+    emit_str_data(&mut f, s);
     wasm!(f; LocalSet(p), LocalGet(s));
     emit_load_str_len(&mut f);
     wasm!(f;
@@ -610,7 +610,10 @@ pub(super) fn emit_index_value(leaves: &LeafSet) -> Function {
         LocalGet(s), I32Load(m32(STR_LEN_OFFSET)), LocalTee(len),
         I32Eqz, LocalGet(len), I32Const(10), I32GtU, I32Or,
         If(BlockType::Empty), I32Const(-1), Return, End,
-        LocalGet(s), I32Const(STR_DATA_OFFSET), I32Add, LocalTee(p),
+    );
+    emit_str_data(&mut f, s);
+    wasm!(f;
+        LocalTee(p),
         I32Load8U(m8(0)), I32Const(i32::from(b'0')), I32Eq,
         If(BlockType::Empty),
         I32Const(0), I32Const(-1), LocalGet(len), I32Const(1), I32Eq, Select, Return,

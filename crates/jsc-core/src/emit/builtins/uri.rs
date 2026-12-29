@@ -209,9 +209,11 @@ fn unit_at(function: &mut FnBuilder<'_>, l: Locals, index: impl Fn(&mut FnBuilde
         align: 1,
         memory_index: 0,
     };
-    wasm!(function; LocalGet(l.w), If(BlockType::Result(ValType::I32)), LocalGet(l.s));
+    wasm!(function; LocalGet(l.w), If(BlockType::Result(ValType::I32)));
+    emit_str_base(function, l.s);
     index(function);
-    wasm!(function; I32Const(1), I32Shl, I32Add, I32Load16U(m16), Else, LocalGet(l.s));
+    wasm!(function; I32Const(1), I32Shl, I32Add, I32Load16U(m16), Else);
+    emit_str_base(function, l.s);
     index(function);
     wasm!(function; I32Add, I32Load8U(m8(abi::STR_DATA_OFFSET)), End);
 }

@@ -9,7 +9,7 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use wasmtime::{Caller, Config, Engine, Linker, Memory, Module, Store};
+use wasmtime::{Cache, Caller, Config, Engine, Linker, Memory, Module, Store};
 
 use crate::abi;
 
@@ -179,30 +179,52 @@ struct Finished {
 /// Returns an error if the bytes are not a valid module, a required import or
 /// `_start` is missing, or the guest traps (including running out of fuel).
 pub fn run(wasm: &[u8], sinks: Sinks, fuel: Option<u64>) -> anyhow::Result<RunOutcome> {
-    Ok(execute(wasm, sinks, fuel)?.outcome)
+    Ok(execute(wasm, sinks, fuel, None)?.outcome)
 }
 
-/// The wasm stack of a run: room for [`abi::CALL_DEPTH_LIMIT`] nested calls,
-/// so the guest's call-stack guard fires before the host stack runs out.
+/// [`run`] without metering, keeping the module's native code in wasmtime's
+/// on-disk cache so the next run of the same bytes skips compiling them. A
+/// cache that cannot be opened only costs the reuse.
+///
+/// # Errors
+///
+/// As [`run`].
+pub fn run_cached(wasm: &[u8], sinks: Sinks) -> anyhow::Result<RunOutcome> {
+    Ok(execute(wasm, sinks, None, Cache::from_file(None).ok())?.outcome)
+}
+
+/// The wasm stack of a run: several times [`abi::RUNNER_STACK_BUDGET`], so the
+/// guest's call-stack guard fires before the host stack runs out.
 const WASM_STACK: usize = 64 << 20;
 
 /// Run [`execute_on_stack`] on a thread whose stack holds [`WASM_STACK`].
-fn execute(wasm: &[u8], sinks: Sinks, fuel: Option<u64>) -> anyhow::Result<Finished> {
+fn execute(
+    wasm: &[u8],
+    sinks: Sinks,
+    fuel: Option<u64>,
+    cache: Option<Cache>,
+) -> anyhow::Result<Finished> {
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .stack_size(WASM_STACK + (8 << 20))
-            .spawn_scoped(scope, || execute_on_stack(wasm, sinks, fuel))?
+            .spawn_scoped(scope, || execute_on_stack(wasm, sinks, fuel, cache))?
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     })
 }
 
-fn execute_on_stack(wasm: &[u8], sinks: Sinks, fuel: Option<u64>) -> anyhow::Result<Finished> {
+fn execute_on_stack(
+    wasm: &[u8],
+    sinks: Sinks,
+    fuel: Option<u64>,
+    cache: Option<Cache>,
+) -> anyhow::Result<Finished> {
     let mut config = Config::new();
     // `Engine::new` rejects a `max_wasm_stack` above `async_stack_size`.
     config.max_wasm_stack(WASM_STACK);
     config.async_stack_size(WASM_STACK);
     config.consume_fuel(fuel.is_some());
+    config.cache(cache);
     let engine = Engine::new(&config)?;
     let module = Module::new(&engine, wasm)?;
     let mut store = Store::new(&engine, WasiCtx::new(sinks));
@@ -264,7 +286,7 @@ pub(crate) fn run_inspect(wasm: &[u8]) -> anyhow::Result<Inspected> {
         outcome,
         mut store,
         instance,
-    } = execute(wasm, Sinks::Capture(capture.clone()), None)?;
+    } = execute(wasm, Sinks::Capture(capture.clone()), None, None)?;
     let memory = instance
         .get_memory(&mut store, abi::MEMORY_EXPORT_NAME)
         .map_or_else(Vec::new, |mem| mem.data(&store).to_vec());

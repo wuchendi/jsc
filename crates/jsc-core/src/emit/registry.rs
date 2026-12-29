@@ -489,7 +489,7 @@ const CORE: [Row<Core>; 59] = [
         emit_alloc(cx.helpers, cx.leaves, cx.options.gc_stress, false)
     }),
     (Core::Concat, (&[I32, I32], &[I32]), |cx| {
-        emit_concat(cx.helpers.alloc, cx.leaves)
+        emit_concat(cx.helpers, cx.leaves, cx.options.gc_stress != 0)
     }),
     (Core::StrEq, (&[I32, I32], &[I32]), |cx| {
         emit_str_eq(cx.leaves)

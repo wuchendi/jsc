@@ -706,7 +706,9 @@ pub(super) fn emit_async_step(
     emit_argc(2, function);
     field(function, generator, abi::GEN_SM_IDX_OFFSET);
     wasm!(function;
-        CallIndirect { type_index: helpers.fn_type, table_index: 0 },
+    );
+    emit_callback(function, helpers);
+    wasm!(function;
         LocalSet(result),
     );
     set_limits(function, generator, abi::GEN_RUNNING, false);

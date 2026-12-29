@@ -6,7 +6,7 @@ mod common;
 use common::{
     assert_eval, assert_number, assert_output, assert_uncaught, compile, compile_with, fails,
 };
-use jsc_core::emit::CompileOptions;
+use jsc_core::emit::{CompileOptions, StackGuard};
 use wasmparser::{Operator, Parser, Payload};
 use wasmtime::{Config, Engine, Linker, Module, Store, Trap};
 
@@ -413,7 +413,7 @@ const NATIVE_STACK: usize = 240 << 20;
 /// call-stack guard is left out so the recursion reaches the stack floor.
 fn exhaust(src: &str) -> (Trap, Vec<u8>) {
     let options = CompileOptions {
-        no_stack_guard: true,
+        stack_guard: StackGuard::Off,
         ..CompileOptions::default()
     };
     let wasm = compile_with(src, options).expect("compiles");
@@ -561,4 +561,77 @@ fn call_depth_is_balanced_through_state_machine_throws() {
          Promise.resolve().then(() => console.log(d(9000)))",
         "9000\n",
     );
+}
+
+/// Run `src`, compiled for a host's own stack, on a wasm stack of `stack`
+/// bytes; the trap text if it does not run to its end.
+fn run_on_host_stack(src: &str, stack: usize) -> Result<(), String> {
+    let wasm = compile_with(src, CompileOptions::default()).expect("compiles");
+    std::thread::Builder::new()
+        .stack_size(stack + (16 << 20))
+        .spawn(move || {
+            let engine = Engine::new(Config::new().max_wasm_stack(stack).async_stack_size(stack))
+                .expect("engine");
+            let module = Module::new(&engine, &wasm).expect("module");
+            let mut store = Store::new(&engine, ());
+            let mut linker = Linker::new(&engine);
+            linker
+                .define_unknown_imports_as_traps(&module)
+                .expect("stub imports");
+            let instance = linker.instantiate(&mut store, &module).expect("instance");
+            instance
+                .get_typed_func::<(), ()>(&mut store, "_start")
+                .expect("_start")
+                .call(&mut store, ())
+                .map_err(|err| format!("{err:?}"))
+        })
+        .expect("spawn")
+        .join()
+        .expect("runner thread")
+}
+
+/// Under the default budget unbounded recursion is a `RangeError` before a
+/// 1 MiB host stack runs out, whatever sits between two calls: large frames,
+/// many parameters, or builtins calling back.
+#[test]
+fn unbounded_recursion_is_caught_on_a_host_stack() {
+    let repeat = |count, item: fn(i32) -> String| (0..count).map(item).collect::<Vec<_>>().concat();
+    let locals = repeat(60, |i| format!("let a{i} = n + {i};"));
+    let uses = repeat(60, |i| format!("+ a{i}"));
+    let params = repeat(30, |i| format!(", p{i}"));
+    let recursions = [
+        "function f(n) { return 1 + f(n) }".to_owned(),
+        format!("function f(n) {{ {locals} return f(n) {uses} }}"),
+        format!("function f(n{params}) {{ return 1 + f(n{params}) }}"),
+        "function f(n) { return 1 + [n].map(f)[0] }".to_owned(),
+        "function f(n) { [1, 2].sort(() => f(n)); return 1 }".to_owned(),
+        "function f(n) { return 'a'.replace(/a/, () => f(n)) }".to_owned(),
+        "function f(n) { return 1 + JSON.parse('1', () => f(n)) }".to_owned(),
+        "function f(n) { return `${{ toString() { return f(n) } }}` }".to_owned(),
+        "function f(n) { return new Proxy({}, { get() { return f(n) } }).x + 1 }".to_owned(),
+        "function f(n) { return { get v() { return f(n) } }.v + 1 }".to_owned(),
+        "class A { constructor(n) { this.x = new A(n) } } function f(n) { return new A(n) }"
+            .to_owned(),
+        "function* g(n) { yield* g(n) } function f(n) { return [...g(n)] }".to_owned(),
+        "function f(n) { return Reflect.apply(f, null, [n]) + 1 }".to_owned(),
+        "function f(n) { return f.call(null, n) + 1 }".to_owned(),
+        "function f(n) { return new Set([1]).forEach(() => f(n)) }".to_owned(),
+        "function f(n) { return Array.from([1], () => f(n)) }".to_owned(),
+    ];
+    for recursion in recursions {
+        let src = format!(
+            "{recursion} let caught = false;
+             try {{ f(1) }} catch (e) {{ caught = e instanceof RangeError }}
+             if (!caught) throw 1;"
+        );
+        let result = run_on_host_stack(&src, 1 << 20);
+        assert_eq!(result, Ok(()), "{recursion}");
+    }
+}
+
+/// The default budget still allows ordinary recursion.
+#[test]
+fn host_stack_budget_allows_two_thousand_calls() {
+    let src = "function d(n) { return n ? 1 + d(n - 1) : 0 } if (d(2000) !== 2000) throw 1;";
+    assert_eq!(run_on_host_stack(src, 1 << 20), Ok(()));
 }

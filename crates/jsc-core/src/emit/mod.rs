@@ -245,10 +245,11 @@ const KEPT_OBJECTS_GLOBAL: u32 = 44;
 /// registry list.
 const FIN_JOBS_GLOBAL: u32 = 45;
 
-/// The number of active user-function calls (`$__call_depth`, i32, init 0):
-/// the call-stack guard ([`function::emit_stack_guard`]) counts it up on
-/// entry and every return counts it down.
-const CALL_DEPTH_GLOBAL: u32 = 46;
+/// The estimated host stack bytes of the active user-function calls
+/// (`$__stack_used`, i32, init 0): the call-stack guard
+/// ([`function::emit_stack_guard`]) adds a frame on entry and every return
+/// takes it off.
+const STACK_USED_GLOBAL: u32 = 46;
 
 /// The `RegExp` fold table (`$__rx_fold`, raw `i32` ref to a `TYPE_RAW` block,
 /// init 0 = not loaded): `__rx_load_fold` copies the passive `FOLD` segment
@@ -1190,7 +1191,7 @@ enum DisposalGate {
 
 #[derive(Clone, Copy)]
 struct Helpers<'a> {
-    /// The call-depth limit of the call-stack guard
+    /// The stack budget in bytes of the call-stack guard
     /// ([`function::emit_stack_guard`]); `None` leaves the guard out.
     stack_guard: Option<u32>,
     /// Per-function exception-unwinding state: the active `try` handler
@@ -2029,6 +2030,19 @@ use stmt::*;
 #[allow(clippy::wildcard_imports)]
 use value::*;
 
+/// The host stack the call-stack guard assumes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StackGuard {
+    /// About 1 MiB, as in a browser or Node.
+    #[default]
+    Host,
+    /// The stack [`crate::run`] gives a module.
+    Runner,
+    /// Test only: no guard, so recursion runs until the host stack or the
+    /// shadow stack traps.
+    Off,
+}
+
 /// Options of a compilation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CompileOptions {
@@ -2041,9 +2055,8 @@ pub struct CompileOptions {
     /// [`GC_STRESS_PREFIX`] collections of a run, then at every `N`th
     /// allocation.
     pub gc_stress: u32,
-    /// Test only: omit the call-stack guard, so recursion runs until the
-    /// host stack or the shadow stack traps.
-    pub no_stack_guard: bool,
+    /// How much host stack the call-stack guard lets active calls use.
+    pub stack_guard: StackGuard,
     /// Emit every runtime body, also the ones the program cannot reach
     /// ([`shake`]).
     pub full_runtime: bool,
@@ -2117,9 +2130,11 @@ pub fn emit(program: &IrProgram, options: CompileOptions) -> Vec<u8> {
     let unwind = RefCell::new(Unwind::default());
     let (types, functions, mut helpers, import_types) =
         build_type_and_function_sections(program, &unwind, layout);
-    if options.no_stack_guard {
-        helpers.stack_guard = None;
-    }
+    helpers.stack_guard = match options.stack_guard {
+        StackGuard::Host => Some(abi::HOST_STACK_BUDGET),
+        StackGuard::Runner => Some(abi::RUNNER_STACK_BUDGET),
+        StackGuard::Off => None,
+    };
     // A program that can produce no `BigInt` (DESIGN.md §6.10.9) is emitted
     // from its Number-only IR, with the gate published to the emitters that
     // take no `Helpers` for the rest of this module.

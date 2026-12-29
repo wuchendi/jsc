@@ -1,0 +1,3 @@
+# Test runs of the CLI must not fill the user's native-code cache.
+[env]
+JSC_NO_CACHE = "1"

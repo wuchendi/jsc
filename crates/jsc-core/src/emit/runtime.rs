@@ -199,15 +199,41 @@ pub(super) fn emit_str_two_byte(function: &mut impl Sink, s: u32) {
     );
 }
 
+/// Push the address the data of the string block in i32 local `s` follows at
+/// [`DATA`]: `s` itself, or a point in its append buffer
+/// ([`abi::STR_FLAG_BUFFERED`]). Every read of string data goes through it;
+/// it is not a block base, and `s` must stay live while it is used.
+pub(super) fn emit_str_base(function: &mut impl Sink, s: u32) {
+    wasm!(function;
+        LocalGet(s), I32Load8U(mem8(u64::from(abi::HEADER_FLAGS_OFFSET))),
+        I32Const(i32::from(abi::STR_FLAG_BUFFERED)), I32And,
+        If(BlockType::Result(ValType::I32)), LocalGet(s), I32Load(mem32(DATA)),
+        Else, LocalGet(s), End,
+    );
+}
+
 /// Push code unit `i` (i32 local) of the string block in i32 local `s`, read
 /// at the width in i32 local `w` (`0` one-byte, `1` two-byte).
 pub(super) fn emit_str_unit(function: &mut impl Sink, s: u32, i: u32, w: u32) {
+    wasm!(function; LocalGet(w), If(BlockType::Result(ValType::I32)));
+    emit_str_base(function, s);
+    wasm!(function;
+        LocalGet(i), I32Const(1), I32Shl, I32Add, I32Load16U(mem16(DATA)),
+        Else,
+    );
+    emit_str_base(function, s);
+    wasm!(function; LocalGet(i), I32Add, I32Load8U(mem8(DATA)), End);
+}
+
+/// [`emit_str_unit`] of the string whose [`emit_str_base`] is in i32 local
+/// `base`.
+fn emit_base_unit(function: &mut impl Sink, base: u32, i: u32, w: u32) {
     wasm!(function;
         LocalGet(w),
         If(BlockType::Result(ValType::I32)),
-        LocalGet(s), LocalGet(i), I32Const(1), I32Shl, I32Add, I32Load16U(mem16(DATA)),
+        LocalGet(base), LocalGet(i), I32Const(1), I32Shl, I32Add, I32Load16U(mem16(DATA)),
         Else,
-        LocalGet(s), LocalGet(i), I32Add, I32Load8U(mem8(DATA)),
+        LocalGet(base), LocalGet(i), I32Add, I32Load8U(mem8(DATA)),
         End,
     );
 }
@@ -220,9 +246,15 @@ pub(super) fn emit_surrogate_pair_at(function: &mut impl Sink, s: u32, i: u32, l
     wasm!(function;
         LocalGet(i), I32Const(1), I32Add, LocalGet(len), I32LtU,
         If(BlockType::Result(ValType::I32)),
-        LocalGet(s), LocalGet(i), I32Const(1), I32Shl, I32Add, I32Load16U(mem16(DATA)),
+    );
+    emit_str_base(function, s);
+    wasm!(function;
+        LocalGet(i), I32Const(1), I32Shl, I32Add, I32Load16U(mem16(DATA)),
         I32Const(0xFC00), I32And, I32Const(0xD800), I32Eq,
-        LocalGet(s), LocalGet(i), I32Const(1), I32Shl, I32Add, I32Load16U(mem16(DATA + 2)),
+    );
+    emit_str_base(function, s);
+    wasm!(function;
+        LocalGet(i), I32Const(1), I32Shl, I32Add, I32Load16U(mem16(DATA + 2)),
         I32Const(0xFC00), I32And, I32Const(0xDC00), I32Eq, I32And,
         Else, I32Const(0), End,
     );
@@ -239,9 +271,10 @@ pub(super) fn emit_str_pair(function: &mut impl Sink, alloc: u32, s: u32, i: u32
         dst,
         &[],
     );
+    wasm!(function; LocalGet(dst));
+    emit_str_base(function, s);
     wasm!(function;
-        LocalGet(dst),
-        LocalGet(s), LocalGet(i), I32Const(1), I32Shl, I32Add,
+        LocalGet(i), I32Const(1), I32Shl, I32Add,
         I32Load(MemArg { offset: DATA, align: 1, memory_index: 0 }),
         I32Store(mem32(DATA)),
     );
@@ -321,8 +354,9 @@ pub(super) fn emit_load_str_len(function: &mut impl Sink) {
     function.instruction(&Instruction::I32Load(mem32(STR_LEN_OFFSET)));
 }
 
-/// Replace the string block base on the stack with the address of its data.
-pub(super) fn emit_str_data(function: &mut impl Sink) {
+/// Push the address of the data of the string block in i32 local `s`.
+pub(super) fn emit_str_data(function: &mut impl Sink, s: u32) {
+    emit_str_base(function, s);
     function.instruction(&Instruction::I32Const(STR_DATA_OFFSET));
     function.instruction(&Instruction::I32Add);
 }
@@ -516,10 +550,7 @@ pub(super) fn emit_invoke1(helpers: Helpers<'_>, leaves: &LeafSet) -> Function {
         align: 2,
         memory_index: 0,
     }));
-    function.instruction(&Instruction::CallIndirect {
-        type_index: helpers.fn_type,
-        table_index: 0,
-    });
+    emit_callback(&mut function, helpers);
     function.instruction(&Instruction::End);
     finish_builder(function)
 }
@@ -584,20 +615,33 @@ pub(super) fn emit_settler(state: i32, helpers: Helpers<'_>, leaves: &LeafSet) -
 
 /// Emit the `__concat(a: i32, b: i32) -> i32` string concatenator.
 ///
-/// An empty operand returns the other one (strings are immutable). Otherwise
-/// it allocates a block of `lenA + lenB` code units, two-byte iff either
-/// operand is (so the result is canonical), and copies both operands' units
-/// into place: `memory.copy` when an operand has the result's width, a
-/// widening unit loop for a one-byte operand of a two-byte result. Params
-/// occupy locals 0/1; extra `i32` locals hold `lenA`, `lenB`, the result
-/// width, `dst`, and the loop index.
-pub(super) fn emit_concat(alloc_index: u32, leaves: &LeafSet) -> Function {
+/// An empty operand returns the other one (strings are immutable). The result
+/// is two-byte iff either operand is (so it is canonical). Its data goes, by
+/// the first rule that applies:
+///
+/// - after `a`'s, in place, when `a` ends its append buffer
+///   ([`abi::STR_FLAG_BUFFERED`]), has the result's width and leaves room;
+/// - to a new append buffer with as much spare room again (at most
+///   [`abi::STR_BUF_MAX_SLACK`]), when the result has [`abi::STR_BUF_MIN`]
+///   units and `b` is at most a quarter of `a`, so a loop of `s += x` copies
+///   each unit a constant number of times;
+/// - to a block of its own.
+///
+/// `stress` (test only) buffers every result.
+#[allow(clippy::too_many_lines)] // one straight-line body over the three placements
+pub(super) fn emit_concat(helpers: Helpers<'_>, leaves: &LeafSet, stress: bool) -> Function {
     let mut function = helper_builder(
         leaves,
         &[ROOT_BASE, ROOT_BASE],
-        &[RAW_I32, RAW_I32, RAW_I32, ROOT_BASE, RAW_I32],
+        &[
+            RAW_I32, RAW_I32, RAW_I32, ROOT_BASE, RAW_I32, RAW_I32, RAW_I32, RAW_I32, ROOT_BASE,
+        ],
     );
     let (a, b, len_a, len_b, w, dst, i) = (0, 1, 2, 3, 4, 5, 6);
+    let (from, to, bytes, buffer) = (7, 8, 9, 10);
+    let used = mem32(u64::from(abi::STR_BUF_USED_OFFSET));
+    let cap = mem32(u64::from(abi::STR_BUF_CAP_OFFSET));
+    let bias = abi::STR_BUF_BIAS.cast_signed();
     wasm!(function; LocalGet(a));
     emit_load_str_len(&mut function);
     wasm!(function;
@@ -608,47 +652,113 @@ pub(super) fn emit_concat(alloc_index: u32, leaves: &LeafSet) -> Function {
     wasm!(function; LocalTee(len_b), I32Eqz, If(BlockType::Empty), LocalGet(a), Return, End);
     emit_str_two_byte(&mut function, a);
     emit_str_two_byte(&mut function, b);
-    wasm!(function; I32Or, LocalSet(w));
-    function.frame_begin();
-    emit_alloc_str(
-        &mut function,
-        alloc_index,
-        |f| wasm!(f; LocalGet(len_a), LocalGet(len_b), I32Add),
-        |f| wasm!(f; LocalGet(w)),
-        dst,
-        &OOM_RETURN_EMPTY_STR,
+    wasm!(function;
+        I32Or, LocalSet(w),
+        LocalGet(len_a), LocalGet(len_b), I32Add, LocalGet(w), I32Shl, LocalSet(bytes),
     );
-    // Copy `len` units of `src` to unit offset `at` (pushed) of `dst`.
-    let copy = |f: &mut FnBuilder<'_>, src: u32, len: u32, at: &dyn Fn(&mut FnBuilder<'_>)| {
-        wasm!(f; LocalGet(w));
+    function.frame_begin();
+    // Copy `len` units of `src` to the address in `to`.
+    let copy = |f: &mut FnBuilder<'_>, src: u32, len: u32| {
+        emit_str_data(f, src);
+        wasm!(f; LocalSet(from), LocalGet(w));
         emit_str_two_byte(f, src);
-        wasm!(f; I32Eq, If(BlockType::Empty), LocalGet(dst));
-        at(f);
         wasm!(f;
-            LocalGet(w), I32Shl, I32Add, I32Const(STR_DATA_OFFSET), I32Add,
-            LocalGet(src), I32Const(STR_DATA_OFFSET), I32Add,
-            LocalGet(len), LocalGet(w), I32Shl,
+            I32Eq, If(BlockType::Empty),
+            LocalGet(to), LocalGet(from), LocalGet(len), LocalGet(w), I32Shl,
             MemoryCopy { src_mem: 0, dst_mem: 0 },
             Else,
             // A one-byte operand of a two-byte result: widen each unit.
             I32Const(0), LocalSet(i),
             Block(BlockType::Empty), Loop(BlockType::Empty),
             LocalGet(i), LocalGet(len), I32GeU, BrIf(1),
-            LocalGet(dst),
-        );
-        at(f);
-        wasm!(f;
-            LocalGet(i), I32Add, I32Const(1), I32Shl, I32Add,
-            LocalGet(src), LocalGet(i), I32Add, I32Load8U(mem8(DATA)),
-            I32Store16(mem16(DATA)),
+            LocalGet(to), LocalGet(i), I32Const(1), I32Shl, I32Add,
+            LocalGet(from), LocalGet(i), I32Add, I32Load8U(mem8(0)),
+            I32Store16(mem16(0)),
             LocalGet(i), I32Const(1), I32Add, LocalSet(i),
             Br(0),
             End, End,
             End,
         );
     };
-    copy(&mut function, a, len_a, &|f| wasm!(f; I32Const(0)));
-    copy(&mut function, b, len_b, &|f| wasm!(f; LocalGet(len_a)));
+    let advance = |f: &mut FnBuilder<'_>| {
+        wasm!(f; LocalGet(to), LocalGet(len_a), LocalGet(w), I32Shl, I32Add, LocalSet(to));
+    };
+    // The string of `bytes` bytes in `buffer`.
+    let finish = |f: &mut FnBuilder<'_>| {
+        gc::emit_alloc_const(f, helpers, abi::STR_BUF_BLOCK_SIZE.cast_signed());
+        let flags = i32::from(abi::STR_FLAG_BUFFERED);
+        wasm!(f;
+            LocalTee(dst),
+            LocalGet(w), I32Const(TWO_BYTE.trailing_zeros().cast_signed()), I32Shl,
+            I32Const(flags), I32Or, I32Const(16), I32Shl, I32Const(TYPE_STRING), I32Or,
+            I32Store(mem32(0)),
+            LocalGet(dst), LocalGet(len_a), LocalGet(len_b), I32Add,
+            I32Store(mem32(STR_LEN_OFFSET)),
+            LocalGet(dst), LocalGet(buffer), I32Const(bias), I32Add, I32Store(mem32(DATA)),
+            LocalGet(dst), Return,
+        );
+    };
+    wasm!(function;
+        LocalGet(a), I32Load8U(mem8(u64::from(abi::HEADER_FLAGS_OFFSET))),
+        I32Const(i32::from(abi::STR_FLAG_BUFFERED)), I32And,
+        If(BlockType::Empty),
+    );
+    emit_str_two_byte(&mut function, a);
+    wasm!(function;
+        LocalGet(w), I32Eq,
+        If(BlockType::Empty),
+        LocalGet(a), I32Load(mem32(DATA)), I32Const(bias), I32Sub, LocalTee(buffer),
+        I32Load(used), LocalGet(len_a), LocalGet(w), I32Shl, I32Eq,
+        LocalGet(bytes), LocalGet(buffer), I32Load(cap), I32LeU, I32And,
+        If(BlockType::Empty),
+        LocalGet(buffer), I32Const(bias + STR_DATA_OFFSET), I32Add, LocalSet(to),
+    );
+    advance(&mut function);
+    copy(&mut function, b, len_b);
+    wasm!(function; LocalGet(buffer), LocalGet(bytes), I32Store(used));
+    finish(&mut function);
+    wasm!(function; End, End, End);
+    if stress {
+        wasm!(function; I32Const(1));
+    } else {
+        wasm!(function;
+            LocalGet(len_a), LocalGet(len_b), I32Add,
+            I32Const(abi::STR_BUF_MIN.cast_signed()), I32GeU,
+            LocalGet(len_b), LocalGet(len_a), I32Const(2), I32ShrU, I32LeU, I32And,
+        );
+    }
+    let slack = abi::STR_BUF_MAX_SLACK.cast_signed();
+    wasm!(function;
+        If(BlockType::Empty),
+        // from = the capacity.
+        LocalGet(bytes), LocalGet(bytes), I32Const(slack),
+        LocalGet(bytes), I32Const(slack), I32LtU, Select, I32Add, LocalTee(from),
+        I32Const(bias + STR_DATA_OFFSET), I32Add, Call(helpers.alloc), LocalSet(buffer),
+    );
+    emit_oom_check(&mut function, buffer, &OOM_RETURN_EMPTY_STR);
+    wasm!(function;
+        LocalGet(buffer), I32Const(i32::from(abi::TYPE_RAW)), I32Store8(mem8(0)),
+        LocalGet(buffer), LocalGet(bytes), I32Store(used),
+        LocalGet(buffer), LocalGet(from), I32Store(cap),
+        LocalGet(buffer), I32Const(bias + STR_DATA_OFFSET), I32Add, LocalSet(to),
+    );
+    copy(&mut function, a, len_a);
+    advance(&mut function);
+    copy(&mut function, b, len_b);
+    finish(&mut function);
+    wasm!(function; End);
+    emit_alloc_str(
+        &mut function,
+        helpers.alloc,
+        |f| wasm!(f; LocalGet(len_a), LocalGet(len_b), I32Add),
+        |f| wasm!(f; LocalGet(w)),
+        dst,
+        &OOM_RETURN_EMPTY_STR,
+    );
+    wasm!(function; LocalGet(dst), I32Const(STR_DATA_OFFSET), I32Add, LocalSet(to));
+    copy(&mut function, a, len_a);
+    advance(&mut function);
+    copy(&mut function, b, len_b);
     wasm!(function; LocalGet(dst), End);
     finish_builder(function)
 }
@@ -662,8 +772,8 @@ pub(super) fn emit_concat(alloc_index: u32, leaves: &LeafSet) -> Function {
 /// then the tail byte by byte. Params occupy locals 0/1; extra `i32` locals
 /// hold the data byte count and the byte offset.
 pub(super) fn emit_str_eq(leaves: &LeafSet) -> Function {
-    let mut function = helper_builder(leaves, &[ROOT_BASE, ROOT_BASE], &[RAW_I32, RAW_I32]);
-    let (a, b, n, p) = (0, 1, 2, 3);
+    let mut function = helper_builder(leaves, &[ROOT_BASE, ROOT_BASE], &[RAW_I32; 4]);
+    let (a, b, n, p, data_a, data_b) = (0, 1, 2, 3, 4, 5);
     let flags = mem8(u64::from(abi::HEADER_FLAGS_OFFSET));
     wasm!(function;
         LocalGet(a), LocalGet(b), I32Eq, If(BlockType::Empty), I32Const(1), Return, End,
@@ -676,13 +786,17 @@ pub(super) fn emit_str_eq(leaves: &LeafSet) -> Function {
         LocalGet(n),
     );
     emit_str_two_byte(&mut function, a);
+    wasm!(function; I32Shl, LocalSet(n));
+    emit_str_base(&mut function, a);
+    wasm!(function; LocalSet(data_a));
+    emit_str_base(&mut function, b);
     wasm!(function;
-        I32Shl, LocalSet(n),
+        LocalSet(data_b),
         // Eight bytes at a time; `p` starts at 0.
         Block(BlockType::Empty), Loop(BlockType::Empty),
         LocalGet(p), I32Const(8), I32Add, LocalGet(n), I32GtU, BrIf(1),
-        LocalGet(a), LocalGet(p), I32Add, I64Load(mem64(DATA)),
-        LocalGet(b), LocalGet(p), I32Add, I64Load(mem64(DATA)),
+        LocalGet(data_a), LocalGet(p), I32Add, I64Load(mem64(DATA)),
+        LocalGet(data_b), LocalGet(p), I32Add, I64Load(mem64(DATA)),
         I64Ne, If(BlockType::Empty), I32Const(0), Return, End,
         LocalGet(p), I32Const(8), I32Add, LocalSet(p),
         Br(0),
@@ -690,8 +804,8 @@ pub(super) fn emit_str_eq(leaves: &LeafSet) -> Function {
         // The tail.
         Block(BlockType::Empty), Loop(BlockType::Empty),
         LocalGet(p), LocalGet(n), I32GeU, BrIf(1),
-        LocalGet(a), LocalGet(p), I32Add, I32Load8U(mem8(DATA)),
-        LocalGet(b), LocalGet(p), I32Add, I32Load8U(mem8(DATA)),
+        LocalGet(data_a), LocalGet(p), I32Add, I32Load8U(mem8(DATA)),
+        LocalGet(data_b), LocalGet(p), I32Add, I32Load8U(mem8(DATA)),
         I32Ne, If(BlockType::Empty), I32Const(0), Return, End,
         LocalGet(p), I32Const(1), I32Add, LocalSet(p),
         Br(0),
@@ -712,15 +826,9 @@ pub(super) fn emit_str_eq(leaves: &LeafSet) -> Function {
 /// `i32` locals hold `lenA`, `lenB`, `min`, the loop index, the two current
 /// units, and the two widths.
 pub(super) fn emit_str_cmp(leaves: &LeafSet) -> Function {
-    let mut function = helper_builder(
-        leaves,
-        &[ROOT_BASE, ROOT_BASE],
-        &[
-            RAW_I32, RAW_I32, RAW_I32, RAW_I32, RAW_I32, RAW_I32, RAW_I32, RAW_I32,
-        ],
-    );
+    let mut function = helper_builder(leaves, &[ROOT_BASE, ROOT_BASE], &[RAW_I32; 10]);
     let (a, b, len_a, len_b, min, i) = (0, 1, 2, 3, 4, 5);
-    let (unit_a, unit_b, w_a, w_b) = (6, 7, 8, 9);
+    let (unit_a, unit_b, w_a, w_b, data_a, data_b) = (6, 7, 8, 9, 10, 11);
     wasm!(function;
         LocalGet(a), I32Load(mem32(STR_LEN_OFFSET)), LocalSet(len_a),
         LocalGet(b), I32Load(mem32(STR_LEN_OFFSET)), LocalSet(len_b),
@@ -731,6 +839,10 @@ pub(super) fn emit_str_cmp(leaves: &LeafSet) -> Function {
     wasm!(function; LocalSet(w_a));
     emit_str_two_byte(&mut function, b);
     wasm!(function; LocalSet(w_b));
+    emit_str_base(&mut function, a);
+    wasm!(function; LocalSet(data_a));
+    emit_str_base(&mut function, b);
+    wasm!(function; LocalSet(data_b));
     // Compare the shared prefix, returning on the first differing pair.
     let prefix = |f: &mut FnBuilder<'_>, load: &dyn Fn(&mut FnBuilder<'_>, u32, u32)| {
         wasm!(f;
@@ -738,9 +850,9 @@ pub(super) fn emit_str_cmp(leaves: &LeafSet) -> Function {
             Block(BlockType::Empty), Loop(BlockType::Empty),
             LocalGet(i), LocalGet(min), I32GeU, BrIf(1),
         );
-        load(f, a, w_a);
+        load(f, data_a, w_a);
         wasm!(f; LocalSet(unit_a));
-        load(f, b, w_b);
+        load(f, data_b, w_b);
         wasm!(f;
             LocalTee(unit_b), LocalGet(unit_a), I32Ne,
             If(BlockType::Empty),
@@ -752,7 +864,7 @@ pub(super) fn emit_str_cmp(leaves: &LeafSet) -> Function {
         );
     };
     wasm!(function; LocalGet(w_a), LocalGet(w_b), I32Or, If(BlockType::Empty));
-    prefix(&mut function, &|f, s, w| emit_str_unit(f, s, i, w));
+    prefix(&mut function, &|f, s, w| emit_base_unit(f, s, i, w));
     wasm!(function; Else);
     prefix(&mut function, &|f, s, _| {
         wasm!(f; LocalGet(s), LocalGet(i), I32Add, I32Load8U(mem8(DATA)));

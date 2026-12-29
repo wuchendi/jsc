@@ -46,6 +46,8 @@ jsc program.ts                    # TypeScript: types are stripped, not checked
 
 `console.log` streams to stdout while the module runs; `-p` prints the completion value afterwards, Node-style (`[ 1, 4, 9 ]`). Exactly one of FILE, `-e`, `-p` is accepted.
 
+Running a program keeps its native code in wasmtime's cache directory (`~/.cache/wasmtime` on Linux), so running it again starts faster. Set `JSC_NO_CACHE=1` to turn that off.
+
 | Exit code | Meaning |
 | --------- | ------- |
 | `0` | success |

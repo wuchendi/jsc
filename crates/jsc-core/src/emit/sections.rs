@@ -58,7 +58,7 @@ pub(super) fn build_type_and_function_sections<'a>(
     let has_binary = program_has_binary(program);
     let helpers = Helpers {
         unwind,
-        stack_guard: Some(abi::CALL_DEPTH_LIMIT),
+        stack_guard: None,
         alloc: core(Core::Alloc),
         concat: core(Core::Concat),
         str_eq: core(Core::StrEq),
@@ -269,7 +269,7 @@ pub(super) fn build_globals(
     // collection), `$__gc_reserve` (taken by the first collection), the
     // weak list heads `$__gc_weak`, `$__gc_weak_refs`, `$__gc_weak_regs` (1,
     // the empty list's sentinel), then `$__kept_objects` and `$__fin_jobs`
-    // (0, none); then `$__call_depth` and the RegExp `$__rx_fold`,
+    // (0, none); then `$__stack_used` and the RegExp `$__rx_fold`,
     // `$__rx_stack`, `$__rx_props`, `$__rx_strings` and `$__rx_names` (0).
     let budget = if gc.stress == 0 {
         abi::GC_MIN_BUDGET.cast_signed()

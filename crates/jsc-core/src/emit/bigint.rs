@@ -666,8 +666,8 @@ pub(super) fn emit_from_string(helpers: Helpers<'_>, leaves: &LeafSet) -> Functi
         wasm!(f; LocalGet(data), LocalGet(at), Call(helpers.num_unit()));
     };
     // data: the tagged unit pointer (bit 0 = two-byte).
+    emit_str_data(&mut f, s);
     wasm!(f;
-        LocalGet(s), I32Const(DATA_I32), I32Add,
         LocalGet(s), I32Load8U(m8(FLAGS)),
         I32Const(i32::from(abi::STR_FLAG_TWO_BYTE)), I32And, I32Const(0), I32Ne,
         I32Or, LocalSet(data),
