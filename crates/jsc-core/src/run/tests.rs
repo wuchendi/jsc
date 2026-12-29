@@ -5,7 +5,7 @@ use wasm_encoder::{
 };
 
 use super::run_inspect;
-use crate::emit::CompileOptions;
+use crate::emit::{CompileOptions, StackGuard};
 
 /// Lower and emit `src` with the completion value printed, run it, and return
 /// its number result and final linear-memory size.
@@ -17,7 +17,7 @@ fn run_with_memory(src: &str) -> (f64, usize) {
         CompileOptions {
             print_completion: true,
             gc_stress: crate::emit::gc_stress_from_env(),
-            no_stack_guard: false,
+            stack_guard: StackGuard::Runner,
             full_runtime: false,
         },
     );

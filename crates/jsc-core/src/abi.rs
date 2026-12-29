@@ -366,9 +366,32 @@ pub(crate) const FUNC_FLAG_ASYNC: u8 = 2;
 /// (`$__sp` starts at `SHADOW_STACK_SIZE - SHADOW_FP_BIAS`). See DESIGN.md §4.2.
 pub(crate) const SHADOW_STACK_SIZE: u32 = 1 << 20;
 
-/// The most user-function calls active at once: one more throws the
-/// `RangeError` of the call-stack guard.
-pub(crate) const CALL_DEPTH_LIMIT: u32 = 10_000;
+/// The estimated host stack bytes ([`CALL_FRAME_BASE`] ..) that active calls
+/// may use before the call-stack guard throws its `RangeError`, for a host
+/// with a stack of about 1 MiB (a browser, Node).
+pub(crate) const HOST_STACK_BUDGET: u32 = 800 << 10;
+
+/// [`HOST_STACK_BUDGET`] for the `jsc` runner's own, larger stack.
+pub(crate) const RUNNER_STACK_BUDGET: u32 = 8 << 20;
+
+/// The estimated host stack bytes of a user-function call without parameters
+/// and locals.
+pub(crate) const CALL_FRAME_BASE: u32 = 256;
+
+/// The estimated host stack bytes each parameter adds to a call: the slot in
+/// the callee's frame, and the caller's copy and outgoing argument.
+pub(crate) const CALL_FRAME_PARAM: u32 = 24;
+
+/// The estimated host stack bytes each local adds to a call.
+pub(crate) const CALL_FRAME_LOCAL: u32 = 8;
+
+/// The estimated host stack bytes of the runtime helpers between a user
+/// function and an accessor, conversion method or generator body they run.
+pub(crate) const HELPER_CALL_FRAMES: u32 = 1024;
+
+/// The estimated host stack bytes of the builtin bodies between a user
+/// function and the callback they call.
+pub(crate) const BUILTIN_CALL_FRAMES: u32 = 2048;
 
 /// The shadow-stack bytes the call-stack guard keeps free below a user
 /// function's own frame, for the runtime helpers it calls.
@@ -1071,9 +1094,38 @@ pub(crate) const STR_FLAG_ARRAY_INDEX: u8 = 2;
 /// paths test on any key block).
 pub(crate) const STR_FLAG_TWO_BYTE: u8 = 4;
 
+/// String header `flags` bit: the data is not in the block but in a shared
+/// append buffer. The block is [`STR_BUF_BLOCK_SIZE`] bytes and holds at
+/// [`STR_DATA_OFFSET`] the address the data would have a block base at (the
+/// data starts [`STR_DATA_OFFSET`] bytes after it), [`STR_BUF_BIAS`] past the
+/// buffer. `len` and [`STR_FLAG_TWO_BYTE`] are as for any string.
+pub(crate) const STR_FLAG_BUFFERED: u8 = 16;
+
+/// The byte size of a [`STR_FLAG_BUFFERED`] string block.
+pub(crate) const STR_BUF_BLOCK_SIZE: u32 = 16;
+
+/// Distance from an append buffer to the address its strings hold. The buffer
+/// is a [`TYPE_RAW`] block: header | `used: u32` @4 | `cap: u32` @8 | pad |
+/// data @16, `used` and `cap` in data bytes. A string whose data ends at
+/// `used` is extended in place: no other string reads the bytes past it.
+pub(crate) const STR_BUF_BIAS: u32 = 8;
+
+/// Byte offset of an append buffer's `used` (see [`STR_BUF_BIAS`]).
+pub(crate) const STR_BUF_USED_OFFSET: u32 = 4;
+
+/// Byte offset of an append buffer's `cap` (see [`STR_BUF_BIAS`]).
+pub(crate) const STR_BUF_CAP_OFFSET: u32 = 8;
+
+/// The shortest concatenation, in code units, that goes to an append buffer.
+pub(crate) const STR_BUF_MIN: u32 = 256;
+
+/// The most spare bytes a new append buffer gets.
+pub(crate) const STR_BUF_MAX_SLACK: u32 = 16 << 20;
+
 /// Byte offset of a [`TYPE_STRING`] block's `len: u32`, the length in UTF-16
 /// code units (the JS `.length`). String block = header | `len: u32` @4 |
-/// data @8 (Latin-1 bytes, or UTF-16LE units with [`STR_FLAG_TWO_BYTE`]).
+/// data @8 (Latin-1 bytes, or UTF-16LE units with [`STR_FLAG_TWO_BYTE`];
+/// elsewhere with [`STR_FLAG_BUFFERED`]).
 pub(crate) const STR_LEN_OFFSET: u32 = 4;
 
 /// Byte offset of a [`TYPE_STRING`] block's data (see [`STR_LEN_OFFSET`]).

@@ -1360,6 +1360,17 @@ fn emit_trace(helpers: Helpers<'_>, leaves: &LeafSet) -> Function {
     };
     wasm!(f; LocalGet(b), I32Load8U(m8(0)), LocalSet(ty));
     // The non-object kinds.
+    is(&mut f, abi::TYPE_STRING);
+    // A string holds a reference only to its append buffer.
+    wasm!(f;
+        LocalGet(b), I32Load8U(m8(abi::HEADER_FLAGS_OFFSET)),
+        I32Const(i32::from(abi::STR_FLAG_BUFFERED)), I32And,
+        If(BlockType::Empty),
+        LocalGet(b), I32Load(m32(abi::STR_DATA_OFFSET)), I32Const(abi::STR_BUF_BIAS.cast_signed()),
+        I32Sub, Call(visit),
+        End,
+        Return, End,
+    );
     is(&mut f, abi::TYPE_ENV);
     run(&mut f, 8, 3, false);
     wasm!(f; Return, End);

@@ -13,6 +13,9 @@
 //! (types are stripped); `.tsx` is rejected; every other FILE and all `-e` /
 //! `-p` input is JavaScript.
 //!
+//! Running keeps the native code of a module in wasmtime's on-disk cache
+//! (`$XDG_CACHE_HOME/wasmtime`); setting `JSC_NO_CACHE` turns that off.
+//!
 //! Exit codes: the module's exit code (`0` success, `1` uncaught exception), `1`
 //! on a trap or I/O failure, `2` compile error.
 
@@ -20,7 +23,7 @@ use std::io::Write as _;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use jsc_core::emit::CompileOptions;
+use jsc_core::emit::{CompileOptions, StackGuard};
 use jsc_core::frontend::Dialect;
 use jsc_core::run::Sinks;
 
@@ -110,11 +113,16 @@ fn run(eval: Option<String>, print: Option<String>, file: Option<String>) -> Res
     let options = CompileOptions {
         print_completion,
         gc_stress: 0,
-        no_stack_guard: false,
+        stack_guard: StackGuard::Runner,
         full_runtime: false,
     };
     let wasm = compile(&src, dialect, &label, options)?;
-    let outcome = jsc_core::run::run(&wasm, Sinks::Inherit, None).map_err(Failure::Runtime)?;
+    let outcome = if std::env::var_os("JSC_NO_CACHE").is_some() {
+        jsc_core::run::run(&wasm, Sinks::Inherit, None)
+    } else {
+        jsc_core::run::run_cached(&wasm, Sinks::Inherit)
+    }
+    .map_err(Failure::Runtime)?;
     Ok(u8::try_from(outcome.code).unwrap_or(1))
 }
 

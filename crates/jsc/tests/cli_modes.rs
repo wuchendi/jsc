@@ -274,3 +274,55 @@ fn syntax_error_at_multibyte_char_renders_without_panic() {
     );
     assert!(stderr.ends_with("|      ^\n"), "stderr: {stderr:?}");
 }
+
+/// Run `console.log(1)` with its cache under `home`, returning the output.
+fn run_with_cache(home: &Path, no_cache: bool) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_jsc"));
+    command
+        .args(["-e", "console.log(1)"])
+        .env("XDG_CACHE_HOME", home)
+        .env("XDG_CONFIG_HOME", home)
+        .env_remove("JSC_NO_CACHE");
+    if no_cache {
+        command.env("JSC_NO_CACHE", "1");
+    }
+    command.output().expect("failed to spawn jsc binary")
+}
+
+/// An empty directory `name` under the cargo test temp dir.
+fn fresh_dir(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+/// A run stores its native code, and the next run gives the same output.
+#[test]
+#[cfg(target_os = "linux")]
+fn native_code_is_cached_between_runs() {
+    let home = fresh_dir("cache-on");
+    for _ in 0..2 {
+        let output = run_with_cache(&home, false);
+        assert_eq!(output.stdout, b"1\n");
+        assert!(output.stderr.is_empty() && output.status.success());
+        assert!(home.join("wasmtime").is_dir());
+    }
+}
+
+/// `JSC_NO_CACHE` leaves the cache directory untouched.
+#[test]
+fn no_cache_writes_nothing() {
+    let home = fresh_dir("cache-off");
+    assert_eq!(run_with_cache(&home, true).stdout, b"1\n");
+    assert_eq!(home.read_dir().expect("read temp dir").count(), 0);
+}
+
+/// A cache location that cannot be created does not fail the run.
+#[test]
+fn unusable_cache_directory_still_runs() {
+    let file = temp_source("cache-blocked", "");
+    let output = run_with_cache(&file, false);
+    assert_eq!(output.stdout, b"1\n");
+    assert!(output.stderr.is_empty() && output.status.success());
+}

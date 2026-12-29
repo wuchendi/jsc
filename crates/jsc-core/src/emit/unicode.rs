@@ -15,8 +15,8 @@ use super::unicode_data::{
 };
 use super::{
     FnBuilder, Helpers, LeafSet, LocalClass, OOM_RETURN_EMPTY_STR, RAW_I32, ROOT_BASE, Sink, abi,
-    emit_alloc_str, emit_str_two_byte, emit_str_unit, emit_surrogate_pair_at, finish_builder,
-    helper_builder,
+    emit_alloc_str, emit_str_base, emit_str_two_byte, emit_str_unit, emit_surrogate_pair_at,
+    finish_builder, helper_builder,
 };
 
 /// Emit each listed instruction in order.
@@ -241,8 +241,10 @@ pub(super) fn push_is_alphanumeric(f: &mut FnBuilder<'_>, helpers: Helpers<'_>, 
 /// Push the code point of the surrogate pair at unit `at` (i32 local) of the
 /// two-byte string block in i32 local `s`.
 pub(super) fn push_pair_cp(f: &mut FnBuilder<'_>, s: u32, at: u32) {
-    let address =
-        |f: &mut FnBuilder<'_>| wasm!(f; LocalGet(s), LocalGet(at), I32Const(1), I32Shl, I32Add);
+    let address = |f: &mut FnBuilder<'_>| {
+        emit_str_base(f, s);
+        wasm!(f; LocalGet(at), I32Const(1), I32Shl, I32Add);
+    };
     address(f);
     wasm!(f; I32Load16U(m16(DATA)), I32Const(0xD800), I32Sub, I32Const(10), I32Shl);
     address(f);
@@ -815,7 +817,10 @@ fn emit_normalize(helpers: Helpers<'_>, leaves: &LeafSet) -> Function {
         Block(BlockType::Empty), Loop(BlockType::Empty),
         LocalGet(i), LocalGet(len), I32GeU,
         If(BlockType::Empty), LocalGet(s), Return, End,
-        LocalGet(s), LocalGet(i), I32Add, I32Load8U(m8(DATA)), I32Const(0x80), I32GeU, BrIf(1),
+    );
+    emit_str_base(&mut f, s);
+    wasm!(f;
+        LocalGet(i), I32Add, I32Load8U(m8(DATA)), I32Const(0x80), I32GeU, BrIf(1),
         LocalGet(i), I32Const(1), I32Add, LocalSet(i),
         Br(0), End, End,
         End,

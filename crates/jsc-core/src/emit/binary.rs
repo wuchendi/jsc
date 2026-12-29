@@ -16,8 +16,8 @@ use super::{
     EXC_PENDING_GLOBAL, ElementKind, FnBuilder, HEAP_BITS, Helpers, LeafSet,
     PROP_THROW_TA_INCOMPATIBLE, PROP_THROW_TA_OUT_OF_BOUNDS, RAW_F64, RAW_I32, RAW_I64, ROOT_BASE,
     ROOT_JS, STR_DATA_OFFSET, Sink, StrOffsets, TYPE_STRING, UNDEFINED_BITS, abi, emit_is_number,
-    emit_is_pointer, emit_load_type_byte, finish_builder, helper_builder, numeric::emit_to_int32,
-    static_key,
+    emit_is_pointer, emit_load_type_byte, emit_str_base, finish_builder, helper_builder,
+    numeric::emit_to_int32, static_key,
 };
 
 /// Emit each listed instruction in order.
@@ -637,7 +637,10 @@ fn emit_ta_canonical(strings: &StrOffsets, helpers: Helpers<'_>, leaves: &LeafSe
         I32Const(i32::from(abi::STR_FLAG_TWO_BYTE)), I32And, I32Or,
         LocalGet(key), I32Load(m32(STR_LEN_OFFSET_U32)), I32Eqz, I32Or,
         If(BlockType::Empty), I32Const(0), Return, End,
-        LocalGet(key), I32Load8U(m8(STR_DATA_OFFSET.cast_unsigned())), LocalTee(c),
+    );
+    emit_str_base(&mut f, key);
+    wasm!(f;
+        I32Load8U(m8(STR_DATA_OFFSET.cast_unsigned())), LocalTee(c),
         I32Const(i32::from(b'0')), I32Sub, I32Const(9), I32LeU,
         LocalGet(c), I32Const(i32::from(b'-')), I32Eq, I32Or,
         LocalGet(c), I32Const(i32::from(b'I')), I32Eq, I32Or,

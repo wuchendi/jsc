@@ -13,7 +13,7 @@
 use wasm_bindgen::JsError;
 use wasm_bindgen::prelude::wasm_bindgen;
 
-use jsc_core::emit::CompileOptions;
+use jsc_core::emit::{CompileOptions, StackGuard};
 use jsc_core::error::CompileError;
 
 #[wasm_bindgen]
@@ -43,7 +43,7 @@ pub fn compile(src: &str, options: Option<JsCompileOptions>) -> Result<Vec<u8>, 
             .and_then(|options| options.print_completion())
             .unwrap_or(false),
         gc_stress: 0,
-        no_stack_guard: false,
+        stack_guard: StackGuard::Host,
         full_runtime: false,
     };
     compile_inner(src, options).map_err(|err| JsError::new(&render_error(&err, src)))

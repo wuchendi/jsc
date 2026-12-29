@@ -754,14 +754,12 @@ pub(super) fn emit_json_parse(helpers: Helpers<'_>, leaves: &LeafSet) -> Functio
     let mut function = helper_builder(leaves, &[ROOT_JS], &[ROOT_BASE, ROOT_JS]);
     let (s, base, result) = (0, 1, 2);
 
-    // base = wrap(s); DATA = (base + STR_DATA_OFFSET) | two_byte;
+    // base = wrap(s); DATA = data(base) | two_byte;
     // LEN = load_u32(base+STR_LEN_OFFSET); POS = 0.
     function.instruction(&Instruction::LocalGet(s));
     function.instruction(&Instruction::I32WrapI64);
     function.instruction(&Instruction::LocalSet(base));
-    function.instruction(&Instruction::LocalGet(base));
-    function.instruction(&Instruction::I32Const(STR_DATA_OFFSET));
-    function.instruction(&Instruction::I32Add);
+    emit_str_data(&mut function, base);
     emit_str_two_byte(&mut function, base);
     function.instruction(&Instruction::I32Or);
     function.instruction(&Instruction::GlobalSet(JSON_DATA_GLOBAL));

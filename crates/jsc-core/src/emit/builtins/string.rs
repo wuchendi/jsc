@@ -917,9 +917,11 @@ impl Str {
 
     /// Push the code unit at the index `index` pushes.
     pub(super) fn unit(self, function: &mut FnBuilder<'_>, index: impl Fn(&mut FnBuilder<'_>)) {
-        wasm!(function; LocalGet(self.w), If(BlockType::Result(ValType::I32)), LocalGet(self.p));
+        wasm!(function; LocalGet(self.w), If(BlockType::Result(ValType::I32)));
+        emit_str_base(function, self.p);
         index(function);
-        wasm!(function; I32Const(1), I32Shl, I32Add, I32Load16U(mem16()), Else, LocalGet(self.p));
+        wasm!(function; I32Const(1), I32Shl, I32Add, I32Load16U(mem16()), Else);
+        emit_str_base(function, self.p);
         index(function);
         wasm!(function; I32Add, I32Load8U(mem8()), End);
     }
@@ -931,7 +933,7 @@ impl Str {
 
     /// Push the address of the unit at the index `index` pushes.
     fn addr(self, function: &mut FnBuilder<'_>, index: impl Fn(&mut FnBuilder<'_>)) {
-        wasm!(function; LocalGet(self.p));
+        emit_str_base(function, self.p);
         index(function);
         wasm!(function;
             LocalGet(self.w), I32Shl, I32Add, I32Const(abi::STR_DATA_OFFSET.cast_signed()), I32Add,

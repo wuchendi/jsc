@@ -3,7 +3,7 @@
 //! the bytes.
 #![cfg(feature = "native-run")]
 
-use super::{CompileOptions, builtin_count, collect_strings, intern_table, realm};
+use super::{CompileOptions, StackGuard, builtin_count, collect_strings, intern_table, realm};
 use crate::abi;
 use crate::ir::{BinOp, CalleeError, IrCase, IrFunction, IrNode, IrProgram, IrStmt, PropKey};
 
@@ -14,7 +14,7 @@ fn emit(program: &IrProgram) -> Vec<u8> {
         CompileOptions {
             print_completion: true,
             gc_stress: crate::emit::gc_stress_from_env(),
-            no_stack_guard: false,
+            stack_guard: StackGuard::Runner,
             // The layout tests below read every helper body.
             full_runtime: true,
         },
@@ -974,12 +974,23 @@ fn static_string_blobs_are_8_aligned() {
     );
 }
 
+/// `STR_FLAG_BUFFERED` where a concatenation sets it: `gc_stress` builds an
+/// append buffer for every one, these short strings have none otherwise.
+fn concat_flag() -> u8 {
+    if crate::emit::gc_stress_from_env() == 0 {
+        0
+    } else {
+        crate::abi::STR_FLAG_BUFFERED
+    }
+}
+
 #[test]
 fn every_block_is_8_aligned_with_zero_header_bytes() {
     // Guest-allocated (concat, array, object, function, Map, Date, generator)
     // and builtin-allocated (String(n), string/array methods, promises) blocks
     // all start 8-aligned with header bytes 2..3 (`flags`, `class`) zero,
-    // except a fresh arrow's `flags`, which is `LAZY`. Byte 1 (`gc`) is the
+    // except a fresh arrow's `flags`, which is `LAZY`, and a concatenation's
+    // under `gc_stress`. Byte 1 (`gc`) is the
     // mark epoch, non-zero after a collection (design/runtime-memory.md §5.2).
     for src in [
         "'x' + 1",
@@ -1011,6 +1022,8 @@ fn every_block_is_8_aligned_with_zero_header_bytes() {
         ] {
             let want = if name == "flags" && memory[base] == crate::abi::TYPE_FUNCTION {
                 crate::abi::FUNC_FLAG_LAZY
+            } else if name == "flags" && src == "'x' + 1" {
+                concat_flag()
             } else {
                 0
             };
@@ -1055,7 +1068,10 @@ fn runtime_strings_and_promises_are_aligned_and_zeroed() {
     )));
     let t = base_of(bits);
     assert_eq!(t % 8, 0);
-    assert_eq!(header(&mem, t), [TYPE_STRING, STR_FLAG_TWO_BYTE, 0]);
+    assert_eq!(
+        header(&mem, t),
+        [TYPE_STRING, STR_FLAG_TWO_BYTE | concat_flag(), 0]
+    );
     assert_eq!(u32_at(&mem, t + 4), 3);
 
     // Two pending promises: the 40-byte runtime-memory.md §3.4 layout, `seq`
@@ -1976,7 +1992,7 @@ fn gc_stress_interval_after_prefix() {
             CompileOptions {
                 print_completion: true,
                 gc_stress,
-                no_stack_guard: false,
+                stack_guard: StackGuard::Runner,
                 full_runtime: false,
             },
         )
@@ -2117,7 +2133,7 @@ fn shaken_stubs<R>(src: &str, check: impl FnOnce(bool, super::Helpers<'_>, &[boo
         CompileOptions {
             print_completion: true,
             gc_stress: 0,
-            no_stack_guard: false,
+            stack_guard: StackGuard::Runner,
             full_runtime: false,
         },
     );
@@ -2215,7 +2231,7 @@ fn bigint_gate_shakes_out_the_operator_kernels() {
             CompileOptions {
                 print_completion: true,
                 gc_stress: 0,
-                no_stack_guard: false,
+                stack_guard: StackGuard::Runner,
                 full_runtime: false,
             },
         )

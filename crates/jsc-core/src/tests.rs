@@ -4,7 +4,7 @@
 //! `native-run` feature; without it the crate has no runtime to drive.
 #![cfg(feature = "native-run")]
 
-use crate::emit::CompileOptions;
+use crate::emit::{CompileOptions, StackGuard};
 use crate::run::{Capture, Sinks, run};
 
 #[test]
@@ -16,7 +16,7 @@ fn compile_and_run_evaluates_numeric_expression() {
         CompileOptions {
             print_completion: true,
             gc_stress: crate::emit::gc_stress_from_env(),
-            no_stack_guard: false,
+            stack_guard: StackGuard::Runner,
             full_runtime: false,
         },
     );

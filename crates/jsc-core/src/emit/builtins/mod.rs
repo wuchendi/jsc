@@ -1098,11 +1098,14 @@ fn invoke(
         I64Load(MemArg { offset: FUNC_ENV_OFFSET, align: 3, memory_index: 0 }),
     );
     argc(function);
+    let frames = abi::BUILTIN_CALL_FRAMES.cast_signed();
+    charge_stack(function, frames, helpers);
     wasm!(function;
         LocalGet(target), I32WrapI64,
         I32Load(MemArg { offset: FUNC_INDEX_OFFSET, align: 2, memory_index: 0 }),
         CallIndirect { type_index: helpers.fn_type, table_index: 0 },
     );
+    charge_stack(function, -frames, helpers);
 }
 
 /// Emit `node` in the body's scratch layout, dropping its value.

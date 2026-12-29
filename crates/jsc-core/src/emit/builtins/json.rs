@@ -426,7 +426,8 @@ fn emit_gap(
     );
     emit_str_two_byte(function, gap);
     wasm!(function; Call(helpers.new_string), LocalTee(i), I32Const(PAYLOAD), I32Add);
-    wasm!(function; LocalGet(gap), I32Const(PAYLOAD), I32Add, I32Const(10));
+    emit_str_data(function, gap);
+    wasm!(function; I32Const(10));
     emit_str_two_byte(function, gap);
     wasm!(function; I32Shl, MemoryCopy { src_mem: 0, dst_mem: 0 });
     emit_str_two_byte(function, i);

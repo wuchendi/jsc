@@ -176,7 +176,8 @@ jsc/
 ```
 
 **`jsc-core`.** The library. `#![forbid(unsafe_code)]`. The default feature
-`native-run` pulls in `wasmtime` (`cranelift`, `runtime`, `std`) and
+`native-run` pulls in `wasmtime` (`cranelift`, `runtime`, `std`,
+`parallel-compilation`, `cache`) and
 the runner hand-writes the four WASI imports; building with
 `default-features = false` leaves frontend + codegen + emit only. Dependencies:
 `swc_ecma_parser 46`, `swc_ecma_ast 29`, `swc_ecma_visit 29`, `swc_common 26`,
@@ -445,7 +446,7 @@ None is exported.
 | 43 | `$__gc_weak_regs` | `i32` | the running collection's `FinalizationRegistry` list, same shape (§5.7) |
 | 44 | `$__kept_objects` | `i32` | the `KeepDuringJob` set: raw ref to an internal array handle, `0` until the first push (§6.7) |
 | 45 | `$__fin_jobs` | `i32` | pending finalization cleanup jobs: raw ref to a registry, linked through `job_next`, `0` = none (§6.7) |
-| 46 | `$__call_depth` | `i32` | active user-function calls, counted by the call-stack guard (§6.6) |
+| 46 | `$__stack_used` | `i32` | estimated host stack bytes of the active calls, kept by the call-stack guard (§6.6) |
 | 47 | `$__rx_fold` | `i32` | the RegExp `FOLD` table: raw ref to the `TYPE_RAW` block `__rx_load_fold` copies the passive segment into, `0` until loaded; a collector root (§5.7) |
 | 48 | `$__rx_stack` | `i32` | the RegExp backtrack stack: raw ref to a `TYPE_RAW` block, `0` = none; kept between matches up to 256 entries, dropped after a match that grew it; a collector root (§5.7) |
 | 49 | `$__rx_props` | `i32` | the RegExp property tables (`GC`, `SC`, `SCX`, `BINARY`): raw ref to the `TYPE_RAW` block `__rx_load_props` copies passive segment `1` into, `0` until loaded; a collector root (§5.7) |
@@ -632,7 +633,8 @@ a 16-byte prefix (`OBJ_PREFIX_SIZE = 16`):
 bit `2` `ARRAY_INDEX` (content is a canonical array index: `"0"` or a nonzero
 digit then digits, value `< 2^32 - 1`), bit `4` `TWO_BYTE` (the data is
 UTF-16LE code units; same bit value as `SYMBOL_FLAG_REGISTERED`, read only on
-`TYPE_STRING` blocks). Object family: bit `1`
+`TYPE_STRING` blocks), bit `16` `BUFFERED` (the data is in an append buffer,
+§5.2). Object family: bit `1`
 `NOT_EXTENSIBLE` (set by `preventExtensions` / `seal` / `freeze`, never
 cleared; only on a `DICTIONARY` array). Ordinary objects additionally: `2`
 `RAW_JSON` (`[[IsRawJSON]]`, set only by `JSON.rawJSON` on its frozen
@@ -660,7 +662,7 @@ are not in the object family; their flags reuse `CONSTRUCTOR` (`8`) and
 
 | type byte | kind | layout (offsets from the block base) | size | `typeof` |
 |---|---|---|---|---|
-| `0` `TYPE_STRING` | string | header, `len: u32 @4` (`STR_LEN_OFFSET`, UTF-16 code units), data `@8` (`STR_DATA_OFFSET`): Latin-1 bytes, or UTF-16LE units with `TWO_BYTE` | `8 + (len << two_byte)`, rounded | `string` |
+| `0` `TYPE_STRING` | string | header, `len: u32 @4` (`STR_LEN_OFFSET`, UTF-16 code units), data `@8` (`STR_DATA_OFFSET`): Latin-1 bytes, or UTF-16LE units with `TWO_BYTE`. With `BUFFERED`, `@8` is a `u32` address into an append buffer instead (notes below), 16 bytes | `8 + (len << two_byte)`, rounded | `string` |
 | `1` `TYPE_ARRAY` | array handle | prefix, `len: u32 @16`, `elems: u32 @20` → `TYPE_ELEMS` (`0` while capacity is 0) | 24 | `object` |
 | `2` `TYPE_OBJECT` | object | prefix (header flags `1` `NOT_EXTENSIBLE`, `2` `RAW_JSON` = `abi::OBJ_FLAG_RAW_JSON`, a `JSON.rawJSON` result, §5.1); wrapper classes add `[[PrimitiveValue]]: i64 @16` (`WRAPPER_VALUE_OFFSET`) | 16 / 24 | `object` |
 | `3` `TYPE_FUNCTION` | function | prefix, `func_idx: u32 @16`, reserved `u32 @20`, `env: i64 @24` | 32 | `function` |
@@ -747,6 +749,21 @@ Notes per kind:
   are never equal, a two-byte string is never an array index, and the intern
   table never holds two forms of one content. Strings are immutable; slices
   copy (no views, no ropes).
+- **Append buffers.** So that `s += x` in a loop is linear, `__concat` puts
+  the data of a result of at least 256 units (`STR_BUF_MIN`) whose right side
+  is at most a quarter of its left into a `TYPE_RAW` buffer
+  (`used: u32 @4`, `cap: u32 @8`, both in bytes, data `@16`) with as much
+  spare room again (at most 16 MiB). The result is a 16-byte `BUFFERED`
+  block holding `len` and, at `@8`, the buffer address `+ 8`, so its data is
+  at offset `8` from that address as it is from a plain block's base. A later
+  `__concat` whose left side ends at `used`, in the result's width and with
+  room left, writes the right side in place and returns a new block on the
+  same buffer; the older strings never see the bytes past their own `len`,
+  and extending an older one (which no longer ends at `used`) copies. Every
+  read of string data goes through `emit_str_base` / `emit_str_data`
+  (`emit/runtime.rs`), which resolve the indirection and never allocate; the
+  string itself must stay live while the address is used. `gc_stress` builds
+  buffer every concatenation.
 - **Map / Set** handles point (`entries`) at an ordinary array holding
   `(key, value)` pairs flattened into even/odd slots (a Set's value slot is
   `undefined`). The backing grows in place like any array, so the handle never
@@ -1237,7 +1254,8 @@ and never nests (`$__gc_busy`).
 
   | type | references traced (offsets from the base) |
   |---|---|
-  | `0` `TYPE_STRING`, `19` `TYPE_RAW`, `21` `TYPE_BIGINT`, `0xFF` `TYPE_FREE` | none (leaves) |
+  | `0` `TYPE_STRING` | none; with `BUFFERED`, the append buffer (raw `@8` minus `8`) |
+  | `19` `TYPE_RAW`, `21` `TYPE_BIGINT`, `0xFF` `TYPE_FREE` | none (leaves) |
   | object family (`1`–`3`, `6`–`10`, `15`–`18`, `24`–`26`) | prefix: raw `props @4`, jsval `proto @8`; then per kind below |
   | `1` `TYPE_ARRAY` | raw `elems @20` |
   | `2` `TYPE_OBJECT` classes `0` ordinary, `1` error, `2` arguments, `6` global | prefix only (an inline table is reached through `props`) |
@@ -1362,7 +1380,8 @@ function-index order:
 
 The string helpers work on code units at either width: `__concat` makes a
 two-byte result iff either operand is two-byte (widening the one-byte side)
-and returns the other operand when one is empty; `__str_eq` is pointer
+and returns the other operand when one is empty, appending in place when it
+can (§5.2, append buffers); `__str_eq` is pointer
 equality first, then different widths or lengths are unequal, then an 8-byte
 compare; `__str_cmp` is code-unit order (mixed widths read each side at its
 width); `__str_index` is the fresh one-unit string at an index;
@@ -2270,13 +2289,20 @@ carry the in-flight exception: `$exc_pending` and `$exc_value`.
   (`try { return 1 } finally { return 2 }` returns `2`). A pending exception is
   re-propagated after a normally completing `finally`.
 - **Call-stack guard.** Every user function (and generator / async state
-  machine) counts itself into `$__call_depth` on entry and out before each
-  `return`. On entry, more than `abi::CALL_DEPTH_LIMIT` (10 000) active calls,
-  or a shadow stack that cannot hold the function's locals plus
+  machine) adds an estimate of its host stack frame to `$__stack_used` on
+  entry and takes it off before each `return`: 256 bytes, 24 per parameter
+  and 8 per local. A runtime helper that calls back into user code adds its
+  own frames around the call (`abi::HELPER_CALL_FRAMES` for accessors,
+  conversions and generator bodies, `abi::BUILTIN_CALL_FRAMES` for builtins).
+  On entry, more than the budget of `CompileOptions::stack_guard`, or a
+  shadow stack that cannot hold the function's locals plus
   `abi::SHADOW_STACK_MARGIN` (64 KiB), calls `__stack_overflow()`, which
   leaves a fresh `RangeError: Maximum call stack size exceeded` pending, and
-  the function unwinds like any throw. The `jsc` runner gives wasmtime a
-  64 MiB wasm stack so the guard fires before the host stack runs out.
+  the function unwinds like any throw. The default budget
+  (`StackGuard::Host`, 800 KiB, about 2400 calls of a small function) fits a
+  host stack of about 1 MiB, so an artifact of `jsc build` throws a catchable
+  error under Node or in a browser too. Programs the `jsc` CLI runs itself
+  get 8 MiB (`StackGuard::Runner`) on a 64 MiB wasm stack.
 - At the boundary `_start` reads `$exc_pending`; if set, it renders
   `$exc_value` as `Uncaught <value>` on fd 2 and calls `proc_exit(1)` (§4.2).
 
@@ -5277,6 +5303,12 @@ writes each line to stdout with one `fd_write` while the module runs. The CLI
 runs modules on `jsc_core::run`, a wasmtime runner with four hand-written
 preview-1 imports; the process exit code is the module's `proc_exit` code (`0`
 when `_start` returns), and a trap prints its message to stderr and exits `1`.
+It compiles the module's functions in parallel and keeps the native code in
+wasmtime's cache (`run_cached`; `$XDG_CACHE_HOME/wasmtime`, bounded and cleaned
+by wasmtime), so a second run of the same program skips that step; a cache that
+cannot be opened is ignored. `JSC_NO_CACHE` (any value) turns it off:
+`.cargo/config.toml` sets it for the test suites, and the test262 runner for
+its children.
 
 **Exit codes.**
 
@@ -5455,6 +5487,24 @@ result as artifact `test262-results`, the same TSV a single full run writes,
 from which the baseline and history are regenerated. A failed shard still
 fails the workflow.
 
+### `pr.yml` — quick Rust gate
+
+**Triggers.** `push` to `main` and `pull_request` on `crates/**`, `tools/**`,
+`tests/**`, `scripts/**`, `.cargo/**`, the Cargo and toolchain files and the
+workflow itself; plus manual `workflow_dispatch`.
+
+**Job `check`**: format, clippy, the in-crate unit tests, and the suites that
+check whole modules: `wasm_validity`, `differential` (every opcount program
+prints the same with the full runtime, under `gc_stress` and with either stack
+budget), `gate_soundness`, `shake`, `opcount` and `shadow_stack`.
+
+**Job `release`**: builds the release binaries, then `node scripts/bench.mjs
+--check` and one fortieth of test262 against the baseline (`--partition
+1/40`). The benchmark measures each program of `tests/bench` at a size and at
+twice the size: build time, module size, run time and its growth. Its limits
+are wide enough for a slow machine; they catch a lost cache or a quadratic
+operation, not a small slowdown.
+
 ### `web.yml` — JS/TS gate
 
 **Triggers.** `push` to `main` and `pull_request` on `crates/**`, `packages/**`,
@@ -5552,14 +5602,12 @@ Each item below is current behaviour of this tree.
   such a module carries the whole runtime. Each of these also opens the
   `RegExp` gate (§6.4), so it carries the regexp engine too. The
   Unicode tables and the realm image are in every module.
-- The call-stack guard (§6.6) counts user-function calls only. Recursion
+- The call-stack guard (§6.6) charges user-function calls only. Recursion
   inside the runtime that depends on data depth (`JSON.parse` /
   `JSON.stringify` nesting, the console renderer, a chain of proxies whose
   levels forward without a trap: each level is a nested helper call) is
-  unguarded, and a host
-  with a smaller stack than the `jsc` runner (`node:wasi`, a browser) can
-  exhaust it before 10 000 calls: both end in a host trap, not a
-  `RangeError`.
+  unguarded and ends in a host trap, not a `RangeError`, as does any
+  recursion on a host whose stack is well below 1 MiB.
 
 **Values & operators**
 
@@ -5567,7 +5615,8 @@ Each item below is current behaviour of this tree.
   comparison and every guest `String.prototype` method are exact for any
   text, lone surrogates included. `localeCompare` is code-unit order, not
   locale collation, and the `toLocale*Case` methods use no locale data;
-  there are no ropes, so `s = s + x` in a loop is `O(n^2)`.
+  appending (`s = s + x`) in a loop is linear (§5.2), prepending
+  (`s = x + s`) is `O(n^2)`.
 - Symbol-keyed properties work on every object, and `@@iterator`,
   `@@toPrimitive`, `@@toStringTag`, `@@hasInstance`, `@@species`
   (`ArraySpeciesCreate`, and `SpeciesConstructor` in

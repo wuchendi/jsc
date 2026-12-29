@@ -15,7 +15,7 @@ use super::value::{emit_is_number, emit_is_string};
 use super::{
     BlockType, FALSE_BITS, FnBuilder, Function, Helpers, Instruction, LeafSet, MemArg, NULL_BITS,
     QNAN_BITS, RAW_F64, RAW_I32, RAW_I64, ROOT_BASE, ROOT_JS, Sink, TRUE_BITS, ValType, abi,
-    finish_builder, helper_builder,
+    emit_str_data, finish_builder, helper_builder,
 };
 
 /// Emit each listed instruction in order: `wasm!(function; LocalGet(0), ..)`.
@@ -126,8 +126,8 @@ fn nan(f: &mut FnBuilder<'_>) {
 /// Set i32 local `data` to the tagged unit pointer of the string in i32 local
 /// `s`.
 fn set_data(f: &mut FnBuilder<'_>, s: u32, data: u32) {
+    emit_str_data(f, s);
     wasm!(f;
-        LocalGet(s), I32Const(abi::STR_DATA_OFFSET.cast_signed()), I32Add,
         LocalGet(s), I32Load8U(mem8(u64::from(abi::HEADER_FLAGS_OFFSET))),
         I32Const(i32::from(abi::STR_FLAG_TWO_BYTE)), I32And, I32Const(0), I32Ne,
         I32Or, LocalSet(data),

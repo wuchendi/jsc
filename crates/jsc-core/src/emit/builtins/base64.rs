@@ -358,19 +358,7 @@ fn load_string(function: &mut FnBuilder<'_>, string: u32, l: Locals) {
 
 /// Push code unit `l.index` of the input string.
 fn unit(function: &mut FnBuilder<'_>, l: Locals) {
-    let m16 = MemArg {
-        offset: u64::from(abi::STR_DATA_OFFSET),
-        align: 1,
-        memory_index: 0,
-    };
-    wasm!(function;
-        LocalGet(l.w),
-        If(BlockType::Result(ValType::I32)),
-        LocalGet(l.s), LocalGet(l.index), I32Const(1), I32Shl, I32Add, I32Load16U(m16),
-        Else,
-        LocalGet(l.s), LocalGet(l.index), I32Add, I32Load8U(m8(abi::STR_DATA_OFFSET)),
-        End,
-    );
+    emit_str_unit(function, l.s, l.index, l.w);
 }
 
 /// Append the byte `byte` pushes to the output (stored only when `l.dst`

@@ -6,7 +6,7 @@
 
 mod common;
 use common::{assert_bool, assert_number, assert_same_under_gc_stress as same_under_stress};
-use jsc_core::emit::CompileOptions;
+use jsc_core::emit::{CompileOptions, StackGuard};
 
 /// Fresh blocks reusing freed slots of the same class read as new: a reused
 /// object slot has no stale `props` (no keys), a reused array handle no stale
@@ -226,7 +226,7 @@ fn gc_stress_run_suite() {
     let options = |gc_stress| CompileOptions {
         print_completion: false,
         gc_stress,
-        no_stack_guard: false,
+        stack_guard: StackGuard::Runner,
         full_runtime: false,
     };
     let plain = common::compile_with(src, options(0)).expect("compiles");
@@ -674,4 +674,54 @@ fn regexp_program_survives_collection() {
                 .join(",")
         ),
     );
+}
+
+/// Strings that share an append buffer: each keeps its own contents when a
+/// common prefix is extended twice, across widths, and past the buffer's
+/// room, and every reader finds the data. `N` repeats of `x` start a buffer.
+const APPEND_BUFFERS: &str = "
+    const N = 300, base = 'x'.repeat(N - 1) + 'x';
+    let s = base;
+    s += '1';                       // moves to a buffer
+    const one = s + 'a', two = s + 'b', three = one + 'c';
+    const wide = one + '\\u4e2d', wider = wide + 'z' + '\\u{1F600}';
+    const out = [
+      s.length === N + 1 && s.endsWith('x1'),
+      one.slice(-3), two.slice(-3), three.slice(-3), wider.slice(N),
+      one === two, one === base + '1' + 'a', one < two, one.at(-1),
+      one.charCodeAt(N + 1), wide.codePointAt(N + 2), wider.codePointAt(N + 4),
+      ({ [one]: 1, [two]: 2 })[base + '1b'],
+      new Map([[one, 1]]).get(base + '1a'),
+      three.indexOf('1ac') === N, /1(.)c$/.exec(three)[1],
+      JSON.parse(JSON.stringify(three)) === three,
+      (three + three).length, three.toUpperCase().slice(-3),
+      encodeURIComponent(wide).slice(-10), [...wider].length,
+      wider.normalize('NFC') === wider, one.localeCompare(two),
+    ];
+    let digits = '1' + '0'.repeat(299);
+    digits += '0';
+    out.push(Number(digits), parseInt(digits), BigInt(digits) === 10n ** 300n,
+             JSON.parse('[' + digits + ']')[0]);
+    let long = '';
+    for (let i = 0; i < 5000; i++) { long += i % 10; if (i % 1000 === 0) out.push(long.length) }
+    let ok = true;
+    for (let i = 0; i < 5000; i++) if (long[i] !== String(i % 10)) ok = false;
+    out.push(ok);
+    console.log(out.join());";
+
+const APPEND_BUFFERS_OUTPUT: &str = "true,x1a,x1b,1ac,1a\u{4e2d}z\u{1F600},false,true,true,a,\
+    97,20013,128512,2,1,true,a,true,606,1AC,a%E4%B8%AD,305,true,-1,\
+    1e+300,1e+300,true,1e+300,1,1001,2001,3001,4001,true\n";
+
+#[test]
+fn append_buffers_share_no_contents() {
+    for stress in [0, 1, 7] {
+        let options = CompileOptions {
+            gc_stress: stress,
+            stack_guard: StackGuard::Runner,
+            ..CompileOptions::default()
+        };
+        let done = common::exec_with(APPEND_BUFFERS, options).expect("runs");
+        assert_eq!(done.stdout, APPEND_BUFFERS_OUTPUT, "gc_stress {stress}");
+    }
 }

@@ -1,4 +1,5 @@
 answer 42
 sync done
+RangeError
 then resolved
 awaited 42
