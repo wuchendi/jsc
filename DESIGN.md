@@ -5827,12 +5827,11 @@ Each item below is current behaviour of this tree.
 
 **Runtime**
 
-- Case-mapping tables are Unicode 17.0.0 (Rust std) and normalization tables
-  Unicode 18.0.0 (`icu_normalizer` 2.4.0), so behaviour can differ only on code
-  points new in 18.0.
-- The RegExp tables (case folding, the identifier rules, property escapes,
-  properties of strings) are the vendored UCD 17.0.0 / Emoji 17.0 files of
-  `tools/unicode-tables/data/` (§4.2).
+- Case-mapping tables (Rust std) and normalization tables (`icu_normalizer`
+  2.4.0) are Unicode 18.0.0. The RegExp tables (case folding, the identifier
+  rules, property escapes, properties of strings) are the vendored UCD 17.0.0 /
+  Emoji 17.0 files of `tools/unicode-tables/data/` (§4.2), so behaviour can
+  differ only on code points new in 18.0.
 - An `Error` whose `name` or `message` is a non-string object closing a cycle
   gets no `<ref *N>` marker.
 - The renderer's `Error` `name` / `message` lookup materializes a lazy
