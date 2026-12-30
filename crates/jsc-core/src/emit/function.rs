@@ -188,6 +188,7 @@ const UNSETTLED_EXIT_CODE: i32 = 13;
 /// `proc_exit(1)`, and otherwise print the completion value when asked. For
 /// an [`EntryKind::AsyncModule`] a rejection of the promise `main` returned is
 /// the uncaught exception.
+#[allow(clippy::too_many_lines)]
 pub(super) fn emit_start(
     strings: &StrOffsets,
     helpers: Helpers<'_>,

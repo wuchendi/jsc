@@ -127,8 +127,11 @@ pub fn lower_all(preloads: &[Program], entry: &Graph) -> anyhow::Result<IrProgra
                 &mut globals,
             );
             if evaluator.is_some() && entries.contains(&index) {
-                unit.body_function = true;
-                unit.awaits = awaits[index - entries.start];
+                unit.form = if awaits[index - entries.start] {
+                    BodyForm::AsyncFunction
+                } else {
+                    BodyForm::Function
+                };
             }
             unit
         })
@@ -240,7 +243,9 @@ impl Layout {
         }
         // A module on a cycle can run while a module the cycle waits for is
         // suspended.
-        let suspends = units.iter().any(|unit| unit.awaits);
+        let suspends = units
+            .iter()
+            .any(|unit| unit.form == BodyForm::AsyncFunction);
         for (index, unit) in units.iter().enumerate().skip(preloads) {
             for (name, target) in &unit.links.imports {
                 let guard = |module: usize| suspends || module >= unit.links.cycle_start;
@@ -323,7 +328,7 @@ impl Layout {
             self.cells = slot.saturating_add(1);
             slot
         };
-        let body = unit.body_function.then(|| BODY_BINDING.to_owned());
+        let body = (unit.form != BodyForm::Inline).then(|| BODY_BINDING.to_owned());
         let module_slots = analysis
             .module_names
             .iter()
@@ -429,11 +434,19 @@ struct Unit<'a> {
     preload: bool,
     /// See [`Shared::global_decls`].
     global_decls: bool,
-    /// Whether its statements are a function in the module cell of
-    /// [`BODY_BINDING`], rather than part of `main`.
-    body_function: bool,
-    /// Whether that function is async: it has a top-level `await`.
-    awaits: bool,
+    /// Where its statements go.
+    form: BodyForm,
+}
+
+/// Where the statements of a [`Unit`] go.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BodyForm {
+    /// Into `main`.
+    Inline,
+    /// Into a function in the module cell of [`BODY_BINDING`].
+    Function,
+    /// Into such a function that is async: it has a top-level `await`.
+    AsyncFunction,
 }
 
 impl<'a> Unit<'a> {
@@ -498,8 +511,7 @@ impl<'a> Unit<'a> {
             module,
             preload,
             global_decls,
-            body_function: false,
-            awaits: false,
+            form: BodyForm::Inline,
         }
     }
 }
@@ -608,7 +620,7 @@ fn lower_unit(
             }
         }
     }
-    if unit.body_function {
+    if unit.form != BodyForm::Inline {
         let value = ctx.lower_module_body(unit)?;
         let cell = place.module_slots.get(BODY_BINDING).copied();
         stmts.push(IrStmt::Decl {

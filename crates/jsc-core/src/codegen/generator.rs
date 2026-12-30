@@ -1400,6 +1400,7 @@ impl CfgBuilder {
     /// suspend is spilled to a frame cell. A lazily evaluated operand of
     /// `?:`/`&&`/`||`/`??` that contains a suspend becomes a CFG branch, so it
     /// only suspends when it runs.
+    #[allow(clippy::too_many_lines)]
     fn linearize(&mut self, node: IrNode) -> anyhow::Result<IrNode> {
         if !node_contains_yield(&node) {
             return Ok(node);

@@ -916,8 +916,7 @@ impl LowerCtx<'_> {
     /// Lift the body of the module `unit` to a function, async when it has a
     /// top-level `await`, and return the [`IrNode::FuncValue`] building it.
     pub(super) fn lower_module_body(&mut self, unit: &Unit<'_>) -> anyhow::Result<IrNode> {
-        let machine = unit
-            .awaits
+        let machine = (unit.form == BodyForm::AsyncFunction)
             .then_some((Machine::Async, swc_common::DUMMY_SP));
         let name = JsStr::default();
         self.lower_lifted(
