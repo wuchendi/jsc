@@ -20305,6 +20305,7 @@ language/expressions/call/spread-sngl-literal.js
 language/expressions/call/spread-sngl-obj-ident.js
 language/expressions/call/trailing-comma.js
 language/expressions/class/accessor-name-inst-computed-in.js
+language/expressions/class/accessor-name-inst-computed-yield-expr.js
 language/expressions/class/accessor-name-inst/computed-err-unresolvable.js
 language/expressions/class/accessor-name-inst/computed.js
 language/expressions/class/accessor-name-inst/literal-numeric-binary.js
@@ -20325,6 +20326,7 @@ language/expressions/class/accessor-name-inst/literal-string-line-continuation.j
 language/expressions/class/accessor-name-inst/literal-string-single-quote.js
 language/expressions/class/accessor-name-inst/literal-string-unicode-escape.js
 language/expressions/class/accessor-name-static-computed-in.js
+language/expressions/class/accessor-name-static-computed-yield-expr.js
 language/expressions/class/accessor-name-static/computed-err-unresolvable.js
 language/expressions/class/accessor-name-static/computed.js
 language/expressions/class/accessor-name-static/literal-numeric-binary.js
@@ -20627,6 +20629,7 @@ language/expressions/class/cpn-class-expr-accessors-computed-property-name-from-
 language/expressions/class/cpn-class-expr-accessors-computed-property-name-from-null.js
 language/expressions/class/cpn-class-expr-accessors-computed-property-name-from-numeric-literal.js
 language/expressions/class/cpn-class-expr-accessors-computed-property-name-from-string-literal.js
+language/expressions/class/cpn-class-expr-accessors-computed-property-name-from-yield-expression.js
 language/expressions/class/cpn-class-expr-computed-property-name-from-additive-expression-add.js
 language/expressions/class/cpn-class-expr-computed-property-name-from-additive-expression-subtract.js
 language/expressions/class/cpn-class-expr-computed-property-name-from-arrow-function-expression.js
@@ -20657,6 +20660,7 @@ language/expressions/class/cpn-class-expr-computed-property-name-from-multiplica
 language/expressions/class/cpn-class-expr-computed-property-name-from-null.js
 language/expressions/class/cpn-class-expr-computed-property-name-from-numeric-literal.js
 language/expressions/class/cpn-class-expr-computed-property-name-from-string-literal.js
+language/expressions/class/cpn-class-expr-computed-property-name-from-yield-expression.js
 language/expressions/class/cpn-class-expr-fields-computed-property-name-from-additive-expression-add.js
 language/expressions/class/cpn-class-expr-fields-computed-property-name-from-additive-expression-subtract.js
 language/expressions/class/cpn-class-expr-fields-computed-property-name-from-arrow-function-expression.js
@@ -20687,6 +20691,7 @@ language/expressions/class/cpn-class-expr-fields-computed-property-name-from-mul
 language/expressions/class/cpn-class-expr-fields-computed-property-name-from-null.js
 language/expressions/class/cpn-class-expr-fields-computed-property-name-from-numeric-literal.js
 language/expressions/class/cpn-class-expr-fields-computed-property-name-from-string-literal.js
+language/expressions/class/cpn-class-expr-fields-computed-property-name-from-yield-expression.js
 language/expressions/class/cpn-class-expr-fields-methods-computed-property-name-from-additive-expression-add.js
 language/expressions/class/cpn-class-expr-fields-methods-computed-property-name-from-additive-expression-subtract.js
 language/expressions/class/cpn-class-expr-fields-methods-computed-property-name-from-arrow-function-expression.js
@@ -20717,6 +20722,7 @@ language/expressions/class/cpn-class-expr-fields-methods-computed-property-name-
 language/expressions/class/cpn-class-expr-fields-methods-computed-property-name-from-null.js
 language/expressions/class/cpn-class-expr-fields-methods-computed-property-name-from-numeric-literal.js
 language/expressions/class/cpn-class-expr-fields-methods-computed-property-name-from-string-literal.js
+language/expressions/class/cpn-class-expr-fields-methods-computed-property-name-from-yield-expression.js
 language/expressions/class/dstr/async-gen-meth-ary-init-iter-close.js
 language/expressions/class/dstr/async-gen-meth-ary-init-iter-get-err-array-prototype.js
 language/expressions/class/dstr/async-gen-meth-ary-init-iter-get-err.js
@@ -28831,6 +28837,7 @@ language/module-code/privatename-not-valid-earlyerr-module-6.js
 language/module-code/privatename-not-valid-earlyerr-module-7.js
 language/module-code/privatename-not-valid-earlyerr-module-8.js
 language/module-code/privatename-valid-no-earlyerr.js
+language/module-code/top-level-await/async-module-does-not-block-sibling-modules.js
 language/module-code/top-level-await/await-awaits-thenable-not-callable.js
 language/module-code/top-level-await/await-awaits-thenables-that-throw.js
 language/module-code/top-level-await/await-awaits-thenables.js
@@ -29066,6 +29073,8 @@ language/module-code/top-level-await/syntax/while-await-expr-obj-literal.js
 language/module-code/top-level-await/syntax/while-await-expr-regexp.js
 language/module-code/top-level-await/syntax/while-await-expr-template-literal.js
 language/module-code/top-level-await/syntax/while-await-expr-this.js
+language/module-code/top-level-await/top-level-ticks-2.js
+language/module-code/top-level-await/top-level-ticks.js
 language/module-code/top-level-await/void-await-expr.js
 language/module-code/top-level-await/while-dynamic-evaluation.js
 language/punctuators/S7.7_A1.js
@@ -29638,6 +29647,7 @@ language/statements/break/S12.8_A9_T1.js
 language/statements/break/S12.8_A9_T2.js
 language/statements/break/line-terminators.js
 language/statements/break/static-init-without-label.js
+language/statements/class/accessor-name-inst-computed-yield-expr.js
 language/statements/class/accessor-name-inst/computed-err-unresolvable.js
 language/statements/class/accessor-name-inst/computed.js
 language/statements/class/accessor-name-inst/literal-numeric-binary.js
@@ -29657,6 +29667,7 @@ language/statements/class/accessor-name-inst/literal-string-hex-escape.js
 language/statements/class/accessor-name-inst/literal-string-line-continuation.js
 language/statements/class/accessor-name-inst/literal-string-single-quote.js
 language/statements/class/accessor-name-inst/literal-string-unicode-escape.js
+language/statements/class/accessor-name-static-computed-yield-expr.js
 language/statements/class/accessor-name-static/computed-err-unresolvable.js
 language/statements/class/accessor-name-static/computed.js
 language/statements/class/accessor-name-static/literal-numeric-binary.js
@@ -29963,6 +29974,7 @@ language/statements/class/cpn-class-decl-accessors-computed-property-name-from-m
 language/statements/class/cpn-class-decl-accessors-computed-property-name-from-null.js
 language/statements/class/cpn-class-decl-accessors-computed-property-name-from-numeric-literal.js
 language/statements/class/cpn-class-decl-accessors-computed-property-name-from-string-literal.js
+language/statements/class/cpn-class-decl-accessors-computed-property-name-from-yield-expression.js
 language/statements/class/cpn-class-decl-computed-property-name-from-additive-expression-add.js
 language/statements/class/cpn-class-decl-computed-property-name-from-additive-expression-subtract.js
 language/statements/class/cpn-class-decl-computed-property-name-from-arrow-function-expression.js
@@ -29993,6 +30005,7 @@ language/statements/class/cpn-class-decl-computed-property-name-from-multiplicat
 language/statements/class/cpn-class-decl-computed-property-name-from-null.js
 language/statements/class/cpn-class-decl-computed-property-name-from-numeric-literal.js
 language/statements/class/cpn-class-decl-computed-property-name-from-string-literal.js
+language/statements/class/cpn-class-decl-computed-property-name-from-yield-expression.js
 language/statements/class/cpn-class-decl-fields-computed-property-name-from-additive-expression-add.js
 language/statements/class/cpn-class-decl-fields-computed-property-name-from-additive-expression-subtract.js
 language/statements/class/cpn-class-decl-fields-computed-property-name-from-arrow-function-expression.js
@@ -30023,6 +30036,7 @@ language/statements/class/cpn-class-decl-fields-computed-property-name-from-mult
 language/statements/class/cpn-class-decl-fields-computed-property-name-from-null.js
 language/statements/class/cpn-class-decl-fields-computed-property-name-from-numeric-literal.js
 language/statements/class/cpn-class-decl-fields-computed-property-name-from-string-literal.js
+language/statements/class/cpn-class-decl-fields-computed-property-name-from-yield-expression.js
 language/statements/class/cpn-class-decl-fields-methods-computed-property-name-from-additive-expression-add.js
 language/statements/class/cpn-class-decl-fields-methods-computed-property-name-from-additive-expression-subtract.js
 language/statements/class/cpn-class-decl-fields-methods-computed-property-name-from-arrow-function-expression.js
@@ -30053,6 +30067,7 @@ language/statements/class/cpn-class-decl-fields-methods-computed-property-name-f
 language/statements/class/cpn-class-decl-fields-methods-computed-property-name-from-null.js
 language/statements/class/cpn-class-decl-fields-methods-computed-property-name-from-numeric-literal.js
 language/statements/class/cpn-class-decl-fields-methods-computed-property-name-from-string-literal.js
+language/statements/class/cpn-class-decl-fields-methods-computed-property-name-from-yield-expression.js
 language/statements/class/definition/accessors.js
 language/statements/class/definition/basics.js
 language/statements/class/definition/class-method-returns-promise.js
