@@ -230,3 +230,38 @@ describe('wasi polyfill', () => {
     }
   })
 })
+
+describe('modules', () => {
+  it('links the sources in `files`', async () => {
+    const done = await run(
+      "import { n, bump } from './lib/counter.js'; bump(); console.log(n)",
+      {
+        filename: '/src/main.ts',
+        files: {
+          '/src/lib/counter.ts':
+            'export let n: number = 1; export function bump(): void { n++ }',
+        },
+      },
+    )
+    expect(done.stderr).toBe('')
+    expect(done.stdout).toBe('2\n')
+  })
+
+  it('names the file of an error', async () => {
+    await expect(
+      compile("import { b } from './a.js'", {
+        files: { '/a.js': 'let a = ;' },
+      }),
+    ).rejects.toThrow('/a.js:1:9')
+    await expect(
+      compile("import { b } from './a.js'", { files: { '/a.js': '' } }),
+    ).rejects.toThrow("does not provide an export named 'b'")
+  })
+
+  it('takes the goal from `module`', async () => {
+    const goal = async (module?: boolean) =>
+      (await run('console.log(typeof this)', { module })).stdout
+    expect(await goal()).toBe('object\n')
+    expect(await goal(true)).toBe('undefined\n')
+  })
+})

@@ -851,6 +851,11 @@ pub(crate) const PROXY_BLOCK_SIZE: u32 = 48;
 /// callable at creation.
 pub(crate) const PROXY_CLASS_CALLABLE: u8 = 1;
 
+/// [`TYPE_PROXY`] class byte (offset [`HEADER_CLASS_OFFSET`]): a module
+/// namespace exotic object (DESIGN.md §7.11), whose `target` is its table of
+/// binding cells and whose `handler` is the array of its keys.
+pub(crate) const PROXY_CLASS_NAMESPACE: u8 = 2;
+
 // A proxy keeps a function's call fields where `call_indirect` reads them.
 const _: () = assert!(FUNC_INDEX_OFFSET == 16 && FUNC_ENV_OFFSET == 24);
 const _: () = assert!(PROXY_HANDLER_OFFSET + 8 == PROXY_BLOCK_SIZE);

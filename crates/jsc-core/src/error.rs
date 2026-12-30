@@ -50,25 +50,6 @@ impl CompileError {
     }
 }
 
-impl CompileError {
-    /// Render this error as a rustc/swc-style diagnostic block pointing at the
-    /// offending source, given the original `src` string and a `label` (the file
-    /// path, or `<eval>` for `-e` input). Returns `None` when the error carries no
-    /// span (nothing to point at) — the caller falls back to the bare message.
-    ///
-    /// The span's [`BytePos`](swc_common::BytePos) is translated into a byte
-    /// offset into `src`: swc's first single-file source starts at `BytePos(1)`,
-    /// so the source start is subtracted before indexing.
-    pub fn render(&self, src: &str, label: &str) -> Option<String> {
-        let span = self.span?;
-        // swc's first single-file source begins at BytePos(1); shift to a 0-based
-        // byte offset into `src`. Guard against underflow defensively.
-        let lo = (span.lo.0.saturating_sub(1)) as usize;
-        let hi = (span.hi.0.saturating_sub(1)) as usize;
-        Some(render(src, label, &self.msg, lo, hi))
-    }
-}
-
 impl fmt::Display for CompileError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // Message only for now; span-aware rendering lives at the CLI boundary.
@@ -219,21 +200,6 @@ mod tests {
             block.contains("\n 2 | const c = 2; c = 3\n"),
             "got: {block}"
         );
-    }
-
-    #[test]
-    fn render_method_translates_bytepos_base() {
-        // A CompileError span uses swc BytePos (first source at BytePos(1)); the
-        // renderer subtracts the base so the caret lands on the right column.
-        let src = "const c = 1; c = 2";
-        // BytePos of the second `c`: 0-based offset 13 + base 1 = 14.
-        let span = Span::new(BytePos(14), BytePos(15));
-        let err = CompileError::spanned(span, "cannot assign to constant binding: c");
-        let block = err.render(src, "<eval>").expect("spanned error renders");
-        assert!(block.contains("--> <eval>:1:14"), "got: {block}");
-        assert!(block.contains('^'), "got: {block}");
-        // A span-less error has nothing to point at.
-        assert!(CompileError::msg("boom").render(src, "<eval>").is_none());
     }
 
     #[test]

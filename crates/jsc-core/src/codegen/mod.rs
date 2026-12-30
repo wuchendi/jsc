@@ -12,13 +12,14 @@
 
 use std::cell::{Cell, RefCell};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::anyhow;
 
 use swc_common::Spanned;
 
 use crate::error::CompileError;
+use crate::modules::Graph;
 
 use swc_ecma_ast::{
     ArrayLit, ArrayPat, ArrowExpr, ArrowFunctionBody, AssignExpr, AssignOp, AssignTarget,
@@ -30,6 +31,7 @@ use swc_ecma_ast::{
 };
 
 use globals::GlobalFacts;
+use link::{Links, Target};
 
 use crate::ir::{
     ArrayHofOp, BinOp, CalleeError, ConvertOp, DateOp, DisposeLookup, ErrorKind, FnInfo, FnKind,
@@ -54,22 +56,12 @@ pub(super) fn prefixed_name(prefix: &str, name: &JsStr) -> JsStr {
         .collect()
 }
 
-/// The error of [`lower_all`]: which program it is in, and what it is.
-#[derive(Debug)]
-pub struct LowerError {
-    /// The index of the program: a preload script's, or the number of preload
-    /// scripts for the entry.
-    pub program: usize,
-    /// The error.
-    pub error: anyhow::Error,
-}
-
 /// Lower a parsed [`Program`] into an [`IrProgram`].
 ///
 /// The program is lowered as a sequence of statements: `let`/`const`
 /// declarations and expression statements. Both [`Program::Script`] and
-/// [`Program::Module`] bodies are supported (import and re-export
-/// declarations are rejected as not supported yet).
+/// [`Program::Module`] bodies are supported; one that imports needs its
+/// [`Graph`] ([`lower_all`]).
 ///
 /// # Errors
 ///
@@ -77,37 +69,42 @@ pub struct LowerError {
 /// subset, references an undeclared variable, or uses an expression construct
 /// outside the supported numeric subset.
 pub fn lower(program: &Program) -> anyhow::Result<IrProgram> {
-    lower_all(&[], program).map_err(|e| e.error)
+    lower_all(&[], &Graph::single(program.clone()))
 }
 
-/// [`lower`] `entry` run after the scripts `preloads`, in order and in the
-/// same realm (design/modules.md §2.5): their top-level `var`s and functions
-/// are global-object properties, and `entry` sees their lexical bindings.
+/// [`lower`] the program of `entry`, run after the modules it imports and the
+/// scripts `preloads`, in order and in the same realm (design/modules.md
+/// §2.5): the scripts' top-level `var`s and functions are global-object
+/// properties, and later programs see their lexical bindings.
 ///
 /// # Errors
 ///
-/// As [`lower`], for the first failing program.
-pub fn lower_all(preloads: &[Program], entry: &Program) -> Result<IrProgram, LowerError> {
-    let programs = || preloads.iter().chain(std::iter::once(entry));
-    let bodies: Vec<Vec<Stmt>> = programs().map(module::statements).collect();
-    for (index, (program, body)) in programs().zip(&bodies).enumerate() {
-        let checked = early::check(program, body).and_then(|()| match program {
-            Program::Module(module) => module::reject_unsupported(module),
-            Program::Script(_) => Ok(()),
-        });
-        checked.map_err(|error| LowerError {
-            program: index,
-            error,
-        })?;
+/// As [`lower`], for the first failing program, or a link error.
+pub fn lower_all(preloads: &[Program], entry: &Graph) -> anyhow::Result<IrProgram> {
+    let modules = &entry.modules;
+    let programs = || preloads.iter().chain(modules.iter().map(|m| &m.program));
+    let mut bodies: Vec<Vec<Stmt>> = programs().map(module::statements).collect();
+    for (program, body) in programs().zip(&bodies) {
+        early::check(program, body)?;
     }
+    for module in modules {
+        if let Program::Module(program) = &module.program {
+            module::reject_unsupported(program, &module.requests)?;
+        }
+    }
+    let mut links: Vec<Links> = Vec::new();
+    links.resize_with(preloads.len(), Links::default);
+    links.extend(link::link(modules, &mut bodies[preloads.len()..])?);
 
     let mut globals = GlobalFacts::scan(programs());
     let units: Vec<Unit<'_>> = programs()
         .zip(&bodies)
+        .zip(&links)
         .enumerate()
-        .map(|(index, (program, body))| {
+        .map(|(index, ((program, body), links))| {
             Unit::new(
                 body,
+                links,
                 program.is_module(),
                 index < preloads.len(),
                 &mut globals,
@@ -144,25 +141,250 @@ pub fn lower_all(preloads: &[Program], entry: &Program) -> Result<IrProgram, Low
             0
         });
 
+    let layout = Layout::new(&units, preloads.len())?;
     let mut ir = IrProgram {
         locals: 0,
         stmts: Vec::new(),
         functions: Vec::new(),
-        module_cells: 0,
+        module_cells: layout.cells,
         arity: u32::try_from(max_arity).unwrap_or(u32::MAX),
     };
+    let mut lifted = Vec::new();
     let mut earlier = HashMap::new();
-    for (program, unit) in units.iter().enumerate() {
-        lower_unit(unit, max_arity, &globals, &mut earlier, &mut ir)
-            .map_err(|error| LowerError { program, error })?;
+    for (index, unit) in units.iter().enumerate() {
+        if index == preloads.len() {
+            layout.instantiate(&units, &mut ir);
+        }
+        let place = &layout.places[index];
+        lower_unit(
+            unit,
+            place,
+            max_arity,
+            &globals,
+            &mut earlier,
+            &mut ir,
+            &mut lifted,
+        )?;
     }
+    // The functions lifted out of every unit follow the declarations.
+    ir.functions.append(&mut lifted);
     Ok(ir)
+}
+
+/// Where the top-level bindings of every unit live, fixed before any of them
+/// is lowered: a module may refer to one that comes after it.
+struct Layout {
+    places: Vec<Place>,
+    /// The module cells taken by bindings and namespace objects.
+    cells: u32,
+    /// The number of functions declared at the top level of all units.
+    functions: u32,
+}
+
+/// The part of a [`Layout`] about one unit.
+struct Place {
+    analysis: CaptureAnalysis,
+    /// See [`Shared::module_slots`].
+    module_slots: HashMap<String, u32>,
+    /// See [`Shared::funcs`].
+    funcs: HashMap<String, FnSig>,
+    /// The module cell of its namespace object, when one exists.
+    namespace: Option<u32>,
+    /// See [`Shared::imports`].
+    imports: HashMap<String, ImportCell>,
+    /// The number of functions declared at the top level of all units.
+    declared: u32,
+}
+
+impl Layout {
+    /// The layout of `units`, the first `preloads` of which are scripts.
+    fn new(units: &[Unit<'_>], preloads: usize) -> anyhow::Result<Self> {
+        let mut layout = Self {
+            places: Vec::with_capacity(units.len()),
+            cells: 0,
+            functions: 0,
+        };
+        for unit in units {
+            let place = layout.place(unit)?;
+            layout.places.push(place);
+        }
+        for place in &mut layout.places {
+            place.declared = layout.functions;
+        }
+        for (index, unit) in units.iter().enumerate().skip(preloads) {
+            for (name, target) in &unit.links.imports {
+                let guard = |module: usize| module >= unit.links.cycle_start;
+                let import = match target {
+                    Target::Namespace(module) => {
+                        let slot = layout.places[preloads + module].namespace;
+                        slot.map(|slot| ImportCell { slot, guard: false })
+                    }
+                    Target::Binding {
+                        module,
+                        name: binding,
+                    } => {
+                        let exporter = &layout.places[preloads + module];
+                        if let Some(sig) = exporter.funcs.get(binding).copied() {
+                            let sig = FnSig {
+                                imported: true,
+                                ..sig
+                            };
+                            layout.places[index].funcs.insert(name.clone(), sig);
+                            continue;
+                        }
+                        let var = units[preloads + module]
+                            .top_vars
+                            .iter()
+                            .any(|(var, _)| var == binding);
+                        let slot = exporter.module_slots.get(binding);
+                        slot.map(|&slot| ImportCell {
+                            slot,
+                            guard: !var && guard(*module),
+                        })
+                    }
+                };
+                if let Some(import) = import {
+                    layout.places[index].imports.insert(name.clone(), import);
+                }
+            }
+        }
+        Ok(layout)
+    }
+
+    /// Lay out `unit` after what is laid out so far.
+    fn place(&mut self, unit: &Unit<'_>) -> anyhow::Result<Place> {
+        // Capture analysis: which bindings are boxed into cells, and which
+        // top-level bindings are referenced from top-level functions (module
+        // bindings). Runs before any body is lowered so a captured binding's
+        // declaration knows to allocate its cell up front.
+        let analysis = analyze_captures(
+            &unit.top_stmts,
+            &unit.fn_decls,
+            if unit.global_decls {
+                &[]
+            } else {
+                &unit.top_vars
+            },
+            unit.preload,
+            &unit.links.shared,
+        );
+
+        // Register every hoisted top-level function declaration for the
+        // direct-call fast path. A declaration referencing top-level bindings
+        // reaches them through module cells, so it needs no closure
+        // environment. Index 0 is `main`, so they are numbered from 1 upward.
+        let mut funcs: HashMap<String, FnSig> = HashMap::new();
+        for fn_decl in &unit.fn_decls {
+            let name = fn_decl.ident.sym.as_ref().to_string();
+            self.functions += 1;
+            let sig = FnSig {
+                index: self.functions,
+                imported: false,
+            };
+            if funcs.insert(name.clone(), sig).is_some() {
+                return Err(CompileError::spanned(
+                    fn_decl.ident.span,
+                    format!("duplicate function declaration: {name}"),
+                )
+                .into());
+            }
+        }
+        let mut cell = || {
+            let slot = self.cells;
+            self.cells = slot.saturating_add(1);
+            slot
+        };
+        let module_slots = analysis
+            .module_names
+            .iter()
+            .map(|name| (name.clone(), cell()))
+            .collect();
+        Ok(Place {
+            analysis,
+            module_slots,
+            funcs,
+            namespace: unit.links.namespace.as_ref().map(|_| cell()),
+            imports: HashMap::new(),
+            declared: 0,
+        })
+    }
+
+    /// The pointer of the cell of `target`, among the modules `places`.
+    fn cell(places: &[Place], target: &Target) -> IrNode {
+        let slot = match target {
+            Target::Namespace(module) => places[*module].namespace,
+            Target::Binding { module, name } => {
+                if let Some(sig) = places[*module].funcs.get(name) {
+                    return IrNode::CellNew(Box::new(IrNode::DeclFunc(sig.index - 1)));
+                }
+                places[*module].module_slots.get(name).copied()
+            }
+        };
+        slot.map_or(IrNode::Undefined, IrNode::ModuleCell)
+    }
+
+    /// What `InitializeEnvironment` does before any module of `units` runs:
+    /// the `var`s that live in module cells hold `undefined`, and the
+    /// namespace objects exist.
+    fn instantiate(&self, units: &[Unit<'_>], ir: &mut IrProgram) {
+        let mut set = |slot: u32, value: IrNode| {
+            ir.stmts.push(IrStmt::Decl {
+                local: ir.locals,
+                init: IrNode::CellSet {
+                    cell: Box::new(IrNode::ModuleCell(slot)),
+                    value: Box::new(value),
+                },
+            });
+            ir.locals += 1;
+        };
+        for (unit, place) in units.iter().zip(&self.places).filter(|(u, _)| u.module) {
+            for (name, _) in &unit.top_vars {
+                if let Some(&slot) = place.module_slots.get(name) {
+                    set(slot, IrNode::Undefined);
+                }
+            }
+        }
+        let modules = &self.places[units.iter().filter(|u| u.preload).count()..];
+        for (unit, place) in units.iter().zip(&self.places) {
+            let (Some(exports), Some(slot)) = (&unit.links.namespace, place.namespace) else {
+                continue;
+            };
+            let entries = exports
+                .iter()
+                .map(|(name, target)| (name.clone(), Self::cell(modules, target)));
+            set(slot, namespace_object(entries));
+        }
+    }
+}
+
+/// The namespace object of the exports `entries`, each a name and the pointer
+/// of its binding's cell.
+fn namespace_object(entries: impl Iterator<Item = (JsStr, IrNode)>) -> IrNode {
+    let (names, cells): (Vec<_>, Vec<_>) = entries.unzip();
+    IrNode::Namespace {
+        keys: Box::new(IrNode::Array(
+            names.iter().cloned().map(IrNode::Str).collect(),
+        )),
+        table: Box::new(IrNode::Object {
+            entries: names
+                .into_iter()
+                .zip(cells)
+                .map(|(name, cell)| (PropKey::Static(name), cell))
+                .collect(),
+            proto: None,
+            class: crate::abi::CLASS_ORDINARY,
+            // Its `@@toStringTag`.
+            reserve: 1,
+        }),
+    }
 }
 
 /// One program's top-level code: a preload script, or the entry.
 struct Unit<'a> {
     /// The statements it evaluates.
     body: &'a [Stmt],
+    /// What it shares with the other modules.
+    links: &'a Links,
     /// Its top-level function declarations.
     fn_decls: Vec<&'a FnDecl>,
     /// Its other statements.
@@ -178,7 +400,13 @@ struct Unit<'a> {
 }
 
 impl<'a> Unit<'a> {
-    fn new(body: &'a [Stmt], module: bool, preload: bool, globals: &mut GlobalFacts) -> Self {
+    fn new(
+        body: &'a [Stmt],
+        links: &'a Links,
+        module: bool,
+        preload: bool,
+        globals: &mut GlobalFacts,
+    ) -> Self {
         // Collect EVERY top-level function declaration and the non-function
         // statements, so capture analysis can see the whole program before
         // deciding which of `main`'s bindings the declarations reference.
@@ -226,6 +454,7 @@ impl<'a> Unit<'a> {
         }
         Self {
             body,
+            links,
             fn_decls,
             top_stmts,
             top_vars,
@@ -236,17 +465,20 @@ impl<'a> Unit<'a> {
     }
 }
 
-/// Lower `unit` with the program-wide arity `max_arity` and facts `globals`,
-/// appending its statements, functions and module cells to `ir`. `earlier`
-/// holds the lexical top-level bindings of the preload scripts lowered so
-/// far; `unit` adds its own when it is one.
+/// Lower `unit`, laid out at `place`, with the program-wide arity `max_arity`
+/// and facts `globals`, appending its statements, declared functions and
+/// module cells to `ir` and its other functions to `lifted`. `earlier` holds
+/// the lexical top-level bindings of the preload scripts lowered so far;
+/// `unit` adds its own when it is one.
 #[allow(clippy::too_many_lines)]
 fn lower_unit(
     unit: &Unit<'_>,
+    place: &Place,
     max_arity: usize,
     globals: &GlobalFacts,
     earlier: &mut HashMap<String, (u32, bool)>,
     ir: &mut IrProgram,
+    lifted: &mut Vec<IrFunction>,
 ) -> anyhow::Result<()> {
     let Unit {
         body,
@@ -258,50 +490,6 @@ fn lower_unit(
     } = unit;
     let (body, global_decls) = (*body, *global_decls);
 
-    // Capture analysis: which bindings are boxed into cells, and which
-    // top-level bindings are referenced from top-level functions (module
-    // bindings). Runs before any body is lowered so a captured binding's
-    // declaration knows to allocate its cell up front.
-    let analysis = analyze_captures(
-        top_stmts,
-        fn_decls,
-        if global_decls { &[] } else { top_vars },
-        unit.preload,
-    );
-
-    // Register every hoisted top-level function declaration for the
-    // direct-call fast path. A declaration referencing top-level bindings
-    // reaches them through module cells, so it needs no closure environment.
-    let mut funcs: HashMap<String, FnSig> = HashMap::new();
-    // Index 0 is `main`, so user functions are numbered from 1 upward.
-    let mut next_index = u32::try_from(ir.functions.len()).unwrap_or(u32::MAX - 1) + 1;
-    for fn_decl in fn_decls {
-        let name = fn_decl.ident.sym.as_ref().to_string();
-        if funcs
-            .insert(name.clone(), FnSig { index: next_index })
-            .is_some()
-        {
-            return Err(CompileError::spanned(
-                fn_decl.ident.span,
-                format!("duplicate function declaration: {name}"),
-            )
-            .into());
-        }
-        next_index += 1;
-    }
-
-    // Shared lowering state: the resolved declaration signatures, the uniform
-    // arity, and the accumulator that lifted arrow functions append themselves
-    // to. `arrow_base` is the wasm index of the first lifted arrow (right after
-    // the declarations), so an arrow at accumulator position `p` gets funcref
-    // table index `arrow_base - 1 + p`. The module bindings' cells follow the
-    // cells of the programs before this one.
-    let module_slots: HashMap<String, u32> = analysis
-        .module_names
-        .iter()
-        .zip(ir.module_cells..)
-        .map(|(name, slot)| (name.clone(), slot))
-        .collect();
     if unit.preload {
         for (name, span) in top_level_names(unit) {
             if earlier.contains_key(&name) {
@@ -313,19 +501,27 @@ fn lower_unit(
             }
         }
     }
-    let site_base = ir
-        .module_cells
-        .saturating_add(u32::try_from(analysis.module_names.len()).unwrap_or(u32::MAX));
+    // Shared lowering state: the resolved declaration signatures, the uniform
+    // arity, and the accumulator that lifted arrow functions append themselves
+    // to. `arrow_base` is the wasm index of the first one lifted out of this
+    // unit (after every declaration and the arrows of the units before it), so
+    // an arrow at accumulator position `p` gets funcref table index
+    // `arrow_base - 1 + p`.
+    let funcs = &place.funcs;
+    let site_base = ir.module_cells;
     let shared = Shared {
-        funcs: &funcs,
+        funcs,
         arrows: RefCell::new(Vec::new()),
-        arrow_base: next_index,
+        arrow_base: u32::try_from(lifted.len())
+            .unwrap_or(u32::MAX)
+            .saturating_add(place.declared + 1),
         max_arity,
-        captured: analysis.captured,
+        captured: &place.analysis.captured,
         classes: RefCell::new(HashMap::new()),
         hidden_ids: Cell::new(0),
-        module_slots,
-        module_mutable: analysis.module_mutable,
+        module_slots: &place.module_slots,
+        module_mutable: &place.analysis.module_mutable,
+        imports: &place.imports,
         earlier,
         site_base,
         site_cells: Cell::new(0),
@@ -373,11 +569,14 @@ fn lower_unit(
             }
         }
     } else {
-        // The hoisted `var`s bind `undefined` before any statement.
+        // The hoisted `var`s bind `undefined` before any statement
+        // ([`Layout::instantiate`] did that for a module's shared ones).
         for (name, id) in top_vars {
             let local = ctx.declare(name, true, *id);
             ctx.frame().var_ids.insert(*id);
-            ctx.push_binding(local, IrNode::Undefined, stmts);
+            if !unit.module || ctx.module_slot_for_local(local).is_none() {
+                ctx.push_binding(local, IrNode::Undefined, stmts);
+            }
         }
     }
     if unit.module {
@@ -400,10 +599,7 @@ fn lower_unit(
     // The caching sites' cells follow the module bindings' cells.
     ir.module_cells = site_base.saturating_add(shared.site_cells.get());
 
-    // Lifted arrow functions follow the declarations in the functions vector, so
-    // their positions match the funcref table indices handed out at their use
-    // sites.
-    ir.functions.extend(shared.arrows.take());
+    lifted.extend(shared.arrows.take());
 
     if unit.preload {
         let bindings: Vec<_> = shared
@@ -449,7 +645,7 @@ struct Shared<'a> {
     /// The binding ids (see [`binding_id`]) of every binding captured by a
     /// nested function, computed by [`analyze_captures`]. A declared binding
     /// whose id is in this set is boxed into a heap cell.
-    captured: std::collections::HashSet<u32>,
+    captured: &'a HashSet<u32>,
     /// Classes lowered so far, keyed by name: a pure optimisation. A class
     /// records its instance shape here as it is lowered; a later `new A(args)`
     /// reads the shape back to pre-size the fresh instance (a rebound name only
@@ -463,9 +659,11 @@ struct Shared<'a> {
     /// [`CaptureAnalysis::module_names`]). A `main` declaration of one of these
     /// names in its outermost scope stores into the module cell; a top-level
     /// function body reaches it through [`IrNode::ModuleCell`].
-    module_slots: HashMap<String, u32>,
+    module_slots: &'a HashMap<String, u32>,
     /// Mutability of each module binding (see [`CaptureAnalysis::module_mutable`]).
-    module_mutable: HashMap<String, bool>,
+    module_mutable: &'a HashMap<String, bool>,
+    /// The bindings imported from other modules, by local name.
+    imports: &'a HashMap<String, ImportCell>,
     /// The lexical top-level bindings of the preload scripts before this
     /// program: each name's module-cell slot and mutability.
     earlier: &'a HashMap<String, (u32, bool)>,
@@ -514,7 +712,7 @@ struct CaptureResolver {
     /// a declared name to its [`binding_id`].
     frames: Vec<Vec<HashMap<String, u32>>>,
     /// Binding ids referenced across a function boundary.
-    captured: std::collections::HashSet<u32>,
+    captured: HashSet<u32>,
     /// Whether a top-level function declaration's body is being analyzed (rather
     /// than `main`'s own statements). A reference reaching the `main` frame while
     /// this is set records a module binding.
@@ -530,14 +728,14 @@ struct CaptureResolver {
     top_bindings: HashMap<String, bool>,
     /// The ids of function-scoped var bindings (parameters, `var`s, function
     /// declarations), mirroring [`Frame::var_ids`].
-    var_ids: std::collections::HashSet<u32>,
+    var_ids: HashSet<u32>,
 }
 
 /// The result of [`analyze_captures`]: which bindings are boxed into cells, and
 /// which top-level bindings live in module cells.
 struct CaptureAnalysis {
     /// Binding ids captured by a nested function (boxed into cells).
-    captured: std::collections::HashSet<u32>,
+    captured: HashSet<u32>,
     /// Names of `main`'s outermost-scope bindings referenced from a top-level
     /// function declaration, in first-reference order. Each is stored in a
     /// module cell (slot = position here) so the hoisted declaration — and
@@ -559,9 +757,20 @@ enum AnalyzeBody<'a> {
 }
 
 /// The resolved signature of a top-level function declaration.
+#[derive(Clone, Copy)]
 struct FnSig {
     /// The callee's wasm function index (`>= 1`; `0` is `main`).
     index: u32,
+    /// Whether it belongs to another module.
+    imported: bool,
+}
+
+/// Where a binding imported from another module lives.
+struct ImportCell {
+    /// Its module cell.
+    slot: u32,
+    /// Whether it may still be in its TDZ when it is read.
+    guard: bool,
 }
 
 /// The body shape of a function/arrow being lowered: an ordinary statement
@@ -634,7 +843,7 @@ struct Frame {
     /// parameter, so a local survives across a `yield` (a `call_indirect` return).
     env_backed: bool,
     /// Local indices that hold a boxed cell pointer rather than a plain value.
-    cells: std::collections::HashSet<u32>,
+    cells: HashSet<u32>,
     /// This function's environment layout: env slot → captured binding id.
     env: Vec<u32>,
     /// Captured binding id → env slot (the inverse of `env`).
@@ -693,7 +902,7 @@ struct Frame {
     /// The ids of this function's var-scoped bindings (parameters, `var`s and
     /// function declarations): a `var` redeclaring one reuses it rather than
     /// declaring a fresh binding (DESIGN.md §7.4).
-    var_ids: std::collections::HashSet<u32>,
+    var_ids: HashSet<u32>,
     /// The parameter names and ids of this function when its list has
     /// parameter expressions, else empty (see [`LowerCtx::bind_vars`]).
     params: Vec<(String, u32)>,
@@ -705,10 +914,10 @@ struct Frame {
     /// The ids of the block-scoped bindings declared ahead of their
     /// declaration (see [`LowerCtx::predeclare_lexical`]) that are still in
     /// their TDZ.
-    lexical_tdz: std::collections::HashSet<u32>,
+    lexical_tdz: HashSet<u32>,
     /// The ids in `lexical_tdz` a closure has referenced while still in their
     /// TDZ: their cell must exist, holding the hole, before the declaration.
-    lexical_early: std::collections::HashSet<u32>,
+    lexical_early: HashSet<u32>,
 }
 
 /// The in-progress parameter binding of a [`Frame`].
@@ -717,7 +926,7 @@ struct ParamBinding {
     /// cell then holds the TDZ hole until its binding initializes it.
     tdz: bool,
     /// The parameter ids not yet initialized.
-    pending: std::collections::HashSet<u32>,
+    pending: HashSet<u32>,
 }
 
 /// A derived constructor's `super(..)` bookkeeping (see [`Frame::ctor`]).
@@ -891,6 +1100,7 @@ mod expr;
 mod function;
 mod generator;
 mod globals;
+mod link;
 mod module;
 mod op;
 mod scope;

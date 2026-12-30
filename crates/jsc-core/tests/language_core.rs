@@ -2,7 +2,7 @@
 #![allow(clippy::expect_used)]
 
 mod common;
-use common::{assert_bool, assert_string, eval_text, fails};
+use common::{assert_bool, assert_output, assert_string, eval_text, fails};
 
 /// Assert `src`'s completion value is a number within `1e-9` of `expected`.
 fn assert_number(src: &str, expected: f64) {
@@ -1021,4 +1021,24 @@ fn cover_parenthesized_definition_is_anonymous() {
     assert_string("let s = Symbol('d'); ({ [s]: (class {}) })[s].name", "[d]");
     // A sequence is not an anonymous definition.
     assert_string("let q = (0, function () {}); q.name", "");
+}
+
+/// Every form of assignment to a constant evaluates its operands, then throws;
+/// a short-circuited one does nothing, and one in its TDZ is a `ReferenceError`.
+#[test]
+fn assigning_a_constant_throws() {
+    assert_output(
+        "const log = []; const t = (f) => { try { log.push(f()) } catch (e) { log.push(String(e)) } };
+         const c = 1; let n = 0;
+         for (const f of [
+           () => (c = ++n), () => (c += ++n), () => (c **= ++n), () => c++, () => --c, () => (c &&= ++n),
+           () => ([c] = [++n]), () => ({ c } = { c: ++n }), () => { for (c of [++n]); }, () => { for (c in { a: 1 }); },
+         ]) t(f);
+         console.log(n, c, log.length, ...new Set(log));
+         log.length = 0; t(() => (c ||= ++n)); t(() => (c ??= ++n)); t(() => { d = 1 }); const d = 0;
+         console.log(n, ...log);
+         { const local = 1; try { local = 2 } catch (e) { console.log(e instanceof TypeError, local) } }",
+        "7 1 10 TypeError: Assignment to constant variable.\n\
+         7 1 1 ReferenceError: Cannot access 'd' before initialization\ntrue 1\n",
+    );
 }

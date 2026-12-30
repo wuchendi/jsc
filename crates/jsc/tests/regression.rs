@@ -256,20 +256,14 @@ fn core_language_regression() {
     assert_eq!(jsc(&["-p", "typeof 42"]), "number");
     assert_eq!(jsc(&["-p", "typeof (x=>x)"]), "function");
     assert_eq!(jsc(&["-p", "null === null"]), "true");
-    // const reassignment is a compile error: exit 2, names the constant.
+    // const reassignment throws.
     let output = Command::new(env!("CARGO_BIN_EXE_jsc"))
         .args(["-e", "const x = 1; x = 2; x"])
         .output()
         .expect("failed to spawn jsc binary");
-    assert!(
-        output.status.code() == Some(2),
-        "reassigning a const must make jsc exit 2"
-    );
+    assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("constant"),
-        "stderr should explain the const violation, got: {stderr}"
-    );
+    assert!(stderr.contains("Assignment to constant"), "got: {stderr}");
 }
 
 /// A `yield`/`await` nested inside an expression shape runs with JS semantics

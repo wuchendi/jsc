@@ -73,8 +73,7 @@ pub const DONE_PRINT: &str = "doneprintHandle.js";
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SkipReason {
     /// Unsupported flag (`CanBlockIs*`, or `async` together with `raw`, which
-    /// leaves no place to prepend `doneprintHandle.js`), or `resolution` for a
-    /// test that must fail to link (imports are not supported yet).
+    /// leaves no place to prepend `doneprintHandle.js`).
     Flag(String),
     /// Sloppy-mode-only test.
     NoStrict,
@@ -115,13 +114,6 @@ pub fn classify(
     if raw && is_async {
         return Err(SkipReason::Flag("async".to_owned()));
     }
-    if meta
-        .negative
-        .as_ref()
-        .is_some_and(|n| n.phase == "resolution")
-    {
-        return Err(SkipReason::Flag("resolution".to_owned()));
-    }
     if !raw && has("noStrict") {
         return Err(SkipReason::NoStrict);
     }
@@ -151,7 +143,6 @@ pub fn classify(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::frontmatter::Negative;
 
     fn meta(flags: &[&str], features: &[&str], includes: &[&str]) -> Meta {
         let v = |s: &[&str]| s.iter().map(|x| (*x).to_owned()).collect();
@@ -174,15 +165,6 @@ mod tests {
         for f in ["CanBlockIsFalse", "CanBlockIsTrue"] {
             assert_eq!(run(&meta(&[f], &[], &[])), Err(SkipReason::Flag(f.into())));
         }
-        let mut m = meta(&[], &[], &[]);
-        m.negative = Some(Negative {
-            phase: "resolution".into(),
-            kind: "SyntaxError".into(),
-        });
-        assert_eq!(
-            run(&m).map_err(|r| r.label()),
-            Err("flag:resolution".into())
-        );
         assert_eq!(
             run(&meta(&["noStrict"], &[], &[])),
             Err(SkipReason::NoStrict)

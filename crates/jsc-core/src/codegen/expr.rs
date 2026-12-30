@@ -1951,15 +1951,6 @@ impl LowerCtx<'_> {
     ) -> anyhow::Result<IrNode> {
         let name = ident.sym.as_ref();
         let resolved = self.resolve_target(name, ident.span())?;
-        // Reassigning a `const` binding is rejected. Attach the target
-        // identifier's span so the diagnostic renderer can point at it.
-        if !resolved.mutable {
-            return Err(CompileError::spanned(
-                ident.span(),
-                format!("cannot assign to constant binding: {name}"),
-            )
-            .into());
-        }
         let rhs = if named {
             self.lower_named_expr(right, &JsStr::from(name))?
         } else {
@@ -1967,17 +1958,17 @@ impl LowerCtx<'_> {
         };
         let read = Self::read_of(resolved.kind.clone());
         Ok(match op {
-            AssignKind::Plain => Self::write_of(resolved.kind, rhs),
-            AssignKind::Binary(op) => Self::write_of(
-                resolved.kind,
+            AssignKind::Plain => Self::write_to(resolved, rhs),
+            AssignKind::Binary(op) => Self::write_to(
+                resolved,
                 IrNode::Binary {
                     op,
                     lhs: Box::new(read),
                     rhs: Box::new(rhs),
                 },
             ),
-            AssignKind::Pow => Self::write_of(
-                resolved.kind,
+            AssignKind::Pow => Self::write_to(
+                resolved,
                 IrNode::Binary {
                     op: BinOp::Exp,
                     lhs: Box::new(read),
@@ -1987,7 +1978,7 @@ impl LowerCtx<'_> {
             AssignKind::Logical(op) => IrNode::Logical {
                 op,
                 lhs: Box::new(read),
-                rhs: Box::new(Self::write_of(resolved.kind, rhs)),
+                rhs: Box::new(Self::write_to(resolved, rhs)),
             },
         })
     }
@@ -2128,25 +2119,17 @@ impl LowerCtx<'_> {
         };
         let name = ident.sym.as_ref();
         let resolved = self.resolve_target(name, ident.span())?;
-        // `++`/`--` on a `const` binding is a reassignment, and is rejected.
-        if !resolved.mutable {
-            return Err(CompileError::spanned(
-                ident.span(),
-                format!("cannot assign to constant binding: {name}"),
-            )
-            .into());
-        }
         let inc = matches!(update.op, UpdateOp::PlusPlus);
         match resolved.kind {
-            AccessKind::Plain(local) => Ok(IrNode::IncDec {
+            AccessKind::Plain(local) if resolved.mutable => Ok(IrNode::IncDec {
                 local,
                 inc,
                 prefix: update.prefix,
             }),
-            // A captured cell or a global: `x = NumericStep(ToNumeric(x))`
+            // A captured cell, a global or a constant: `x = NumericStep(ToNumeric(x))`
             // (prefix yields new); postfix yields the old value as the
             // reverse step of the new one (exact for numbers and `BigInts`).
-            kind @ (AccessKind::Cell(_) | AccessKind::Global(_)) => {
+            kind => {
                 let new_value = IrNode::NumericStep {
                     arg: Box::new(IrNode::ConvertCall {
                         op: ConvertOp::ToNumeric,
@@ -2155,7 +2138,13 @@ impl LowerCtx<'_> {
                     }),
                     inc,
                 };
-                let store = Self::write_of(kind, new_value);
+                let store = Self::write_to(
+                    Resolved {
+                        kind,
+                        mutable: resolved.mutable,
+                    },
+                    new_value,
+                );
                 if update.prefix {
                     Ok(store)
                 } else {

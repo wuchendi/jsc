@@ -1743,24 +1743,16 @@ impl LowerCtx<'_> {
         }
     }
 
-    /// Resolve `ident` as an assignable (declared, non-`const`) binding.
+    /// Resolve `ident` as the target of an assignment.
     fn assignable_binding(&mut self, ident: &Ident) -> anyhow::Result<AssignRef> {
-        let name = ident.sym.as_ref();
-        let resolved = self.resolve_target(name, ident.span())?;
-        if !resolved.mutable {
-            return Err(CompileError::spanned(
-                ident.span(),
-                format!("cannot assign to constant binding: {name}"),
-            )
-            .into());
-        }
-        Ok(AssignRef::Binding(resolved.kind))
+        let resolved = self.resolve_target(ident.sym.as_ref(), ident.span())?;
+        Ok(AssignRef::Binding(resolved))
     }
 
     /// The store of `value` into a prepared assignment reference.
     fn write_assign_ref(target: AssignRef, value: IrNode) -> IrNode {
         match target {
-            AssignRef::Binding(kind) => Self::write_of(kind, value),
+            AssignRef::Binding(resolved) => Self::write_to(resolved, value),
             AssignRef::Member { obj, key } => IrNode::IndexSet {
                 obj: Box::new(IrNode::Local(obj)),
                 index: Box::new(key),
@@ -2544,8 +2536,8 @@ fn leading_coercible_check(obj: &ObjectPat) -> bool {
 /// (avoiding a precision-losing `as f64` cast).
 /// The evaluated reference of a simple destructuring-assignment target.
 enum AssignRef {
-    /// An assignable binding.
-    Binding(AccessKind),
+    /// A binding.
+    Binding(Resolved),
     /// A member `obj[key]`: the object stashed in a local, the key either a
     /// static string or a stashed local.
     Member { obj: u32, key: IrNode },

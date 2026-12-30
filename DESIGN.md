@@ -86,7 +86,9 @@ JS source ──▶ swc AST ──▶ IR ──────────▶ wasm 
    `CompileError` (§8), as does an early error only visible in the source
    text that swc lets through (§8). `Dialect::Ts` programs then run through
    swc's `resolver` and TypeScript `strip` pass, so codegen only sees plain
-   ECMAScript.
+   ECMAScript. `frontend::Sources` holds the files of one compilation in one
+   `SourceMap`, so every span locates its file. **modules** (`modules.rs`)
+   then loads what a module imports into a `Graph` (§7.11).
 2. **codegen** (`codegen/`) — runs a whole-program scan for the global facts
    (§6.4), then walks the AST and builds an `IrProgram`: the `main` entry
    (top-level statements), the lifted user functions with their `name` /
@@ -126,11 +128,13 @@ jsc/
 │   │   │   ├── abi_drift_tests.rs # pins abi.rs layouts to this document
 │   │   │   ├── error.rs           # CompileError (message + optional span) + caret renderer
 │   │   │   ├── frontend.rs        # swc parse wrapper
+│   │   │   ├── modules.rs         # module graph: specifier resolution, loading, order
 │   │   │   ├── ir.rs              # IrProgram / IrFunction / IrNode / IrStmt
 │   │   │   ├── codegen/           # AST -> IR
 │   │   │   │   ├── mod.rs             # driver, shared lowering state, module cells
 │   │   │   │   ├── globals.rs         # whole-program global facts (sealed, intrinsics-sealed)
 │   │   │   │   ├── expr.rs  stmt.rs   # expression / statement lowering
+│   │   │   │   ├── link.rs            # imports and exports: ResolveExport, namespaces
 │   │   │   │   ├── op.rs              # operator, Math and builtin-name mapping
 │   │   │   │   ├── function.rs        # function / arrow / method / class lifting
 │   │   │   │   ├── capture.rs         # capture analysis
@@ -204,7 +208,9 @@ four functions the module imports and nothing else), calls `_start`, and
 returns `{ stdout, stderr, exitCode, completion? }`. An uncaught exception or
 unhandled rejection is the `Uncaught …` text on `stderr` with `exitCode` 1;
 `run` rejects on a compile error or a guest trap. The package knows no heap
-layout. The wasm artifact is gitignored;
+layout. `filename`, `files` (a map of absolute paths to sources) and `module`
+in the options give the source a path, the modules it can import and its goal
+(§7.11). The wasm artifact is gitignored;
 `scripts/ensure-wasm.sh` rebuilds it (via `scripts/build-wasm.sh` →
 `wasm-pack build crates/jsc-wasm --target web`) when missing or stale.
 
@@ -682,7 +688,7 @@ are not in the object family; their flags reuse `CONSTRUCTOR` (`8`) and
 | `17` `TYPE_WEAKREF` | `WeakRef` | prefix, `weak_next: u32 @16`, pad, `target: i64 @24` (weak; `undefined` once collected) | 32 | `object` |
 | `18` `TYPE_FINREG` | `FinalizationRegistry` | prefix, `weak_next: u32 @16`, `cells: u32 @20` → weak `TYPE_ELEMS` of `(target, held, token)` triples, `cleanup: i64 @24`, `flags: u32 @32` (`1` `FINREG_FLAG_JOB_QUEUED`), `job_next: u32 @36` (the `$__fin_jobs` link) | 40 | `object` |
 | `19` `TYPE_RAW` | internal raw buffer | header, `len: u32 @4`, `len` bytes from `@8`, no references (the grown intern table, `Math.sumPrecise` accumulator, an `ArrayBuffer`'s bytes) | 8 + `len` | — |
-| `20` `TYPE_PROXY` | Proxy exotic object (phase 5b, §6.11) | header (flags `8` `CONSTRUCTOR`, `32` `SELF_ALLOC`; byte 3 `1` `PROXY_CLASS_CALLABLE`), `props: u32 @4` (private entries only), `proto: i64 @8` (always `null`), `func_idx: u32 @16` (the `ProxyCall` slot when callable), reserved `u32 @20`, `env: i64 @24` (itself when callable), `target: i64 @32`, `handler: i64 @40` (both `null` once revoked) | 48 | `function` when callable, else `object` |
+| `20` `TYPE_PROXY` | Proxy exotic object (phase 5b, §6.11) | header (flags `8` `CONSTRUCTOR`, `32` `SELF_ALLOC`; byte 3 `1` `PROXY_CLASS_CALLABLE`, `2` `PROXY_CLASS_NAMESPACE`: a module namespace object, §7.11), `props: u32 @4` (private entries only), `proto: i64 @8` (always `null`), `func_idx: u32 @16` (the `ProxyCall` slot when callable), reserved `u32 @20`, `env: i64 @24` (itself when callable), `target: i64 @32`, `handler: i64 @40` (both `null` once revoked) | 48 | `function` when callable, else `object` |
 | `14` `TYPE_SYMBOL` | Symbol primitive | header (flags: `4` `SYMBOL_FLAG_REGISTERED`, `8` `SYMBOL_FLAG_PRIVATE` (a private name, §7.6, phase 5a); bits `1`/`2` always clear), reserved `u32 @4` = 0, `description: i64 @8` (string or `undefined`) | 16 | `symbol` |
 | `21` `TYPE_BIGINT` | BigInt primitive (§6.10) | header (flags: `1` `BIGINT_FLAG_NEG`), `len: u32 @4` (limb count), `u32` limbs × `len` @8, little-endian, canonical | `8 + 4·len`, rounded | `bigint` |
 | `24` `TYPE_ARRAYBUFFER` | `ArrayBuffer` (`abi::AB_*`) | prefix, `data: u32 @16` → the `TYPE_RAW` byte block (`0` when detached or when no byte was ever needed), `byte_length: u32 @20` (`0` when detached), `max_byte_length: u32 @24` (equals `byte_length` for a fixed-length buffer, `0` when detached), reserved `u32 @28` | 32 | `object` |
@@ -3932,8 +3938,10 @@ listed is rejected at compile time with a spanned diagnostic (§8) or noted in
   declaration of the list) reads the cell TDZ-checked, the cell then being
   created holding `HOLE` on entry. `main`'s outermost scope uses module cells
   instead, and `switch` case clauses keep in-order binding.
-- **`const`.** Rebinding a `const` (by `=`, compound assignment, `++`/`--`) is a
-  compile-time error; mutating the referenced object/array is allowed.
+- **Constants.** Assigning to a `const`, `using`, imported or named function
+  expression binding (by `=`, a compound or destructuring assignment,
+  `++`/`--` or a loop head) evaluates the value and then throws `TypeError:
+  Assignment to constant variable.` (`LowerCtx::write_to`).
 - **Closures.** Capture analysis marks every binding referenced from an inner
   function. Captured bindings are promoted to heap **cells** (`TYPE_CELL`);
   uncaptured bindings stay plain wasm locals. A capturing function value
@@ -3945,7 +3953,7 @@ listed is rejected at compile time with a spanned diagnostic (§8) or noted in
   `SyntaxError` (`codegen/early.rs`).
 - **Module cells.** A top-level binding that is referenced from inside a
   function is stored in a **module cell**: a cell whose pointer lives in a
-  dedicated `i64` global (index `30 + slot`), allocated in `main`'s prologue
+  dedicated `i64` global (index `52 + slot`), allocated in `main`'s prologue
   before any user code runs. Top-level functions reach it through the global, so
   they stay hoisted and directly callable from anywhere. The cell holds the TDZ
   `HOLE` until the declaration executes; reading or writing it earlier throws
@@ -4846,8 +4854,8 @@ rest, each a spanned `SyntaxError`:
 
 A `using` binding resolves like a `const` (an immutable binding in
 `lexical_bindings`, declared on scope entry in its TDZ, `NamedEvaluation` of
-an anonymous function initializer), so a write to it is the existing
-compile error for a constant binding (Q3).
+an anonymous function initializer), so a write to it throws as for any
+constant (§7.1).
 
 #### 7.10.2 Lowering
 
@@ -5213,15 +5221,51 @@ it, §13: about 8 rows, e.g. `using-for-statement.js`,
 
 ### 7.11 Modules (phase 5d)
 
-Design: design/modules.md. Stage M0 is implemented: the module goal for a
-single module. `import` declarations, re-exports (`export … from`,
-`export * from`) and `import.meta` are spanned "not supported yet" errors, and
-`import()` is unsupported.
+Design: design/modules.md. Stages M0 (the module goal) and M1 (the static
+graph, linking and namespace objects) are implemented. `import.meta` and
+import attributes are spanned "not supported yet" errors, `import()` is
+unsupported, and a top-level `await` drains the microtask queue in place (§6.7).
 
 - **Goal** (`frontend::Goal`). `Detect` parses as a Script; if that fails on an
   import / export declaration or `import.meta`, or the source is a valid
   module with a top-level `await`, `for await` or `await using`, it parses as a
   Module. The CLI maps extensions and flags to a goal (§9).
+- **Graph** (`modules.rs`). `Graph::load` reads and parses every module the
+  entry reaches through import and re-export declarations, through a `Loader`
+  (the file system in the CLI, `MapLoader` over the `files` option in
+  `@cdlab/jsc`); one canonical path is one module. A specifier is a relative or
+  absolute path, else an error. It names the file itself; else, in a TypeScript
+  referrer, the `.ts` / `.mts` / `.cts` file its `.js` / `.mjs` / `.cjs` name
+  stands for; else the only one of the path with `.ts`, `.mts`, `.js`, `.mjs`
+  or `.json` added and its `index.ts` / `index.js` (several are an error).
+  Modules are ordered by the depth-first post-order `Evaluate` runs them in.
+- **Linking** (`codegen/link.rs`). `ResolveExport` maps each import to the
+  exporter's binding or to a namespace object; a missing, ambiguous or circular
+  name is a `SyntaxError` compile error at the specifier. A read of `ns.x`, `ns`
+  being a namespace import nothing in the module shadows, is replaced by a
+  hidden identifier for the binding itself, as is the callee of `ns.f()` when
+  `f` is a function without `this`; so a program that uses its namespaces only
+  this way creates no namespace object.
+- **Lowering** (`codegen::lower_all`). The static graph has no top-level
+  concurrency to observe, so the module bodies are lowered one after the other
+  into `main`, in evaluation order: there is no evaluator at run time, and an
+  exception ends the program as in a script. `Layout` fixes, before any body is
+  lowered, the index of every top-level function and the module cell (§7.1) of
+  every binding another module refers to; an importer reads the exporter's cell
+  (a live binding), or calls its function declaration directly. The read is
+  TDZ-checked unless the exporter completes before anything of the importer
+  runs, i.e. comes before the first module of the importer's cycle. Before the
+  first module body, the `var` cells are set to `undefined` and the namespace
+  objects are created.
+- **Namespace objects** (`emit/props/namespace.rs`) are `TYPE_PROXY` blocks
+  (§6.11) of class `PROXY_CLASS_NAMESPACE`: the property helpers already hand a
+  proxy to the `__proxy_*` helpers, whose first arm answers for a namespace.
+  The `target` slot holds a sealed null-prototype table of export name → cell
+  (and `@@toStringTag`), the `handler` slot the array of its keys, the names in
+  code unit order. A value is read through its cell; an uninitialized one
+  throws the `ReferenceError`. The arms, `__ns_new` and `__ns_value` exist only
+  in a program with an `IrNode::Namespace` (`ProxyGate::Namespaces`). It renders
+  as `[Module: null prototype] { a: 1, b: <uninitialized> }`.
 - **Body** (`codegen/module.rs`). Module code lowers into `main` like a
   script's, with these differences: top-level `this` is `undefined` and does
   not open the global object; `var`s and functions are never global-object
@@ -5237,9 +5281,9 @@ single module. `import` declarations, re-exports (`export … from`,
   with a lone surrogate, an import bound to `eval` / `arguments`, and an
   `export { … }` followed by a token on the same line without `;`.
 - **Preload scripts** (`codegen::lower_all`). Scripts evaluated before the
-  entry in the same realm. Each program is a unit of `main`: its own function
-  table, module-cell range and capture analysis over shared locals, arity `K`
-  and `GlobalFacts`. A preload's `var`s and functions are always global-object
+  modules in the same realm. Each program, script or module, is a unit of
+  `main`: its own function table, module-cell range and capture analysis over
+  shared locals, arity `K` and `GlobalFacts`. A preload's `var`s and functions are always global-object
   properties, and its top-level `let` / `const` / `class` bindings are module
   cells the later programs resolve before the global object.
 
@@ -5252,15 +5296,16 @@ are `jsc_core::error::CompileError { span: Option<Span>, msg }`. The CLI renders
 a spanned error as a rustc-style caret block:
 
 ```text
-error: cannot assign to constant binding: c
-  --> <eval>:1:14
+error: private name #x is not defined
+  --> <eval>:1:16
    |
- 1 | const c = 1; c = 2
-   |              ^
+ 1 | const o = 1; o.#x
+   |                ^^
 ```
 
-The label is `<eval>` for `-e`/`-p` input and the file path otherwise
-(`jsc-wasm` uses `<source>`). Columns count characters; a multi-column span
+The label is `<eval>` for `-e`/`-p` input, the file path as given for FILE and
+relative to the working directory for an imported module (`jsc-wasm` uses the
+paths of its options, and `<source>` without a `filename`). Columns count characters; a multi-column span
 underlines its full width. Rendering never panics: span offsets are clamped to
 the source and snapped outward to character boundaries (a span starting inside
 a multi-byte character points at that character), and a CRLF line is printed
@@ -5268,7 +5313,7 @@ without its `\r`. A span-less error prints its bare message. Because
 `CompileError` implements `std::error::Error`, it travels through `anyhow` and
 is recovered with `downcast_ref`.
 
-Representative messages: `cannot assign to constant binding: c`,
+Representative messages:
 `Invalid regular expression: /a{2,1}/: numbers out of order in {} quantifier`,
 `with statements are not supported`,
 `async generator functions are unsupported`, `Invalid left-hand side in
@@ -5374,8 +5419,7 @@ Errors are printed to stderr.
   after the host `print` prelude, as async tests use it); only the includes
   that compile are usable, and it prints their list.
 - **Eligibility** (`filter.rs`). A test is skipped when it has a
-  `CanBlockIsFalse` or `CanBlockIsTrue` flag or a `resolution`-phase
-  negative (imports are not supported yet, §7.11), is `noStrict`-only, uses a feature listed in
+  `CanBlockIsFalse` or `CanBlockIsTrue` flag, is `noStrict`-only, uses a feature listed in
   `tests/test262/unsupported-features.txt` (exact names or `prefix*`), or needs a
   harness include that is not usable (`async` tests implicitly need
   `doneprintHandle.js`). A test flagged both `raw` and `async` is skipped as
@@ -5897,7 +5941,7 @@ steps.
   `Function` / sloppy ones stay open, §13).
 - ES modules: `import`/`export` across files, bundled at compile time into one
   module.
-- ES modules: see design/modules.md (stage M0 done, §7.11; M1-M4 open).
+- ES modules: see design/modules.md (stages M0 and M1 done, §7.11; M2-M4 open).
 - `RegExp` (phase 5b, done: design/regexp.md, §6.2, §7.9); `BigInt`
   (phase 5b, done: §6.10).
 - Binary data: `ArrayBuffer`, typed arrays (incl. `Float16Array` and the

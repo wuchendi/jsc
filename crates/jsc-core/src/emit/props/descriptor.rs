@@ -33,7 +33,7 @@ pub(in crate::emit) const DESC_HAS_SET: i32 = 0x2000;
 /// Every presence bit.
 const DESC_FIELDS: i32 = 0x3F00;
 /// The `W`/`E`/`C` presence bits sit this far above their value bits.
-const DESC_HAS_SHIFT: i32 = 8;
+pub(in crate::emit) const DESC_HAS_SHIFT: i32 = 8;
 /// The complete data descriptor `CreateDataProperty` defines:
 /// `{value, writable: true, enumerable: true, configurable: true}`.
 pub(in crate::emit) const DESC_DATA_DEFAULT: i32 = DESC_HAS_WRITABLE

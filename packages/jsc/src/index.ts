@@ -20,6 +20,16 @@ import { createWasi, Exit } from './wasi.js'
 export interface CompileOptions {
   /** Have the module render its completion value after the final drain. */
   printCompletion?: boolean
+  /**
+   * The absolute POSIX path of the source (default `/main.js`): imports are
+   * relative to it, and its extension selects the language like the CLI's
+   * (`.ts` / `.mts` / `.cts` are TypeScript, `.mjs` / `.mts` modules).
+   */
+  filename?: string
+  /** Whether the source is a module; by default its syntax and extension tell. */
+  module?: boolean
+  /** The sources it can import, by absolute POSIX path. */
+  files?: Record<string, string>
 }
 
 /** What a finished program produced. */
@@ -59,7 +69,7 @@ function ensureInit(): Promise<void> {
 }
 
 /**
- * Compile JavaScript `src` to the emitted WebAssembly module bytes.
+ * Compile `src` and the modules it imports to the emitted WebAssembly module bytes.
  *
  * Throws a JS `Error` on a compile failure; when the underlying diagnostic
  * carries a source span, the message is the compiler's caret block.
@@ -69,7 +79,10 @@ export async function compile(
   options?: CompileOptions,
 ): Promise<Uint8Array> {
   await ensureInit()
-  return wasmCompile(src, options)
+  return wasmCompile(src, {
+    ...options,
+    files: Object.entries(options?.files ?? {}).flat(),
+  })
 }
 
 /**

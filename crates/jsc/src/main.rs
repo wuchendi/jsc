@@ -12,7 +12,7 @@
 //! A source is a Script unless its extension is `.mjs` / `.mts` or it uses
 //! module syntax (`.cjs` / `.cts` are always Scripts); `--module` and
 //! `--script` force the goal. `--preload FILE` evaluates scripts first, in the
-//! same realm.
+//! same realm. A module's imports are relative or absolute paths.
 //!
 //! FILE sources ending in `.ts`, `.mts` or `.cts` are compiled as TypeScript
 //! (types are stripped); `.tsx` is rejected; every other FILE and all `-e` /
@@ -25,12 +25,13 @@
 //! on a trap or I/O failure, `2` compile error.
 
 use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use jsc_core::emit::{CompileOptions, StackGuard};
-use jsc_core::error::CompileError;
-use jsc_core::frontend::{Dialect, Goal, Program};
+use jsc_core::frontend::{Dialect, Goal, Program, Sources};
+use jsc_core::modules::{Graph, Loader};
 use jsc_core::run::Sinks;
 
 /// Compile JavaScript/TypeScript to WebAssembly and run it, node-style.
@@ -218,23 +219,40 @@ impl Source {
         })
     }
 
-    fn parse(&self) -> Result<Program, Failure> {
-        jsc_core::frontend::parse(&self.text, self.dialect, self.goal).map_err(|err| self.fail(err))
+    fn parse(&self, sources: &mut Sources) -> anyhow::Result<Program> {
+        sources.parse(&self.label, &self.text, self.dialect, self.goal)
+    }
+}
+
+/// Modules read from the file system.
+struct FsLoader {
+    cwd: PathBuf,
+}
+
+impl Loader for FsLoader {
+    fn read(&self, path: &Path) -> Result<String, String> {
+        std::fs::read_to_string(path).map_err(|err| err.to_string())
     }
 
-    /// The compile failure `err` in this source: a spanned [`CompileError`] is
-    /// replaced by its rendered caret block, a span-less one keeps its message.
-    fn fail(&self, err: anyhow::Error) -> Failure {
-        let rendered = err
-            .downcast_ref::<CompileError>()
-            .and_then(|ce| ce.render(&self.text, &self.label));
-        Failure::Compile(rendered.map_or(err, anyhow::Error::msg))
+    fn is_file(&self, path: &Path) -> bool {
+        path.is_file()
+    }
+
+    fn canonical(&self, path: &Path) -> PathBuf {
+        path.canonicalize().unwrap_or_else(|_| path.to_owned())
+    }
+
+    fn label(&self, path: &Path) -> String {
+        path.strip_prefix(&self.cwd)
+            .unwrap_or(path)
+            .display()
+            .to_string()
     }
 }
 
 /// The extension of `path`, if any.
 fn extension(path: &str) -> Option<&str> {
-    std::path::Path::new(path).extension()?.to_str()
+    Path::new(path).extension()?.to_str()
 }
 
 /// Pick the source dialect from FILE's extension: `.ts` / `.mts` / `.cts` are
@@ -249,7 +267,8 @@ fn file_dialect(path: &str) -> Result<Dialect, Failure> {
     }
 }
 
-/// Parse, lower and emit `entry` after the scripts in the files `preloads`.
+/// Parse, link, lower and emit `entry` with the modules it imports after the
+/// scripts in the files `preloads`.
 fn compile(
     entry: &Source,
     preloads: &[String],
@@ -259,17 +278,26 @@ fn compile(
         .iter()
         .map(|path| Source::file(path, Goal::Script))
         .collect::<Result<_, _>>()?;
-    let scripts: Vec<Program> = preloads
-        .iter()
-        .map(Source::parse)
-        .collect::<Result<_, _>>()?;
-    let program = entry.parse()?;
-    if options.print_completion && program.is_module() {
-        return Err(Failure::Compile(anyhow::anyhow!(
+    let cwd = std::env::current_dir()
+        .and_then(|cwd| cwd.canonicalize())
+        .map_err(|err| Failure::Runtime(anyhow::anyhow!("no working directory: {err}")))?;
+    // Imports of inline source are relative to the working directory.
+    let path = cwd.join(&entry.label);
+    let mut sources = Sources::default();
+    let mut lower = || {
+        let scripts: Vec<Program> = preloads
+            .iter()
+            .map(|preload| preload.parse(&mut sources))
+            .collect::<Result<_, _>>()?;
+        let program = entry.parse(&mut sources)?;
+        anyhow::ensure!(
+            !(options.print_completion && program.is_module()),
             "--print needs a script: a module has no completion value"
-        )));
-    }
-    let ir = jsc_core::codegen::lower_all(&scripts, &program)
-        .map_err(|err| preloads.get(err.program).unwrap_or(entry).fail(err.error))?;
+        );
+        let graph = Graph::load(&mut sources, program, &path, &FsLoader { cwd: cwd.clone() })?;
+        jsc_core::codegen::lower_all(&scripts, &graph)
+    };
+    let ir = lower();
+    let ir = ir.map_err(|err| Failure::Compile(anyhow::Error::msg(sources.render(&err))))?;
     Ok(jsc_core::emit::emit(&ir, options))
 }

@@ -12,8 +12,9 @@ use super::{
     FD_WRITE_IMPORT, FnBuilder, HEAP_BITS, Helpers, INVALID_DATE, LeafSet, OUT_BUF_GLOBAL,
     OUT_CAP_GLOBAL, OUT_LEN_GLOBAL, OWN_KEYS, PATH_BUF_GLOBAL, PATH_CAP_GLOBAL, PROC_EXIT_IMPORT,
     QNAN_BITS, RAW_I32, RAW_I64, REFS_BUF_GLOBAL, REFS_CAP_GLOBAL, REFS_LEN_GLOBAL, ROOT_BASE,
-    ROOT_JS, Sink, StrOffsets, abi, declare_scratch, emit_date_field, emit_str_two_byte,
-    emit_str_unit, emit_surrogate_pair_at, finish_builder, helper_builder, static_key, unicode,
+    ROOT_JS, Sink, StrOffsets, TDZ_HOLE_BITS, abi, declare_scratch, emit_date_field,
+    emit_is_namespace, emit_str_two_byte, emit_str_unit, emit_surrogate_pair_at, finish_builder,
+    helper_builder, static_key, unicode,
 };
 use crate::ir::DateOp;
 
@@ -89,6 +90,10 @@ const OPEN_ARRAY: &str = "[ ";
 const OPEN_OBJECT: &str = "{ ";
 const OPEN_TRAILING: &str = " { ";
 const CLOSE_OBJECT: &str = " }";
+/// What a module namespace object renders before its exports.
+pub(super) const OPEN_NAMESPACE: &str = "[Module: null prototype] ";
+/// An export still in its TDZ.
+pub(super) const UNINITIALIZED: &str = "<uninitialized>";
 
 /// The static strings the renderer writes or looks properties up by.
 pub(super) const STRINGS: [&str; 62] = [
@@ -610,16 +615,19 @@ const REVOKED_PROXY: &str = "<Revoked Proxy>";
 /// A cycle target's `<ref *N> ` prefix is inserted at the container's start
 /// offset once its children have been rendered. A proxy renders as its
 /// target (unwrapped through proxy chains, no trap runs); a revoked one as
-/// `<Revoked Proxy>`.
+/// `<Revoked Proxy>`; a module namespace as its table, whose values are
+/// cells, after [`OPEN_NAMESPACE`].
+#[allow(clippy::too_many_lines)]
 fn emit_render_heap(strings: &StrOffsets, helpers: Helpers<'_>, leaves: &LeafSet) -> Function {
     let mut f = helper_builder(
         leaves,
         &[ROOT_BASE, RAW_I32],
         &[
-            RAW_I32, RAW_I32, RAW_I32, RAW_I32, RAW_I32, RAW_I32, RAW_I32, RAW_I32,
+            RAW_I32, RAW_I32, RAW_I32, RAW_I32, RAW_I32, RAW_I32, RAW_I32, RAW_I32, RAW_I32,
         ],
     );
     let (p, depth, ty, i, id, mark, end, size, cond, data) = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9);
+    let namespace = 10;
     // id = the 1-based ref number of `p`, or 0.
     let ref_of = |f: &mut FnBuilder<'_>| {
         wasm!(f;
@@ -645,6 +653,13 @@ fn emit_render_heap(strings: &StrOffsets, helpers: Helpers<'_>, leaves: &LeafSet
         wasm!(f;
             Return,
             End,
+        );
+        if helpers.namespaces() {
+            wasm!(f; LocalGet(p));
+            emit_is_namespace(&mut f);
+            wasm!(f; LocalSet(namespace));
+        }
+        wasm!(f;
             LocalGet(p), I64Load(m64(abi::PROXY_TARGET_OFFSET)), I32WrapI64, LocalSet(p),
             Br(0),
             End, End,
@@ -683,6 +698,11 @@ fn emit_render_heap(strings: &StrOffsets, helpers: Helpers<'_>, leaves: &LeafSet
         LocalGet(p), I32Store(m32(DATA)),
         GlobalGet(OUT_LEN_GLOBAL), LocalSet(mark),
     );
+    if helpers.namespaces() {
+        wasm!(f; LocalGet(namespace), If(BlockType::Empty));
+        lit(&mut f, strings, helpers, OPEN_NAMESPACE);
+        wasm!(f; End);
+    }
     render_container(&mut f, helpers, p, ty, depth);
     render_promise(&mut f, strings, helpers, p, ty, depth);
     ref_of(&mut f);
@@ -725,6 +745,20 @@ fn render_leaf(
     };
     is(f, TYPE_STRING);
     wasm!(f; LocalGet(p), Call(helpers.out_str()), Return, End);
+    // An export of a module namespace: the binding's cell.
+    if helpers.namespaces() {
+        is(f, i32::from(abi::TYPE_CELL));
+        wasm!(f;
+            LocalGet(p), I64Load(m64(abi::HEADER_SIZE)), I64Const(TDZ_HOLE_BITS), I64Eq,
+            If(BlockType::Empty),
+        );
+        lit(f, strings, helpers, UNINITIALIZED);
+        wasm!(f;
+            Else,
+            LocalGet(p), I64Load(m64(abi::HEADER_SIZE)), LocalGet(depth), Call(helpers.render()),
+            End, Return, End,
+        );
+    }
     is(f, TYPE_SYMBOL);
     render_symbol(f, strings, helpers, p, tmp);
     wasm!(f; Return, End);

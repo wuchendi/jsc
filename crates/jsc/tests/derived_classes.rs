@@ -246,14 +246,11 @@ fn class_expressions() {
         "1 C\nNamed true\n4\ncls\n9\n"
     );
     // The inner name is immutable.
-    let output = Command::new(env!("CARGO_BIN_EXE_jsc"))
-        .args([
-            "-e",
-            "let D = class Named { m(){ Named = 1 } }; new D().m()",
-        ])
-        .output()
-        .expect("failed to spawn jsc binary");
-    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(
+        run("let D = class Named { m(){ Named = 1 } };
+             try { new D().m() } catch (e) { console.log(e.name) }"),
+        "TypeError\n"
+    );
 }
 
 /// Static accessors live on the class value and are inherited by subclasses

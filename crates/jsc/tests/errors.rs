@@ -5,75 +5,25 @@ use std::process::Command;
 mod common;
 use common::jsc;
 
-/// Reassigning a `const` binding is a compile error: the CLI exits
-/// 2 and reports the constant on stderr.
+/// Assigning to a constant throws when it runs, once its value is evaluated.
 #[test]
-fn const_reassignment_fails_at_compile_time() {
+fn const_reassignment_throws() {
     let output = Command::new(env!("CARGO_BIN_EXE_jsc"))
-        .args(["-e", "const c = 1; c = 2; c"])
+        .args(["-e", "const c = 1; c = (console.log('value'), 2)"])
         .output()
         .expect("failed to spawn jsc binary");
-    assert!(
-        output.status.code() == Some(2),
-        "reassigning a const must make jsc exit 2"
-    );
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.stdout, b"value\n");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("constant"),
-        "stderr should explain the const violation, got: {stderr}"
-    );
-}
-
-/// Reassigning a `const` declared with a different name is likewise a compile
-/// error end to end: the CLI exits 2 and names the constant.
-#[test]
-fn const_reassignment_of_other_binding_errors() {
-    let output = Command::new(env!("CARGO_BIN_EXE_jsc"))
-        .args(["-e", "const x = 1; x = 2; x"])
-        .output()
-        .expect("failed to spawn jsc binary");
-    assert!(
-        output.status.code() == Some(2),
-        "reassigning a const must make jsc exit 2"
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("constant"),
-        "stderr should explain the const violation, got: {stderr}"
+        stderr.contains("Uncaught TypeError: Assignment to constant variable."),
+        "got: {stderr}"
     );
 }
 
 /// The diagnostic renderer points a caret at the offending source: a spanned
-/// `CompileError` (const-reassignment) prints a rustc/swc-style block on stderr
-/// with `<eval>:LINE:COL` and a `^` caret, and the CLI exits 2.
-#[test]
-fn const_reassignment_renders_caret_diagnostic() {
-    let output = Command::new(env!("CARGO_BIN_EXE_jsc"))
-        .args(["-e", "const c = 1; c = 2"])
-        .output()
-        .expect("failed to spawn jsc binary");
-    assert!(output.status.code() == Some(2), "must exit 2");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("error: cannot assign to constant binding: c"),
-        "stderr should carry the message, got: {stderr}"
-    );
-    assert!(
-        stderr.contains("--> <eval>:1:14"),
-        "stderr should locate the offending name, got: {stderr}"
-    );
-    assert!(
-        stderr.contains(":1:"),
-        "stderr should carry a 1-based line, got: {stderr}"
-    );
-    assert!(
-        stderr.contains('^'),
-        "stderr should draw a caret under the span, got: {stderr}"
-    );
-}
-
-/// The already-spanned unsupported-statement path also renders a caret block
-/// (proving the renderer is not special-cased to const-reassignment).
+/// `CompileError` prints a rustc/swc-style block on stderr with
+/// `<eval>:LINE:COL` and a `^` caret, and the CLI exits 2.
 #[test]
 fn unsupported_statement_renders_caret_diagnostic() {
     let output = Command::new(env!("CARGO_BIN_EXE_jsc"))
@@ -218,7 +168,6 @@ fn recoverable_parse_error_renders_caret_diagnostic() {
 fn compile_errors_render_locator_and_caret() {
     // (source, a human label for the failure message)
     let cases = [
-        ("const c = 1; c = 2", "const reassignment"),
         ("with ([1,2]) x", "with statement"),
         ("for (let i=0;i<3;i=i+1) break nope", "unknown break label"),
         ("({ m() { return super.x } })", "super outside a class"),

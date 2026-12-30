@@ -28,6 +28,11 @@ Both `compile` and `run` are async: the wasm-bindgen glue (wasm-pack
 - `compile(src, options?)` throws a JS `Error` on a compile failure. When the diagnostic
   carries a source span, the message is the compiler's rustc/swc-style caret
   block, so a browser can show exactly where compilation failed.
+- `options.filename` is the absolute path of `src` (default `/main.js`); its extension
+  selects the language as in the CLI, so `/main.ts` is TypeScript. `options.files` maps
+  absolute paths to the sources `src` can import: `run("import { a } from './a.js'; …",
+  { files: { '/a.js': 'export const a = 1' } })`. `options.module` forces a module
+  (`true`) or a script (`false`).
 - `run(src, options?)` resolves to `{ stdout, stderr, exitCode, completion? }`.
   `completion` is present only under `printCompletion` on a clean exit.
 - An uncaught exception or unhandled rejection does not reject: it is the

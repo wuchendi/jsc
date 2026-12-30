@@ -16,6 +16,7 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
 use builtins::{CallArg, call_spilling, emit_with_array_length};
+use namespace::if_namespace;
 
 /// Kind byte of a proxy (see [`abi::TYPE_PROXY`]).
 pub(in crate::emit) const TYPE_PROXY: i32 = abi::TYPE_PROXY as i32;
@@ -359,6 +360,7 @@ pub(in crate::emit) fn emit_proxy_get_proto(
     let ret = Ret::I64;
     let (mut f, l, _) = builder(leaves, &[ROOT_BASE], &[]);
     let p = 0;
+    if_namespace(&mut f, p, helpers, |f| wasm!(f; I64Const(NULL_BITS)));
     prologue(&mut f, l, p, name, ret, strings, helpers);
     if_no_trap(
         &mut f,
@@ -408,6 +410,12 @@ pub(in crate::emit) fn emit_proxy_set_proto(
     let ret = Ret::I32;
     let (mut f, l, _) = builder(leaves, &[ROOT_BASE, ROOT_JS], &[]);
     let (p, v) = (0, 1);
+    if_namespace(
+        &mut f,
+        p,
+        helpers,
+        |f| wasm!(f; LocalGet(v), I64Const(NULL_BITS), I64Eq),
+    );
     prologue(&mut f, l, p, name, ret, strings, helpers);
     if_no_trap(&mut f, l, |f| {
         wasm!(f; LocalGet(l.t), I32WrapI64, LocalGet(v), Call(helpers.set_proto()), I32Eqz);
@@ -451,6 +459,7 @@ pub(in crate::emit) fn emit_proxy_is_extensible(
     let ret = Ret::I32;
     let (mut f, l, _) = builder(leaves, &[ROOT_BASE], &[]);
     let p = 0;
+    if_namespace(&mut f, p, helpers, |f| wasm!(f; I32Const(0)));
     prologue(&mut f, l, p, name, ret, strings, helpers);
     if_no_trap(&mut f, l, |f| {
         wasm!(f; LocalGet(l.t), I32Const(INTEGRITY_NON_EXTENSIBLE), Call(helpers.test_integrity()));
@@ -483,6 +492,7 @@ pub(in crate::emit) fn emit_proxy_prevent_ext(
     let ret = Ret::I32;
     let (mut f, l, _) = builder(leaves, &[ROOT_BASE], &[]);
     let p = 0;
+    if_namespace(&mut f, p, helpers, |f| wasm!(f; I32Const(1)));
     prologue(&mut f, l, p, name, ret, strings, helpers);
     if_no_trap(&mut f, l, |f| {
         wasm!(f; LocalGet(l.t), I32Const(INTEGRITY_NON_EXTENSIBLE), Call(helpers.set_integrity()));
@@ -521,6 +531,9 @@ pub(in crate::emit) fn emit_proxy_own_prop(
     let (p, key, out) = (0, 1, 2);
     let invariant =
         |f: &mut FnBuilder<'_>| throw_key(f, key, PROP_THROW_PROXY_INVARIANT, ret, helpers);
+    if_namespace(&mut f, p, helpers, |f| {
+        namespace::own_prop(f, [p, key, out], l.b, l.x, helpers);
+    });
     prologue(
         &mut f,
         l,
@@ -624,6 +637,7 @@ pub(in crate::emit) fn emit_proxy_own_prop(
 /// `FromPropertyDescriptor(Desc)` (only the present fields); a falsish
 /// result is [`DEFINE_REJECT`]; a true one is checked against the target's
 /// property ([`DEFINE_OK`]).
+#[allow(clippy::too_many_lines)]
 pub(in crate::emit) fn emit_proxy_define_own(
     strings: &StrOffsets,
     helpers: Helpers<'_>,
@@ -638,6 +652,9 @@ pub(in crate::emit) fn emit_proxy_define_own(
     let (p, key, desc, value, get, set) = (0, 1, 2, 3, 4, 5);
     let invariant =
         |f: &mut FnBuilder<'_>| throw_key(f, key, PROP_THROW_PROXY_INVARIANT, ret, helpers);
+    if_namespace(&mut f, p, helpers, |f| {
+        namespace::define_own(f, [p, key, desc, value], [l.list, l.b, l.x], helpers);
+    });
     prologue(&mut f, l, p, "defineProperty", ret, strings, helpers);
     wasm!(f; LocalGet(key));
     emit_box_heap(&mut f);
@@ -746,6 +763,7 @@ pub(in crate::emit) fn emit_proxy_has(
     let ret = Ret::I32;
     let (mut f, l, _) = builder(leaves, &[ROOT_BASE, ROOT_BASE], &[]);
     let (p, key) = (0, 1);
+    if_namespace(&mut f, p, helpers, |f| namespace::has(f, [p, key], helpers));
     prologue(&mut f, l, p, "has", ret, strings, helpers);
     wasm!(f; LocalGet(key));
     emit_box_heap(&mut f);
@@ -823,6 +841,7 @@ pub(in crate::emit) fn emit_proxy_get(
     let ret = Ret::I64;
     let (mut f, l, _) = builder(leaves, &[ROOT_BASE, ROOT_BASE, ROOT_JS], &[]);
     let (p, key, recv) = (0, 1, 2);
+    if_namespace(&mut f, p, helpers, |f| namespace::get(f, [p, key], helpers));
     prologue(&mut f, l, p, "get", ret, strings, helpers);
     wasm!(f; LocalGet(key));
     emit_box_heap(&mut f);
@@ -871,6 +890,7 @@ pub(in crate::emit) fn emit_proxy_set(
     let ret = Ret::I32;
     let (mut f, l, _) = builder(leaves, &[ROOT_BASE, ROOT_BASE, ROOT_JS, ROOT_JS], &[]);
     let (p, key, v, recv) = (0, 1, 2, 3);
+    if_namespace(&mut f, p, helpers, |f| wasm!(f; I32Const(0)));
     prologue(&mut f, l, p, "set", ret, strings, helpers);
     wasm!(f; LocalGet(key));
     emit_box_heap(&mut f);
@@ -922,6 +942,9 @@ pub(in crate::emit) fn emit_proxy_delete(
     let ret = Ret::I32;
     let (mut f, l, _) = builder(leaves, &[ROOT_BASE, ROOT_BASE], &[]);
     let (p, key) = (0, 1);
+    if_namespace(&mut f, p, helpers, |f| {
+        namespace::delete(f, [p, key], helpers);
+    });
     prologue(&mut f, l, p, "deleteProperty", ret, strings, helpers);
     wasm!(f; LocalGet(key));
     emit_box_heap(&mut f);
@@ -1216,6 +1239,10 @@ pub(in crate::emit) fn emit_proxy_own_keys(
         i: first + 4,
         kb: first + 5,
     };
+    if_namespace(&mut f, p, helpers, |f| {
+        namespace::own_keys(f, p, k.ks, k.i, helpers);
+        filter_keys(f, l, k, [p, mode], helpers);
+    });
     prologue(&mut f, l, p, "ownKeys", ret, strings, helpers);
     wasm!(f;
         Block(BlockType::Empty),
@@ -1235,7 +1262,7 @@ pub(in crate::emit) fn emit_proxy_own_keys(
 impl Helpers<'_> {
     /// Whether the program can hold a proxy (the §6.11 reachability gate).
     pub(in crate::emit) fn proxies(self) -> bool {
-        self.proxy_gate == ProxyGate::Open
+        self.proxy_gate != ProxyGate::Closed
     }
 
     /// `__proxy_trap(p, name) -> i64` (see [`emit_proxy_trap`]).

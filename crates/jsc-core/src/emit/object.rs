@@ -3173,9 +3173,7 @@ pub(super) fn declare_error_scratch(builder: &mut FnBuilder<'_>) {
     builder.locals(2, ROOT_JS);
 }
 
-/// Raise a `TypeError` whose message string jsval is in local `msg`:
-/// build `stack = "TypeError: " + msg` into `msg + 1`, the error object, stash it
-/// in `$exc_value`, set the pending flag and clear any routed completion.
+/// [`emit_raise_error`] of a `TypeError`.
 fn emit_raise_type_error(
     function: &mut impl Sink,
     msg: u32,
@@ -3183,10 +3181,31 @@ fn emit_raise_type_error(
     strings: &StrOffsets,
     helpers: Helpers<'_>,
 ) {
+    emit_raise_error(
+        function,
+        ErrorKind::TypeError,
+        msg,
+        scratch,
+        strings,
+        helpers,
+    );
+}
+
+/// Raise a `kind` error whose message string jsval is in local `msg`:
+/// build `stack = "<kind>: " + msg` into `msg + 1`, the error object, stash it
+/// in `$exc_value`, set the pending flag and clear any routed completion.
+pub(super) fn emit_raise_error(
+    function: &mut impl Sink,
+    kind: ErrorKind,
+    msg: u32,
+    scratch: u32,
+    strings: &StrOffsets,
+    helpers: Helpers<'_>,
+) {
     let stack = msg + 1;
     let at = |s: &str| strings.get(s).copied().unwrap_or(HEAP_BASE);
-    // stack = "TypeError: " + msg
-    function.instruction(&Instruction::I32Const(at(TYPE_ERROR_STACK_PREFIX)));
+    // stack = "<kind>: " + msg
+    function.instruction(&Instruction::I32Const(at(&format!("{}: ", kind.name()))));
     function.instruction(&Instruction::LocalGet(msg));
     function.instruction(&Instruction::I32WrapI64);
     function.instruction(&Instruction::Call(helpers.concat));
@@ -3195,11 +3214,7 @@ fn emit_raise_type_error(
     function.instruction(&Instruction::I64Or);
     function.instruction(&Instruction::LocalSet(stack));
 
-    let error = IrNode::error_object(
-        ErrorKind::TypeError,
-        Some(IrNode::Local(msg)),
-        IrNode::Local(stack),
-    );
+    let error = IrNode::error_object(kind, Some(IrNode::Local(msg)), IrNode::Local(stack));
     emit_node(&error, function, scratch, strings, helpers);
     emit_set_exc_value(function, helpers);
     function.instruction(&Instruction::I32Const(1));
@@ -3233,6 +3248,22 @@ pub(super) fn emit_prop_throw(
         function.instruction(&Instruction::LocalGet(local));
         function.instruction(&Instruction::Call(helpers.msg_str()));
     };
+
+    if helpers.namespaces() {
+        // A module namespace refuses every store as a read-only property.
+        function.instruction(&Instruction::LocalGet(mode));
+        function.instruction(&Instruction::I32Const(PROP_THROW_PROXY_FALSISH));
+        function.instruction(&Instruction::I32Eq);
+        function.instruction(&Instruction::If(BlockType::Empty));
+        function.instruction(&Instruction::LocalGet(recv));
+        function.instruction(&Instruction::I32WrapI64);
+        emit_is_namespace(&mut function);
+        function.instruction(&Instruction::If(BlockType::Empty));
+        function.instruction(&Instruction::I32Const(PROP_THROW_READ_ONLY));
+        function.instruction(&Instruction::LocalSet(mode));
+        function.instruction(&Instruction::End);
+        function.instruction(&Instruction::End);
+    }
 
     function.instruction(&Instruction::LocalGet(mode));
     function.instruction(&Instruction::I32Const(PROP_THROW_PRIMITIVE));

@@ -35,8 +35,10 @@ macro_rules! wasm {
 }
 
 mod descriptor;
+mod namespace;
 mod proxy;
 pub(super) use descriptor::*;
+pub(super) use namespace::*;
 pub(super) use proxy::*;
 
 /// Kind byte of an own-property table (see [`abi::TYPE_PROPS`]).
@@ -2095,6 +2097,13 @@ pub(super) fn emit_delete(
             LocalGet(o), LocalGet(key), Call(helpers.proxy_delete()), LocalTee(e),
             GlobalGet(EXC_PENDING_GLOBAL), I32Or, If(BlockType::Empty), LocalGet(e), Return, End,
         );
+        if helpers.namespaces() {
+            wasm!(f; LocalGet(o));
+            emit_is_namespace(f);
+            wasm!(f; If(BlockType::Empty));
+            refuse(f, PROP_THROW_DELETE);
+            wasm!(f; End);
+        }
         refuse(f, PROP_THROW_PROXY_FALSISH);
     });
     // A typed array's valid index is non-configurable; an invalid numeric
