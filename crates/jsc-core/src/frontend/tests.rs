@@ -1,10 +1,10 @@
-use super::{Dialect, parse};
+use super::{Dialect, Goal, parse};
 use crate::error::CompileError;
 use swc_ecma_ast::{Program, Stmt};
 
 #[test]
 fn parses_numeric_expression() {
-    let program = parse("40 + 2", Dialect::Js).expect("valid source should parse");
+    let program = parse("40 + 2", Dialect::Js, Goal::Detect).expect("valid source should parse");
     let Program::Script(script) = program else {
         unreachable!("expected a script program");
     };
@@ -18,7 +18,7 @@ fn parses_numeric_expression() {
 #[test]
 fn rejects_invalid_source() {
     assert!(
-        parse("(", Dialect::Js).is_err(),
+        parse("(", Dialect::Js, Goal::Detect).is_err(),
         "unbalanced paren should fail"
     );
 }
@@ -26,7 +26,8 @@ fn rejects_invalid_source() {
 /// Assert `src` parses without a fatal error but is still rejected because
 /// swc collected a recoverable error, surfaced as a spanned diagnostic.
 fn assert_recoverable_rejected(src: &str) {
-    let err = parse(src, Dialect::Js).expect_err("recoverable parse error must reject the source");
+    let err = parse(src, Dialect::Js, Goal::Detect)
+        .expect_err("recoverable parse error must reject the source");
     let compile_err = err
         .downcast_ref::<CompileError>()
         .expect("parse errors are CompileErrors");
@@ -59,7 +60,7 @@ fn rejects_escaped_reserved_word() {
 /// Parse `src` as TypeScript and lower the stripped program, proving the
 /// result is plain ES that codegen accepts.
 fn lower_ts(src: &str) -> anyhow::Result<crate::ir::IrProgram> {
-    crate::codegen::lower(&parse(src, Dialect::Ts)?)
+    crate::codegen::lower(&parse(src, Dialect::Ts, Goal::Detect)?)
 }
 
 #[test]
@@ -67,6 +68,7 @@ fn ts_dialect_strips_type_annotations() {
     let program = parse(
         "interface P { x: number }\ntype N = number;\nlet n: N = 1 as number;\nn!",
         Dialect::Ts,
+        Goal::Detect,
     )
     .expect("typed source should parse as TS");
     let Program::Script(script) = program else {
@@ -89,6 +91,6 @@ fn ts_dialect_output_lowers() {
 
 #[test]
 fn ts_dialect_rejects_invalid_source() {
-    let err = parse("let x: = 1", Dialect::Ts).expect_err("invalid TS must fail");
+    let err = parse("let x: = 1", Dialect::Ts, Goal::Detect).expect_err("invalid TS must fail");
     assert!(err.downcast_ref::<CompileError>().is_some());
 }

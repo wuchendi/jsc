@@ -1,6 +1,7 @@
 //! `jsc-test262` command-line entry point. Run from the repository root.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs;
 use std::num::NonZero;
@@ -193,6 +194,22 @@ fn load(args: Args) -> Result<Env, String> {
     Ok(env)
 }
 
+/// The `jsc` arguments running the script at `src`.
+fn script_args(src: &Path) -> Vec<OsString> {
+    vec!["--script".into(), src.into()]
+}
+
+/// The `jsc` arguments running the module test at `file` after the harness
+/// script at `harness`.
+fn module_args(harness: &Path, file: &Path) -> Vec<OsString> {
+    vec![
+        "--module".into(),
+        "--preload".into(),
+        harness.into(),
+        file.into(),
+    ]
+}
+
 /// Compiles and runs `sta.js` + `assert.js` + `includes` once, assembled for
 /// `mode`. The inner result is `Err(first stderr line)` when jsc rejects the
 /// program at compile time or it times out; a runtime throw still counts as
@@ -210,6 +227,7 @@ fn probe(
         &env.scratch,
         &name,
         &program,
+        script_args,
         env.args.timeout,
     )
     .map_err(|e| format!("cannot run {}: {e}", env.args.jsc.display()))?;
@@ -241,8 +259,8 @@ fn first_line(stderr: &str) -> String {
 }
 
 fn run_test(env: &Env, index: usize, path: &str) -> Result<Record, String> {
-    let bytes =
-        fs::read(env.test_root.join(path)).map_err(|e| format!("cannot read {path}: {e}"))?;
+    let file = env.test_root.join(path);
+    let bytes = fs::read(&file).map_err(|e| format!("cannot read {path}: {e}"))?;
     let source = String::from_utf8_lossy(&bytes);
     let meta = frontmatter::parse(&source);
     let mode = match filter::classify(&meta, &env.deny, &env.compiling) {
@@ -255,10 +273,10 @@ fn run_test(env: &Env, index: usize, path: &str) -> Result<Record, String> {
         }
     };
     // Async tests get `doneprintHandle.js` first, once even if listed.
-    let implicit = (mode == Mode::Async).then_some(DONE_PRINT);
+    let implicit = mode.is_async().then_some(DONE_PRINT);
     let includes: Vec<&str> = match mode {
         Mode::Raw => Vec::new(),
-        Mode::Strict | Mode::Async => implicit
+        Mode::Strict | Mode::Async | Mode::Module | Mode::ModuleAsync => implicit
             .into_iter()
             .chain(
                 meta.includes
@@ -277,11 +295,18 @@ fn run_test(env: &Env, index: usize, path: &str) -> Result<Record, String> {
         &env.scratch,
         &name,
         &program,
+        |src| {
+            if mode.is_module() {
+                module_args(src, &file)
+            } else {
+                script_args(src)
+            }
+        },
         env.args.timeout,
     )
     .map_err(|e| format!("cannot run {} on {path}: {e}", env.args.jsc.display()))?;
     let negative = meta.negative.as_ref();
-    let (result, detail) = if mode == Mode::Async {
+    let (result, detail) = if mode.is_async() {
         outcome::classify_async(out.status, &out.stdout, &out.stderr, negative)
     } else {
         (outcome::classify(out.status, &out.stderr, negative), None)

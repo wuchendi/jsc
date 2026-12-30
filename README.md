@@ -44,7 +44,7 @@ jsc build program.js -o out.wasm  # write the WebAssembly module (-o - writes to
 jsc program.ts                    # TypeScript: types are stripped, not checked
 ```
 
-`console.log` streams to stdout while the module runs; `-p` prints the completion value afterwards, Node-style (`[ 1, 4, 9 ]`). Exactly one of FILE, `-e`, `-p` is accepted.
+`console.log` streams to stdout while the module runs; `-p` prints the completion value afterwards, Node-style (`[ 1, 4, 9 ]`). Exactly one of FILE, `-e`, `-p` is accepted. A source is a script unless it is `.mjs` / `.mts` or uses module syntax; `--module` and `--script` override that, and `--preload FILE` runs a script first.
 
 Running a program keeps its native code in wasmtime's cache directory (`~/.cache/wasmtime` on Linux), so running it again starts faster. Set `JSC_NO_CACHE=1` to turn that off.
 
@@ -77,7 +77,7 @@ test262 is the primary metric. `crates/jsc-test262` runs the official suite at a
 
 - `scripts/test262-fetch.sh` checks out tc39/test262 into `.tmp/test262`.
 - Tests run against the official harness files in that checkout, unmodified: `"use strict";` + `sta.js` + `assert.js` + the test's includes + the test source, compiled and run as `jsc FILE`. Includes that do not compile make their tests ineligible.
-- `tests/test262/unsupported-features.txt` lists the feature tags that make a test ineligible (regexp-legacy-features, SharedArrayBuffer, Atomics, Intl, Temporal, …). Tests flagged `module` or `noStrict` (and `raw` tests flagged `async`) are ineligible as well; other `async` tests run with the official `doneprintHandle.js` and pass on `Test262:AsyncTestComplete`.
+- `tests/test262/unsupported-features.txt` lists the feature tags that make a test ineligible (regexp-legacy-features, SharedArrayBuffer, Atomics, Intl, Temporal, …). Tests flagged `noStrict`, `raw` tests flagged `async` and tests that must fail to link are ineligible as well; `module` tests run with `--module` after the harness as a `--preload` script; other `async` tests run with the official `doneprintHandle.js` and pass on `Test262:AsyncTestComplete`.
 - `tests/test262/baseline.txt` is the set of passing tests; `tests/test262/history.tsv` records `pass` / `eligible` / `total` per commit from a full run (`--history`).
 
 Current result (last row of `tests/test262/history.tsv`): **37200 pass / 38634 eligible (96.3%)**.
@@ -133,7 +133,7 @@ Details are in [DESIGN.md](DESIGN.md).
 - **Strict-mode semantics only.** Sloppy-mode constructs such as `with` or assigning an undeclared variable are compile errors.
 - **Memory.** A precise mark-sweep collector frees unreachable blocks; the heap is capped at 512 MiB, and exhausting it throws a catchable `RangeError: out of memory`.
 - **`RegExp` without Annex B.** `RegExp` is complete for ES2026 (every flag including `v`, `\p{…}` over Unicode 17.0.0, lookbehind, named groups, modifiers, `RegExp.escape`), but has no Annex B pattern grammar (`/]/`, `\a` or octal escapes are `SyntaxError`s), no `RegExp.prototype.compile` and no legacy statics such as `RegExp.$1`; a match that needs more than 4 Mi backtrack entries throws `RangeError`.
-- **Missing built-ins.** No `SharedArrayBuffer` / `Atomics`, `Intl`, `eval` or the `Function` constructor; no ES modules.
+- **Missing built-ins.** No `SharedArrayBuffer` / `Atomics`, `Intl`, `eval` or the `Function` constructor. A module can export but not `import` yet.
 
 ## Roadmap
 

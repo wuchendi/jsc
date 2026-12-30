@@ -7,7 +7,8 @@
 //! by the caller as the first include). A test that includes
 //! [`DETACH_INCLUDE`] also gets the runner-owned [`DETACH_PRELUDE`] right
 //! after the directive (and the print prelude). [`Mode::Raw`] programs are
-//! the test source byte-for-byte.
+//! the test source byte-for-byte. For a module test the program is the preload
+//! script: the same text without the test source, which runs from its own file.
 
 use crate::filter::Mode;
 
@@ -43,9 +44,9 @@ pub fn program(
 ) -> String {
     match mode {
         Mode::Raw => source.to_owned(),
-        Mode::Strict | Mode::Async => {
+        Mode::Strict | Mode::Async | Mode::Module | Mode::ModuleAsync => {
             let mut out = String::from("\"use strict\";\n");
-            if mode == Mode::Async {
+            if mode.is_async() {
                 out.push_str(PRINT_PRELUDE);
             }
             if detach {
@@ -55,7 +56,9 @@ pub fn program(
                 out.push_str(part);
                 out.push('\n');
             }
-            out.push_str(source);
+            if !mode.is_module() {
+                out.push_str(source);
+            }
             out
         }
     }
@@ -88,6 +91,17 @@ mod tests {
             p,
             "\"use strict\";\nfunction print(message) { console.log(message); }\n\
              STA\nASSERT\nDONE\nINC\nSRC"
+        );
+    }
+
+    #[test]
+    fn module_harness_is_preload() {
+        let p = program(Mode::Module, "SRC", "STA", "ASSERT", &["INC"], false);
+        assert_eq!(p, "\"use strict\";\nSTA\nASSERT\nINC\n");
+        let p = program(Mode::ModuleAsync, "SRC", "STA", "ASSERT", &["DONE"], false);
+        assert_eq!(
+            p,
+            format!("\"use strict\";\n{PRINT_PRELUDE}STA\nASSERT\nDONE\n")
         );
     }
 

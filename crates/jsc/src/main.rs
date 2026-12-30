@@ -9,6 +9,11 @@
 //! - `jsc build FILE -o OUT.wasm` — emit the WebAssembly module (`-o -` writes
 //!   to stdout).
 //!
+//! A source is a Script unless its extension is `.mjs` / `.mts` or it uses
+//! module syntax (`.cjs` / `.cts` are always Scripts); `--module` and
+//! `--script` force the goal. `--preload FILE` evaluates scripts first, in the
+//! same realm.
+//!
 //! FILE sources ending in `.ts`, `.mts` or `.cts` are compiled as TypeScript
 //! (types are stripped); `.tsx` is rejected; every other FILE and all `-e` /
 //! `-p` input is JavaScript.
@@ -24,7 +29,8 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use jsc_core::emit::{CompileOptions, StackGuard};
-use jsc_core::frontend::Dialect;
+use jsc_core::error::CompileError;
+use jsc_core::frontend::{Dialect, Goal, Program};
 use jsc_core::run::Sinks;
 
 /// Compile JavaScript/TypeScript to WebAssembly and run it, node-style.
@@ -49,6 +55,42 @@ struct Cli {
     /// Run a JavaScript or TypeScript source file, printing only console output.
     #[arg(value_name = "FILE")]
     file: Option<String>,
+
+    #[command(flatten)]
+    source: SourceArgs,
+}
+
+/// How the source is read.
+#[derive(clap::Args)]
+struct SourceArgs {
+    /// Treat the source as a module.
+    #[arg(long, conflicts_with = "script")]
+    module: bool,
+
+    /// Treat the source as a script.
+    #[arg(long)]
+    script: bool,
+
+    /// Evaluate a script file first, in the same realm (repeatable, in order).
+    #[arg(long, value_name = "FILE")]
+    preload: Vec<String>,
+}
+
+impl SourceArgs {
+    /// The goal of the entry source, `path` being its file.
+    fn goal(&self, path: Option<&str>) -> Goal {
+        if self.module {
+            return Goal::Module;
+        }
+        if self.script {
+            return Goal::Script;
+        }
+        match path.and_then(extension) {
+            Some("mjs" | "mts") => Goal::Module,
+            Some("cjs" | "cts") => Goal::Script,
+            _ => Goal::Detect,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -62,6 +104,9 @@ enum Command {
         /// Output path for the module bytes; `-` writes to stdout.
         #[arg(short, long, value_name = "OUT", allow_hyphen_values = true)]
         output: String,
+
+        #[command(flatten)]
+        source: SourceArgs,
     },
 }
 
@@ -76,8 +121,12 @@ enum Failure {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
-        Some(Command::Build { file, output }) => build(&file, &output).map(|()| 0),
-        None => run(cli.eval, cli.print, cli.file),
+        Some(Command::Build {
+            file,
+            output,
+            source,
+        }) => build(&file, &output, &source).map(|()| 0),
+        None => run(cli.eval, cli.print, cli.file, &cli.source),
     };
     match result {
         Ok(code) => ExitCode::from(code),
@@ -94,16 +143,22 @@ fn main() -> ExitCode {
 
 /// Run the `-e` / `-p` / FILE form and return the process exit code. The
 /// `source` `ArgGroup` guarantees exactly one source is present.
-fn run(eval: Option<String>, print: Option<String>, file: Option<String>) -> Result<u8, Failure> {
-    // `label` names the source in diagnostics: `<eval>` for inline input, the
-    // real path for a file.
-    let (src, label, dialect, print_completion) = match (eval, print, file) {
-        (Some(src), None, None) => (src, "<eval>".to_owned(), Dialect::Js, false),
-        (None, Some(src), None) => (src, "<eval>".to_owned(), Dialect::Js, true),
-        (None, None, Some(path)) => {
-            let dialect = file_dialect(&path)?;
-            (read_source(&path)?, path, dialect, false)
-        }
+fn run(
+    eval: Option<String>,
+    print: Option<String>,
+    file: Option<String>,
+    args: &SourceArgs,
+) -> Result<u8, Failure> {
+    let inline = |text| Source {
+        text,
+        label: "<eval>".to_owned(),
+        dialect: Dialect::Js,
+        goal: args.goal(None),
+    };
+    let (source, print_completion) = match (eval, print, file) {
+        (Some(src), None, None) => (inline(src), false),
+        (None, Some(src), None) => (inline(src), true),
+        (None, None, Some(path)) => (Source::file(&path, args.goal(Some(&path)))?, false),
         _ => {
             return Err(Failure::Runtime(anyhow::anyhow!(
                 "exactly one of --eval, --print or FILE must be provided"
@@ -116,7 +171,7 @@ fn run(eval: Option<String>, print: Option<String>, file: Option<String>) -> Res
         stack_guard: StackGuard::Runner,
         full_runtime: false,
     };
-    let wasm = compile(&src, dialect, &label, options)?;
+    let wasm = compile(&source, &args.preload, options)?;
     let outcome = if std::env::var_os("JSC_NO_CACHE").is_some() {
         jsc_core::run::run(&wasm, Sinks::Inherit, None)
     } else {
@@ -127,10 +182,9 @@ fn run(eval: Option<String>, print: Option<String>, file: Option<String>) -> Res
 }
 
 /// `jsc build FILE -o OUT`: write the module bytes to OUT (`-` = stdout).
-fn build(path: &str, output: &str) -> Result<(), Failure> {
-    let dialect = file_dialect(path)?;
-    let src = read_source(path)?;
-    let wasm = compile(&src, dialect, path, CompileOptions::default())?;
+fn build(path: &str, output: &str, args: &SourceArgs) -> Result<(), Failure> {
+    let source = Source::file(path, args.goal(Some(path)))?;
+    let wasm = compile(&source, &args.preload, CompileOptions::default())?;
     let written = if output == "-" {
         let mut handle = std::io::stdout().lock();
         handle.write_all(&wasm).and_then(|()| handle.flush())
@@ -140,18 +194,53 @@ fn build(path: &str, output: &str) -> Result<(), Failure> {
     written.map_err(|err| Failure::Runtime(anyhow::anyhow!("cannot write {output}: {err}")))
 }
 
-fn read_source(path: &str) -> Result<String, Failure> {
-    std::fs::read_to_string(path)
-        .map_err(|err| Failure::Runtime(anyhow::anyhow!("cannot read {path}: {err}")))
+/// One source text and how to compile it.
+struct Source {
+    text: String,
+    /// Its name in diagnostics: `<eval>` for inline input, the real path for a
+    /// file.
+    label: String,
+    dialect: Dialect,
+    goal: Goal,
+}
+
+impl Source {
+    /// Read the file at `path`, to be parsed with `goal`.
+    fn file(path: &str, goal: Goal) -> Result<Self, Failure> {
+        let dialect = file_dialect(path)?;
+        let text = std::fs::read_to_string(path)
+            .map_err(|err| Failure::Runtime(anyhow::anyhow!("cannot read {path}: {err}")))?;
+        Ok(Self {
+            text,
+            label: path.to_owned(),
+            dialect,
+            goal,
+        })
+    }
+
+    fn parse(&self) -> Result<Program, Failure> {
+        jsc_core::frontend::parse(&self.text, self.dialect, self.goal).map_err(|err| self.fail(err))
+    }
+
+    /// The compile failure `err` in this source: a spanned [`CompileError`] is
+    /// replaced by its rendered caret block, a span-less one keeps its message.
+    fn fail(&self, err: anyhow::Error) -> Failure {
+        let rendered = err
+            .downcast_ref::<CompileError>()
+            .and_then(|ce| ce.render(&self.text, &self.label));
+        Failure::Compile(rendered.map_or(err, anyhow::Error::msg))
+    }
+}
+
+/// The extension of `path`, if any.
+fn extension(path: &str) -> Option<&str> {
+    std::path::Path::new(path).extension()?.to_str()
 }
 
 /// Pick the source dialect from FILE's extension: `.ts` / `.mts` / `.cts` are
 /// TypeScript, `.tsx` is a compile error, anything else is JavaScript.
 fn file_dialect(path: &str) -> Result<Dialect, Failure> {
-    let ext = std::path::Path::new(path)
-        .extension()
-        .and_then(std::ffi::OsStr::to_str);
-    match ext {
+    match extension(path) {
         Some("ts" | "mts" | "cts") => Ok(Dialect::Ts),
         Some("tsx") => Err(Failure::Compile(anyhow::anyhow!(
             "{path}: JSX/TSX is not supported"
@@ -160,23 +249,27 @@ fn file_dialect(path: &str) -> Result<Dialect, Failure> {
     }
 }
 
-/// Parse `src` as `dialect`, lower, and emit it. A spanned `CompileError` is replaced by its
-/// rendered caret block (labelled `label`); a span-less one keeps its message.
+/// Parse, lower and emit `entry` after the scripts in the files `preloads`.
 fn compile(
-    src: &str,
-    dialect: Dialect,
-    label: &str,
+    entry: &Source,
+    preloads: &[String],
     options: CompileOptions,
 ) -> Result<Vec<u8>, Failure> {
-    let lowered = jsc_core::frontend::parse(src, dialect)
-        .and_then(|program| jsc_core::codegen::lower(&program));
-    match lowered {
-        Ok(ir) => Ok(jsc_core::emit::emit(&ir, options)),
-        Err(err) => {
-            let rendered = err
-                .downcast_ref::<jsc_core::error::CompileError>()
-                .and_then(|ce| ce.render(src, label));
-            Err(Failure::Compile(rendered.map_or(err, anyhow::Error::msg)))
-        }
+    let preloads: Vec<Source> = preloads
+        .iter()
+        .map(|path| Source::file(path, Goal::Script))
+        .collect::<Result<_, _>>()?;
+    let scripts: Vec<Program> = preloads
+        .iter()
+        .map(Source::parse)
+        .collect::<Result<_, _>>()?;
+    let program = entry.parse()?;
+    if options.print_completion && program.is_module() {
+        return Err(Failure::Compile(anyhow::anyhow!(
+            "--print needs a script: a module has no completion value"
+        )));
     }
+    let ir = jsc_core::codegen::lower_all(&scripts, &program)
+        .map_err(|err| preloads.get(err.program).unwrap_or(entry).fail(err.error))?;
+    Ok(jsc_core::emit::emit(&ir, options))
 }

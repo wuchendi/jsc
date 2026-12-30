@@ -46,7 +46,11 @@ pub(crate) fn compile(src: &str, print_completion: bool) -> anyhow::Result<Vec<u
 
 /// [`compile`] with explicit options.
 pub(crate) fn compile_with(src: &str, options: CompileOptions) -> anyhow::Result<Vec<u8>> {
-    let program = jsc_core::frontend::parse(src, jsc_core::frontend::Dialect::Js)?;
+    let program = jsc_core::frontend::parse(
+        src,
+        jsc_core::frontend::Dialect::Js,
+        jsc_core::frontend::Goal::Detect,
+    )?;
     let ir = jsc_core::codegen::lower(&program)?;
     let wasm = jsc_core::emit::emit(&ir, options);
     wasmparser::Validator::new()

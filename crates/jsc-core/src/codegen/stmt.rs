@@ -173,6 +173,28 @@ impl LowerCtx<'_> {
         })
     }
 
+    /// Lower a module's top level: `body` is all of it, `top_stmts` what is
+    /// not a function declaration (those are lowered on their own). Its
+    /// lexical bindings are in their TDZ from the start, and it is a using
+    /// scope, like the list of [`Self::lower_stmts`].
+    pub(super) fn lower_module_stmts(
+        &mut self,
+        body: &[Stmt],
+        top_stmts: &[&Stmt],
+        out: &mut Vec<IrStmt>,
+    ) -> anyhow::Result<()> {
+        let awaits = using::using_declarators(body);
+        self.using_scope(&awaits, out, |this, out| {
+            let start = out.len();
+            let lexical = this.predeclare_lexical(body, out);
+            for stmt in top_stmts {
+                this.lower_stmt(stmt, out)?;
+            }
+            this.settle_lexical(&lexical, out, start);
+            Ok(())
+        })
+    }
+
     /// [`Self::lower_stmts`] once the list's lexical bindings (ids `lexical`)
     /// are declared.
     fn lower_stmts_hoisting(
@@ -397,7 +419,7 @@ impl LowerCtx<'_> {
             // `const` with no initializer is already rejected by the parser.
             let init = match (declarator.init.as_ref(), &declarator.name) {
                 (Some(init), Pat::Ident(ident)) => {
-                    self.lower_named_expr(init, &JsStr::from(ident.id.sym.as_ref()))?
+                    self.lower_named_expr(init, &module::binding_function_name(&ident.id.sym))?
                 }
                 (Some(init), _) => self.lower_expr(init)?,
                 (None, _) => IrNode::Undefined,
@@ -425,12 +447,22 @@ impl LowerCtx<'_> {
         let name = class_decl.ident.sym.as_ref();
         let id = class_decl.ident.span.lo.0;
         if let Some(local) = self.predeclared_local(name, id) {
-            let value = self.lower_class(&class_decl.class, &JsStr::from(name), true, None)?;
+            let value = self.lower_class(
+                &class_decl.class,
+                &module::binding_function_name(name),
+                true,
+                None,
+            )?;
             self.init_predeclared(local, id, value, out);
             return Ok(());
         }
         let local = self.declare(name, true, id);
-        let value = self.lower_class(&class_decl.class, &JsStr::from(name), true, None)?;
+        let value = self.lower_class(
+            &class_decl.class,
+            &module::binding_function_name(name),
+            true,
+            None,
+        )?;
         self.push_binding(local, value, out);
         Ok(())
     }

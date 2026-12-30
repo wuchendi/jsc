@@ -5,6 +5,7 @@
 //! stdout and stderr go to sibling files (not pipes, so a chatty child can
 //! never deadlock the runner). All three files are removed after the run.
 
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io;
 use std::path::Path;
@@ -29,20 +30,22 @@ pub struct Output {
     pub stderr: String,
 }
 
-/// Runs `jsc <dir>/<name>.js` on `program` and returns how it ended plus its
-/// output. The child is killed and reaped after `timeout`.
+/// Runs `jsc <args>` with `program` written to `<dir>/<name>.js`, whose path
+/// `args` gets, and returns how it ended plus its output. The child is killed
+/// and reaped after `timeout`.
 pub fn run(
     jsc: &Path,
     dir: &Path,
     name: &str,
     program: &str,
+    args: impl FnOnce(&Path) -> Vec<OsString>,
     timeout: Duration,
 ) -> io::Result<Output> {
     let src = dir.join(format!("{name}.js"));
     let out = dir.join(format!("{name}.stdout"));
     let err = dir.join(format!("{name}.stderr"));
     fs::write(&src, program)?;
-    let result = spawn_and_wait(jsc, &src, &out, &err, timeout);
+    let result = spawn_and_wait(jsc, &args(&src), &out, &err, timeout);
     let read = |p: &Path| fs::read(p).map(|b| String::from_utf8_lossy(&b).into_owned());
     let (stdout, stderr) = (read(&out), read(&err));
     for p in [&src, &out, &err] {
@@ -57,13 +60,13 @@ pub fn run(
 
 fn spawn_and_wait(
     jsc: &Path,
-    src: &Path,
+    args: &[OsString],
     out: &Path,
     err: &Path,
     timeout: Duration,
 ) -> io::Result<Status> {
     let mut child = Command::new(jsc)
-        .arg(src)
+        .args(args)
         .env("JSC_NO_CACHE", "1")
         .stdin(Stdio::null())
         .stdout(File::create(out)?)
@@ -122,6 +125,10 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    fn file(path: &Path) -> Vec<OsString> {
+        vec![path.into()]
+    }
+
     fn scratch(tag: &str) -> io::Result<PathBuf> {
         let dir =
             std::env::temp_dir().join(format!("jsc-test262-exec-{tag}-{}", std::process::id()));
@@ -134,15 +141,16 @@ mod tests {
         let dir = scratch("codes")?;
         let sh = Path::new("/bin/sh");
         let long = Duration::from_secs(10);
-        let ok = run(sh, &dir, "a", "exit 0", long)?;
+        let ok = run(sh, &dir, "a", "exit 0", file, long)?;
         let fail = run(
             sh,
             &dir,
             "b",
             "echo out; echo 'Error: Uncaught x' >&2; exit 3",
+            file,
             long,
         )?;
-        let sig = run(sh, &dir, "c", "kill -9 $$", long)?;
+        let sig = run(sh, &dir, "c", "kill -9 $$", file, long)?;
         let left = fs::read_dir(&dir)?.count();
         fs::remove_dir_all(&dir)?;
         let output = |status, stdout: &str, stderr: &str| Output {
@@ -169,6 +177,7 @@ mod tests {
             &dir,
             "t",
             "sleep 5",
+            file,
             Duration::from_millis(100),
         );
         fs::remove_dir_all(&dir)?;
@@ -185,6 +194,7 @@ mod tests {
             &dir,
             "m",
             "",
+            file,
             Duration::from_secs(1),
         );
         let left = fs::read_dir(&dir)?.count();

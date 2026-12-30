@@ -71,6 +71,9 @@ impl Outcome {
 /// Start of jsc's report of a promise rejected without a handler.
 const UNHANDLED: &str = "Uncaught (in promise) ";
 
+/// In the message of a compile error for a form jsc does not compile yet.
+const NOT_YET: &str = "not supported yet";
+
 enum Verdict {
     Ok,
     CompileError,
@@ -120,6 +123,8 @@ pub fn classify(status: Status, stderr: &str, negative: Option<&Negative>) -> Ou
             _ => Outcome::Fail,
         },
         Some(_) => match v {
+            // Rejected for a gap in jsc, not for the expected error.
+            Verdict::CompileError if stderr.contains(NOT_YET) => Outcome::CompileError,
             Verdict::CompileError => Outcome::Pass,
             _ => Outcome::Fail,
         },
@@ -207,6 +212,19 @@ mod tests {
             );
             assert_eq!(classify(Status::TimedOut, "", Some(&n)), Outcome::Timeout);
         }
+    }
+
+    #[test]
+    fn negative_parse_needs_a_real_error() {
+        let negative = neg("parse", "SyntaxError");
+        assert_eq!(
+            classify(
+                Status::Exited(2),
+                "error: `import` declarations are not supported yet",
+                Some(&negative)
+            ),
+            Outcome::CompileError
+        );
     }
 
     #[test]

@@ -10,7 +10,12 @@ use crate::emit::{CompileOptions, StackGuard};
 /// Lower and emit `src` with the completion value printed, run it, and return
 /// its number result and final linear-memory size.
 fn run_with_memory(src: &str) -> (f64, usize) {
-    let program = crate::frontend::parse(src, crate::frontend::Dialect::Js).expect("parses");
+    let program = crate::frontend::parse(
+        src,
+        crate::frontend::Dialect::Js,
+        crate::frontend::Goal::Detect,
+    )
+    .expect("parses");
     let ir = crate::codegen::lower(&program).expect("lowers");
     let wasm = crate::emit::emit(
         &ir,

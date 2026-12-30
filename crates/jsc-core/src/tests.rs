@@ -9,7 +9,12 @@ use crate::run::{Capture, Sinks, run};
 
 #[test]
 fn compile_and_run_evaluates_numeric_expression() {
-    let program = crate::frontend::parse("1 + 2", crate::frontend::Dialect::Js).expect("parse");
+    let program = crate::frontend::parse(
+        "1 + 2",
+        crate::frontend::Dialect::Js,
+        crate::frontend::Goal::Detect,
+    )
+    .expect("parse");
     let ir = crate::codegen::lower(&program).expect("lower");
     let wasm = crate::emit::emit(
         &ir,

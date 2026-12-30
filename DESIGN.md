@@ -79,7 +79,8 @@ JS source ──▶ swc AST ──▶ IR ──────────▶ wasm 
 
 1. **frontend** (`frontend.rs`) — hands the source to `swc_ecma_parser` with
    `Syntax::Es(EsSyntax::default())` (`Dialect::Js`) or
-   `Syntax::Typescript(TsSyntax::default())` (`Dialect::Ts`) and returns a
+   `Syntax::Typescript(TsSyntax::default())` (`Dialect::Ts`), parses it with a
+   `Goal` (`Script`, `Module`, or `Detect`, §7.11) and returns a
    `swc_ecma_ast::Program`. A fatal parse error, or else the first recoverable
    error swc collected (e.g. a strict-mode early error), becomes a spanned
    `CompileError` (§8), as does an early error only visible in the source
@@ -4831,9 +4832,8 @@ missing or extra initializer, a `for-in` head and `await using` outside an
 `await` context (a static block included); `codegen/early.rs` adds the
 rest, each a spanned `SyntaxError`:
 
-- either form directly in `main`'s outermost statement list (the Script top
-  level, or a program swc classifies as a module for its top-level `await`)
-  or directly in a `case` / `default` clause's statement list
+- either form directly in a Script's outermost statement list (a module's is
+  a using scope, §7.11) or directly in a `case` / `default` clause's statement list
   (`` `using` declarations are not allowed at the top level of a script ``,
   `` .. directly in a `case` or `default` clause ``);
 - the `const` rules for the bound names: their names join the lexical names
@@ -5211,6 +5211,38 @@ it, §13: about 8 rows, e.g. `using-for-statement.js`,
   `disposeAsync` name, including unrelated user methods. Default: keep (sound
   and cheap; those programs only get the disposal bodies).
 
+### 7.11 Modules (phase 5d)
+
+Design: design/modules.md. Stage M0 is implemented: the module goal for a
+single module. `import` declarations, re-exports (`export … from`,
+`export * from`) and `import.meta` are spanned "not supported yet" errors, and
+`import()` is unsupported.
+
+- **Goal** (`frontend::Goal`). `Detect` parses as a Script; if that fails on an
+  import / export declaration or `import.meta`, or the source is a valid
+  module with a top-level `await`, `for await` or `await using`, it parses as a
+  Module. The CLI maps extensions and flags to a goal (§9).
+- **Body** (`codegen/module.rs`). Module code lowers into `main` like a
+  script's, with these differences: top-level `this` is `undefined` and does
+  not open the global object; `var`s and functions are never global-object
+  properties; the lexical bindings are declared up front, in their TDZ
+  (`lower_module_stmts`), so a read before the declaration throws instead of
+  falling back to the global object; `using` / `await using` are allowed at the
+  top level. An export declaration is the declaration it holds; an anonymous
+  default export binds the hidden name `*default*` and takes the `name`
+  `"default"`.
+- **Early errors** (`codegen/early.rs`, `module::check_exports`), beyond swc's:
+  a top-level name declared twice (functions are lexical, imports included), a
+  duplicate export name, `export { x }` of an undeclared name, an export name
+  with a lone surrogate, an import bound to `eval` / `arguments`, and an
+  `export { … }` followed by a token on the same line without `;`.
+- **Preload scripts** (`codegen::lower_all`). Scripts evaluated before the
+  entry in the same realm. Each program is a unit of `main`: its own function
+  table, module-cell range and capture analysis over shared locals, arity `K`
+  and `GlobalFacts`. A preload's `var`s and functions are always global-object
+  properties, and its top-level `let` / `const` / `class` bindings are module
+  cells the later programs resolve before the global object.
+
 ---
 
 ## 8. Diagnostics
@@ -5297,6 +5329,12 @@ inserts a `;` in a `for` head).
 | `jsc -p SRC` / `--print SRC` | compile inline source with `print_completion` and run it; the module prints the completion value (last expression statement) after the final drain |
 | `jsc build FILE -o OUT` | write the wasm command module to `OUT` (default options); `-o -` writes to stdout. The artifact is a self-contained WASI preview-1 command (§6.1): `wasmtime run OUT`, `node:wasi` (`version: 'preview1'`, `wasi.start(instance)`) or `@cdlab/jsc`'s polyfill run it |
 
+`--module` / `--script` force the source's goal (§7.11). Without them `.mjs` /
+`.mts` files are modules, `.cjs` / `.cts` files scripts, and everything else is
+a script unless it uses module syntax. `-p` with a module is an error (a module
+has no completion value). `--preload FILE` (repeatable) evaluates a script
+first, in the same realm. `jsc build` takes the same three flags.
+
 Exactly one of `-e`, `-p`, or `FILE` is required (a clap argument group);
 `-e`/`-p`/`-o` accept values beginning with `-` (`jsc -p "-0"`). `console.log`
 writes each line to stdout with one `fd_write` while the module runs. The CLI
@@ -5335,9 +5373,9 @@ Errors are printed to stderr.
   and probes every other include together with `sta.js` + `assert.js` (`doneprintHandle.js`
   after the host `print` prelude, as async tests use it); only the includes
   that compile are usable, and it prints their list.
-- **Eligibility** (`filter.rs`). A test is skipped when it has a `module`,
-  `CanBlockIsFalse`, or `CanBlockIsTrue` flag (or a `resolution`-phase
-  negative), is `noStrict`-only, uses a feature listed in
+- **Eligibility** (`filter.rs`). A test is skipped when it has a
+  `CanBlockIsFalse` or `CanBlockIsTrue` flag or a `resolution`-phase
+  negative (imports are not supported yet, §7.11), is `noStrict`-only, uses a feature listed in
   `tests/test262/unsupported-features.txt` (exact names or `prefix*`), or needs a
   harness include that is not usable (`async` tests implicitly need
   `doneprintHandle.js`). A test flagged both `raw` and `async` is skipped as
@@ -5367,7 +5405,11 @@ Errors are printed to stderr.
   members (`createRealm`, `evalScript`, `gc`, `agent`) stay absent and their
   tests are denied by feature (`cross-realm`, `host-gc-required`,
   `Atomics`).
-- **Outcome** (`outcome.rs`). Each test runs as `jsc FILE` with a timeout
+- **Module tests.** A `module` test runs from its own path as `jsc --module
+  --preload HARNESS FILE`, `HARNESS` being the assembled text above without the
+  test source; every other test runs with `--script`.
+- **Outcome** (`outcome.rs`). A parse-negative test does not pass on a
+  "not supported yet" error. Each test runs with a timeout
   (default 10 s), stdout and stderr captured to files; exit codes map to pass /
   fail / compile-error / timeout, with negative tests matched on parse versus
   runtime phase and the uncaught error name (builtin errors render as
@@ -5566,20 +5608,21 @@ Each item below is current behaviour of this tree.
 **Input & semantics model**
 
 - TypeScript is type-stripped, never type-checked; `.tsx`/JSX is rejected.
-- A single script is compiled; there are no ES modules (`import`/`export`) and
-  no `import()`.
+- A single module or script is compiled (§7.11): `import` declarations,
+  re-exports, `import.meta` and `import()` are compile errors.
+- Top-level `await` drains the microtask queue until its promise settles
+  instead of suspending the module, so jobs run ahead of code after it.
 - Strict-mode semantics only: sloppy-mode constructs (`with`, implicit globals)
   are rejected or throw, and the test262 runner skips `noStrict` tests.
-- Early errors are checked for strict scripts only: the ones a test262
+- Early errors are checked for strict scripts and modules: the ones a test262
   negative test reaches only through `eval`, the `Function` constructor or
-  `$262.evalScript` (175 rows; `eval` is absent and `Function` throws), the
-  sloppy-mode ones (`noStrict`, skipped) and the module-goal ones (`module`,
-  skipped) are not checked.
+  `$262.evalScript` (175 rows; `eval` is absent and `Function` throws) and the
+  sloppy-mode ones (`noStrict`, skipped) are not checked.
 - TDZ is not enforced for `switch` case-clause bindings: a `let`/`const`
   declared in one clause and read before its declaration (textually earlier,
   or from a clause its declaration was skipped by) resolves to the enclosing
   binding (or the global object), or reads the uninitialized local. A
-  read in `main`'s own code of a top-level `let`/`const`/`class` before its
+  read in a script's own top-level code of a top-level `let`/`const`/`class` before its
   declaration is a global-object lookup (a `ReferenceError` unless the
   global object has that property).
 - A top-level function declaration is not assignable (`f = ..` is a compile
@@ -5851,10 +5894,10 @@ steps.
   destructuring assignment anywhere, tagged templates, labeled statements,
   `super` property assignment (phase 5a, done).
 - Early errors (phase 5c, done for strict scripts; the `eval` /
-  `Function` / sloppy / module ones stay open, §13).
+  `Function` / sloppy ones stay open, §13).
 - ES modules: `import`/`export` across files, bundled at compile time into one
   module.
-- ES modules: see design/modules.md (design, pending approval).
+- ES modules: see design/modules.md (stage M0 done, §7.11; M1-M4 open).
 - `RegExp` (phase 5b, done: design/regexp.md, §6.2, §7.9); `BigInt`
   (phase 5b, done: §6.10).
 - Binary data: `ArrayBuffer`, typed arrays (incl. `Float16Array` and the
