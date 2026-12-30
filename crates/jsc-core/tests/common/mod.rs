@@ -131,9 +131,34 @@ pub(crate) fn assert_runs(src: &str) {
     assert_eq!(done.code, 0, "`{src}` failed: {}", done.stderr);
 }
 
-/// `src`'s completion value as rendered text.
+/// `src` with its last statement, an expression, printed; `None` unless `src`
+/// is a module, which has no completion value.
+fn printing_last_expression(src: &str) -> Option<String> {
+    use jsc_core::frontend::{Dialect, Goal, Program, parse};
+    use swc_common::Spanned;
+    use swc_ecma_ast::{ModuleItem, Stmt};
+
+    let Ok(Program::Module(module)) = parse(src, Dialect::Js, Goal::Detect) else {
+        return None;
+    };
+    let ModuleItem::Stmt(Stmt::Expr(last)) = module.body.last()? else {
+        panic!("`{src}` does not end in an expression");
+    };
+    // The spans count from 1.
+    let at = |pos: swc_common::BytePos| usize::try_from(pos.0).expect("a source offset") - 1;
+    let span = last.expr.span();
+    let (before, expr) = (&src[..at(span.lo)], &src[at(span.lo)..at(span.hi)]);
+    Some(format!("{before}console.log({expr});"))
+}
+
+/// `src`'s completion value, or the value of a module's last statement, as
+/// rendered text.
 pub(crate) fn eval_text(src: &str) -> String {
-    let done = exec(src, true).expect("program should compile and not trap");
+    let done = match printing_last_expression(src) {
+        Some(printing) => exec(&printing, false),
+        None => exec(src, true),
+    };
+    let done = done.expect("program should compile and not trap");
     assert_eq!(done.code, 0, "`{src}` failed: {}", done.stderr);
     // The completion follows anything the program printed itself.
     let printed = if src.contains("console") {

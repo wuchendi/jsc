@@ -77,11 +77,6 @@ pub(super) enum Machine {
 }
 
 impl Machine {
-    /// Whether `await` suspends the body.
-    pub(super) fn awaits(self) -> bool {
-        self != Self::Generator
-    }
-
     /// Whether the function owns a `prototype` its objects inherit.
     pub(super) fn has_prototype(self) -> bool {
         self != Self::Async
@@ -194,6 +189,7 @@ impl LowerCtx<'_> {
                 let node = self.lower_expr(expr)?;
                 body.push(IrStmt::Return(Some(node)));
             }
+            BodyKind::Module(unit) => self.lower_module_top(unit, &mut body)?,
         }
 
         // A derived constructor falling off its end returns `this`, which must
@@ -915,6 +911,23 @@ impl LowerCtx<'_> {
                 value: Box::new(IrNode::Local(func)),
             },
         ]))
+    }
+
+    /// Lift the body of the module `unit` to a function, async when it has a
+    /// top-level `await`, and return the [`IrNode::FuncValue`] building it.
+    pub(super) fn lower_module_body(&mut self, unit: &Unit<'_>) -> anyhow::Result<IrNode> {
+        let machine = unit
+            .awaits
+            .then_some((Machine::Async, swc_common::DUMMY_SP));
+        let name = JsStr::default();
+        self.lower_lifted(
+            &[],
+            BodyKind::Module(unit),
+            &name,
+            FnKind::Plain,
+            true,
+            machine,
+        )
     }
 
     /// Lower a nested `function foo(){ .. }` declaration in place (outside a

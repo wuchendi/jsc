@@ -642,3 +642,193 @@ fn link_errors() {
         assert!(error.contains(expected), "`{src}`: {error}");
     }
 }
+
+/// Run `module`, which can import `files`; its exit code, stdout and stderr.
+fn outcome(module: &str, files: &[(&str, &str)]) -> (i32, String, String) {
+    execute(&[], module, files)
+}
+
+#[test]
+fn a_top_level_await_interleaves_with_microtasks() {
+    prints(
+        "Promise.resolve().then(() => console.log(1)).then(() => console.log(2)); \
+         await 0; console.log(3)",
+        "1\n3\n2\n",
+    );
+    prints(
+        "const order = []; const p = Promise.reject(new Error('e')); \
+         try { await p } catch (e) { order.push(e.message) } \
+         for await (const x of [1, Promise.resolve(2)]) order.push(x); \
+         { await using r = { async [Symbol.asyncDispose]() { order.push('d') } }; } \
+         export const y = await order.length; console.log(order.join(), y)",
+        "e,1,2,d 4\n",
+    );
+}
+
+#[test]
+fn an_async_body_keeps_module_semantics() {
+    prints(
+        "f(); await 0; let x = 1; f(); await 0; x = 2; f(); \
+         function f() { try { console.log(x) } catch (e) { console.log(e.name) } } \
+         var v; v = await 5; class A { static s = v; m() { return x } } \
+         console.log(this, typeof v, A.s, new A().m(), (() => this)())",
+        "ReferenceError\n1\n2\nundefined number 5 2 undefined\n",
+    );
+    prints(
+        "const fs = []; for (let i = 0; i < 3; i++) { await i; fs.push(() => i) } \
+         console.log(fs.map((f) => f()).join())",
+        "0,1,2\n",
+    );
+}
+
+#[test]
+fn an_importer_waits_for_async_dependencies() {
+    prints_with(
+        "import { a } from './a.js'; import './b.js'; console.log('main', a)",
+        &[
+            (
+                "/a.js",
+                "console.log('a1'); export let a = await 7; console.log('a2')",
+            ),
+            ("/b.js", "console.log('b')"),
+        ],
+        "a1\nb\na2\nmain 7\n",
+    );
+}
+
+#[test]
+fn async_parents_run_in_evaluation_order() {
+    // `slow` settles last, so `p2` runs before `p1`; `main` waits for both.
+    prints_with(
+        "import './p1.js'; import './p2.js'; import './p3.js'; console.log('main')",
+        &[
+            ("/slow.js", "await 0; await 0; await 0; console.log('slow')"),
+            ("/fast.js", "await 0; console.log('fast')"),
+            ("/p1.js", "import './slow.js'; console.log('p1')"),
+            (
+                "/p2.js",
+                "import './fast.js'; console.log('p2'); await 0; console.log('p2 end')",
+            ),
+            ("/p3.js", "import './fast.js'; console.log('p3')"),
+        ],
+        "fast\np2\np3\nslow\np2 end\np1\nmain\n",
+    );
+}
+
+#[test]
+fn cycles_with_async_modules_finish() {
+    prints_with(
+        "import { a } from './a.js'; console.log('main', a)",
+        &[
+            (
+                "/a.js",
+                "import { b } from './b.js'; export const a = await b + 1; console.log('a')",
+            ),
+            (
+                "/b.js",
+                "import { a } from './a.js'; await 0; export const b = 1; \
+                 try { a } catch (e) { console.log(e.message) }",
+            ),
+        ],
+        "Cannot access 'a' before initialization\na\nmain 2\n",
+    );
+    // `b` runs while `slow`, which only `a` waits for, is suspended.
+    prints_with(
+        "import './a.js'; console.log('main')",
+        &[
+            (
+                "/a.js",
+                "import { s } from './slow.js'; import './b.js'; \
+                 export function f() { return s } console.log('a', f())",
+            ),
+            ("/slow.js", "await 0; export const s = 1"),
+            (
+                "/b.js",
+                "import { f } from './a.js'; try { f() } catch (e) { console.log(e.name) }",
+            ),
+        ],
+        "ReferenceError\na 1\nmain\n",
+    );
+}
+
+#[test]
+fn an_async_rejection_stops_its_importers() {
+    let files = [
+        (
+            "/a.js",
+            "import './c.js'; await 0; console.log('a'); throw new TypeError('no')",
+        ),
+        ("/b.js", "import './a.js'; console.log('b')"),
+        ("/c.js", "await 0; console.log('c')"),
+    ];
+    let (code, stdout, stderr) = outcome(
+        "import './b.js'; import './c.js'; console.log('main')",
+        &files,
+    );
+    assert_eq!((code, stdout.as_str()), (1, "c\na\n"));
+    assert!(
+        stderr.starts_with("Uncaught ") && stderr.contains("TypeError: no"),
+        "{stderr}"
+    );
+    // A synchronous error ends the evaluation; what is suspended goes on.
+    let (code, stdout, stderr) = outcome(
+        "import './c.js'; import './d.js'; import './e.js'; console.log('main')",
+        &[
+            files[2],
+            ("/d.js", "throw 1"),
+            ("/e.js", "console.log('e')"),
+        ],
+    );
+    assert_eq!(
+        (code, stdout.as_str(), stderr.as_str()),
+        (1, "c\n", "Uncaught 1\n")
+    );
+}
+
+#[test]
+fn an_unsettled_await_exits_with_13() {
+    let warning = "Warning: unsettled top-level await\n";
+    for files in [&[][..], &[("/x.js", "await new Promise(() => {})")]] {
+        let main = if files.is_empty() {
+            "console.log(1); await new Promise(() => {}); console.log(2)"
+        } else {
+            "import './x.js'; console.log(2)"
+        };
+        let (code, stdout, stderr) = outcome(main, files);
+        let expected = if files.is_empty() { "1\n" } else { "" };
+        assert_eq!(
+            (code, stdout.as_str(), stderr.as_str()),
+            (13, expected, warning)
+        );
+    }
+    // An unhandled rejection is the more likely cause, so it is what is reported.
+    let (code, _, stderr) = outcome("Promise.reject(3); await new Promise(() => {})", &[]);
+    assert_eq!((code, stderr.as_str()), (1, "Uncaught (in promise) 3\n"));
+}
+
+#[test]
+fn a_module_error_is_reported_after_the_microtasks() {
+    let (code, stdout, stderr) = outcome(
+        "Promise.resolve().then(() => console.log('job')); throw new Error('end')",
+        &[],
+    );
+    assert_eq!((code, stdout.as_str()), (1, "job\n"));
+    assert!(stderr.contains("Error: end"), "{stderr}");
+}
+
+#[test]
+fn evaluation_ignores_patched_builtins() {
+    let files = [
+        ("/a.js", "await 0; console.log('a')"),
+        ("/b.js", "import './a.js'; console.log('b')"),
+    ];
+    let (code, stdout, stderr) = execute(
+        &[
+            "Promise.prototype.then = Array.prototype.push = () => { throw 1 }; \
+           Object.defineProperty(Object.prototype, 'next', { set() { throw 2 } })",
+        ],
+        "import './b.js'; console.log('main')",
+        &files,
+    );
+    assert_eq!((code, stdout.as_str()), (0, "a\nb\nmain\n"), "{stderr}");
+}

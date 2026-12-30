@@ -173,26 +173,39 @@ impl LowerCtx<'_> {
         })
     }
 
-    /// Lower a module's top level: `body` is all of it, `top_stmts` what is
-    /// not a function declaration (those are lowered on their own). Its
+    /// Lower the statements of the module `unit` into the current frame, the
+    /// function declarations excepted (those are lowered on their own). Its
     /// lexical bindings are in their TDZ from the start, and it is a using
     /// scope, like the list of [`Self::lower_stmts`].
-    pub(super) fn lower_module_stmts(
+    pub(super) fn lower_module_top(
         &mut self,
-        body: &[Stmt],
-        top_stmts: &[&Stmt],
+        unit: &Unit<'_>,
         out: &mut Vec<IrStmt>,
     ) -> anyhow::Result<()> {
-        let awaits = using::using_declarators(body);
+        self.module_frame = Some(self.top());
+        self.declare_top_vars(unit, out);
+        let awaits = using::using_declarators(unit.body);
         self.using_scope(&awaits, out, |this, out| {
             let start = out.len();
-            let lexical = this.predeclare_lexical(body, out);
-            for stmt in top_stmts {
+            let lexical = this.predeclare_lexical(unit.body, out);
+            for stmt in &unit.top_stmts {
                 this.lower_stmt(stmt, out)?;
             }
             this.settle_lexical(&lexical, out, start);
             Ok(())
         })
+    }
+
+    /// Bind the hoisted `var`s of `unit` to `undefined` in the current frame
+    /// ([`Layout::instantiate`] did that for a module's shared ones).
+    pub(super) fn declare_top_vars(&mut self, unit: &Unit<'_>, out: &mut Vec<IrStmt>) {
+        for (name, id) in &unit.top_vars {
+            let local = self.declare(name, true, *id);
+            self.frame().var_ids.insert(*id);
+            if !unit.module || self.module_slot_for_local(local).is_none() {
+                self.push_binding(local, IrNode::Undefined, out);
+            }
+        }
     }
 
     /// [`Self::lower_stmts`] once the list's lexical bindings (ids `lexical`)
@@ -628,7 +641,20 @@ impl LowerCtx<'_> {
                     parent,
                     proto,
                 });
-                Some((parent, proto))
+                if self.frame().env_backed {
+                    // A computed member name may suspend: copies made by an
+                    // assignment are kept in the generator's frame then.
+                    let copies = (self.fresh(), self.fresh());
+                    for (local, from) in [(copies.0, parent), (copies.1, proto)] {
+                        seq.push(IrNode::Assign {
+                            local,
+                            value: Box::new(IrNode::Local(from)),
+                        });
+                    }
+                    Some(copies)
+                } else {
+                    Some((parent, proto))
+                }
             }
         };
 

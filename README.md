@@ -53,6 +53,7 @@ Running a program keeps its native code in wasmtime's cache directory (`~/.cache
 | `0` | success |
 | `1` | uncaught exception (`Uncaught <value>` on stderr), runtime trap, or I/O failure |
 | `2` | compile error (a caret diagnostic pointing at the source span) or invalid command line |
+| `13` | a top-level `await` that nothing can settle |
 
 ```console
 $ jsc -e 'throw new TypeError("boom")'

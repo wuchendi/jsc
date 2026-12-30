@@ -528,6 +528,7 @@ pub(super) fn collect_strings(program: &IrProgram) -> (StrOffsets, i32) {
         .chain(bigints.then(bigint::op_strings).into_iter().flatten())
         .chain(dtoa::STRINGS)
         .chain(render::STRINGS)
+        .chain((program.entry == EntryKind::AsyncModule).then_some(UNSETTLED_AWAIT))
         .chain([STACK_KEY, STACK_OVERFLOW_MSG, STACK_OVERFLOW_STACK])
         .chain(FN_KEYS)
         .chain(builtins::gated_strings(
@@ -1261,8 +1262,7 @@ pub(super) fn collect_node<'a>(node: &'a IrNode, strs: &mut Strs<'a>) {
         }
         // The promise primitives carry only sub-expressions to walk.
         IrNode::PromiseResolve(operand)
-        | IrNode::PromiseReject(operand)
-        | IrNode::Await(operand) => collect_node(operand, strs),
+        | IrNode::PromiseReject(operand) => collect_node(operand, strs),
         IrNode::PromiseThen {
             promise,
             on_fulfilled,

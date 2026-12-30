@@ -464,12 +464,16 @@ None is exported.
 
 **Exports.** Exactly `_start: () -> ()` and `memory` (§6.8).
 
-**`_start`.** The command entry point calls `main` and keeps its result. Unless
-`main` left an exception pending, it drains the microtask queue (the guest
-`__drain()`, §6.7). A pending exception is then reported as one
+**`_start`.** The command entry point calls `main`, keeps its result and drains
+the microtask queue (the guest `__drain()`, §6.7), except when a script left an
+exception pending. An uncaught exception is then reported as one
 `Uncaught <value>` line on fd 2 and `proc_exit(1)`; otherwise the first
 unhandled rejection (`__first_unhandled()`, the oldest by creation `seq`)
-is reported as `Uncaught (in promise) <value>` the same way. On a clean finish, a module compiled with `CompileOptions::print_completion`
+is reported as `Uncaught (in promise) <value>` the same way. In a module graph
+with a top-level `await` (`EntryKind::AsyncModule`, §7.11) `main` returns the
+promise of the evaluation: a rejection of it is an uncaught exception, and when
+it is still pending, with no unhandled rejection to report, `Warning: unsettled
+top-level await` goes to fd 2 and the program ends with `proc_exit(13)`. On a clean finish, a module compiled with `CompileOptions::print_completion`
 renders the completion value as one line on fd 1 (`jsc -p`, §9); the default
 emit discards it. Finally `_start` flushes a line left unfinished on fd 1 and
 returns (exit code `0`). Every `console.log` argument is evaluated before
@@ -1380,7 +1384,7 @@ function-index order:
 | output (§6.9) | `__out_reserve(need)`, `__path_reserve(need)`, `__refs_reserve(need)`, `__out_byte(b)`, `__out_cp(cp)`, `__out_str(s)`, `__out_uint(n)`, `__out_flush(fd)`, `__report(fd, prefix, v)` |
 | renderer (§6.9) | `__render_top(v)`, `__render(v, depth)`, `__render_heap(p, depth)`, `__render_array(p, depth)`, `__render_object(p, depth)`, `__render_function(p, depth)`, `__render_props(..)`, `__render_entry(e, quote, first, open, depth)`, `__render_key(key, quote)`, `__render_lookup(o, key)`, `__heap_object(v)`, `__str_of(v)`, `__fn_name(v)`, `__date_text(v)` |
 | entry | `_start` (§4.2) |
-| promise engine (§6.7), after the Unicode and libm helpers | `__promise_new(proto)`, `__promise_enqueue(rec)`, `__promise_react(p, on_f, on_r, result, kind)`, `__promise_settle(p, state, v)`, `__promise_then(p, on_f, on_r)`, `__promise_resolve(v)`, `__promise_reject(v)`, `__promise_finally(p, on_finally)`, `__run_job(rec)`, `__drain()`, `__first_unhandled()`, `__promise_await(v)`, `__promise_resolving(p)`, `__async_spawn(gen)`, `__async_drive(gen, result, sent)` |
+| promise engine (§6.7), after the Unicode and libm helpers | `__promise_new(proto)`, `__promise_enqueue(rec)`, `__promise_react(p, on_f, on_r, result, kind)`, `__promise_settle(p, state, v)`, `__promise_then(p, on_f, on_r)`, `__promise_resolve(v)`, `__promise_reject(v)`, `__promise_finally(p, on_finally)`, `__run_job(rec)`, `__drain()`, `__first_unhandled()`, `__promise_resolving(p)`, `__async_spawn(gen)`, `__async_drive(gen, result, sent)` |
 | allocator and collector (§5.6, §5.7), after the promise engine | `__alloc_small(class)`, `__gc_take_pages(k)`, `__gc_release_pages(base, k)`, `__gc_sweep()`, `__gc_collect()`, `__gc_visit(ref)`, `__gc_trace(block)`, `__gc_drain()`, `__alloc_fixed(size)` |
 | binary data (`emit/binary.rs`, `Group::Binary`, below), after the extra helpers | `__ab_alloc(size)`, `__render_binary(p, depth)` (§6.9), `__dv_length(view)`, `__ta_length(o)`, `__ta_oob(o)`, `__ta_validate(o, name)`, `__ta_canonical(key)` (§6.3), `__ta_get(o, i)`, `__ta_set(o, i, n)`, `__ta_set_value(o, i, v)`, `__ta_index_get(o, k)`, `__ta_index_set(o, k, v)` (§6.3), `__raw_load(addr, kind, swap)`, `__raw_store(addr, kind, n, swap)`, `__f16_encode(x)`, `__f16_decode(h)` |
 | RegExp engine (`emit/regexp/`, `Group::Regexp`, design/regexp.md §3), the last group | `__rx_compile(src, flags)` — validate and compile a pattern string under a flags string into a program block (`0` with the `SyntaxError` or out of memory pending); `__rx_flags(flags)` — the flag bits (`d g i m s u v y` = `1 … 128`), `-1` when invalid; `__rx_match(prog, s, at, caps)` — run a program on a string from unit index `at`, `1` with the capture slots in `caps` (a `TYPE_RAW` block of `2 · ncap + nregs` i32 slots: the captures' `(start, end)`, `-1` unset, then the loop registers), `0` on failure or with the backtrack-stack `RangeError` / out of memory pending; `__rx_canon(cp, mode)` — `Canonicalize` (`mode` `1`: simple case folding over `FOLD`, `0`: the non-unicode `toUppercase` rule), a leaf; `__rx_class_has(prog, class, cp)` — binary search of a class's ranges, a leaf; `__rx_load_fold()` — the block of segment `0` (§4.2), and likewise `__rx_load_props()`, `__rx_load_strings()`, `__rx_load_names()` for segments `1`–`3` (called by the property-escape resolution and the class compiler); `__rx_validate(src, bits)` — the guest port of the compile-time parser: `0`, a `SyntaxIssue` message key, or `1` when out of memory; then the object helpers of `emit/builtins/regexp.rs` (design/regexp.md §3.2): `__rx_alloc(proto)` — `RegExpAlloc`, a `CLASS_REGEXP` object (§5.2) whose own `lastIndex` is already `0` (the `Set` of `RegExpInitialize` on a fresh object is unobservable), program `0`; `__rx_init(r, pattern, flags)` — `RegExpInitialize`: `ToString` of both (`undefined` is `""`), `__rx_compile`, the slots; `__rx_exec(r, s)` — `RegExpBuiltinExec` (§7.9 `RegExp` row): the array of captures with `index`, `input`, `groups` or `null`; `__rx_exec_generic(r, s)` — `RegExpExec`: `Get(R, "exec")` always, the intact `%RegExp.prototype.exec%` on a `RegExp` runs `__rx_exec` directly, another callable is called and must return an object or `null`; `__rx_literal(cell, src, flags)` — a literal's evaluation: the program its module cell caches (compiled on first use), a fresh `RegExp` over `%RegExp.prototype%`; `__rx_escape(src)` — `EscapeRegExpPattern` (`/` outside a class and line terminators escaped, the empty pattern `(?:)`), shared by `source` and the renderer; `__rx_name(src, start, end, space)` — the id of a property name (units `start .. end` of the pattern) in a `NAMES` namespace, `-1` when absent, a leaf shared by `__rx_validate` and the guest parser (`NAMES` loaded by the caller). The Symbol methods (`emit/builtins/regexp_symbols.rs`) share inline emitters rather than helpers: `read_flags` (`ToString(Get(rx, "flags"))` and its `g` / `u`-or-`v` bits), `last_index_to_length`, `set_last_index` (a strict `Set`), `advance_string_index` (`AdvanceStringIndex`), `species_constructor` (`SpeciesConstructor(rx, %RegExp%)`) `[@@replace]` / `[@@split]` (the same file, part 2) also use them; their replacement templates go through the `GetSubstitution` emitter the String `replace` / `replaceAll` share (`string.rs` `emit_substitution`) |
@@ -2431,11 +2435,8 @@ promise operation calls the host.
   when both the microtask queue and `$__fin_jobs` are empty. The checkpoints
   are host-agnostic (no timers, no host hook): a cleanup job runs only after
   a collection queued it and some later `__drain()` reaches a checkpoint.
-  Top-level `await v` takes `PromiseResolve(%Promise%, v)`, marks that
-  promise handled, drains, and yields the fulfillment value (a rejection
-  surfaces as an uncaught throw). After `main` returns normally
-  `_start` drains whatever remains, so unawaited `then` chains run. If `main`
-  ends with a pending exception, the queue is not drained.
+  `_start` drains once, after `main` returns; if a script's `main` ends with a
+  pending exception, the queue is not drained.
 - **Unhandled rejections.** A rejection of a promise with no reaction and no
   `HANDLED` flag links it into the rejected list (`$__rejected_head`,
   `rejected_next`, flag `IN_REJECTED_LIST`). After the final drain,
@@ -4082,8 +4083,8 @@ catch binding).
   assignment target (`for (a of xs)`, `for (o.p of xs)`, `for ([a] of
   xs)`, `for ({a} of xs)`) as the first body statement, so a throwing
   assignment closes the iterator.
-- **`for await`** (in async functions, async generators and the top level of
-  `main`) has `for-of`'s shape and head forms over an async record (§7.8):
+- **`for await`** (in async functions, async generators and the top level of a
+  module) has `for-of`'s shape and head forms over an async record (§7.8):
   each step awaits `next()`, then checks the result is an object; an abrupt
   body exit calls `return()` (if any) and awaits it, a normal completion
   then requiring an object result while a throw completion discards any
@@ -4708,7 +4709,7 @@ rejects that promise instead of throwing. An `async` arrow keeps arrow
 semantics: no `prototype`, not a constructor, and `arguments` / `new.target`
 are the enclosing function's, and so is `this` (§7.4). All generator control-flow support applies to `await`; a rejected
 awaited promise throws into the body at the `await`, so `try`/`catch` around
-`await` works. Top-level `await` is supported in `main`.
+`await` works. A module with a top-level `await` has such a body (§7.11).
 
 **Async generators.** An `async function*` (in every position a `function*`
 may take, including `async *m(){}` methods) compiles like a generator whose
@@ -4849,8 +4850,7 @@ rest, each a spanned `SyntaxError`:
   by a `let` / `const` / `class` / `var` / function of the same scope or by a
   parameter of the function whose body list holds it, and a `for (using x
   of ..)` name redeclared by `var` in the body are the existing `already
-  declared` errors. `await using` in a nested block of `main` is allowed
-  (jsc's top-level `await`, Q2).
+  declared` errors.
 
 A `using` binding resolves like a `const` (an immutable binding in
 `lexical_bindings`, declared on scope entry in its TDZ, `NamedEvaluation` of
@@ -5208,9 +5208,8 @@ it, §13: about 8 rows, e.g. `using-for-statement.js`,
 
 - **Q1** — resolved: `CLASS_DISPOSABLE_STACK = 11` for both families, the
   async bit in `state` (§7.10.4).
-- **Q2** — `await using` in a nested block of `main` (jsc's top-level
-  `await` extension; a script forbids it). Default: allowed wherever `main`
-  allows `await`; the outermost list still rejects both forms.
+- **Q2** — resolved: a top-level `await using` makes the source a module
+  (§7.11).
 - **Q3** — a write to a `using` binding is a compile error, as for `const`
   (the spec throws `TypeError` at run time). Kept: changing it belongs to
   the `const`-wide run-time `TypeError` change planned for phase 5d (a known
@@ -5221,10 +5220,10 @@ it, §13: about 8 rows, e.g. `using-for-statement.js`,
 
 ### 7.11 Modules (phase 5d)
 
-Design: design/modules.md. Stages M0 (the module goal) and M1 (the static
-graph, linking and namespace objects) are implemented. `import.meta` and
-import attributes are spanned "not supported yet" errors, `import()` is
-unsupported, and a top-level `await` drains the microtask queue in place (§6.7).
+Design: design/modules.md. Stages M0 (the module goal), M1 (the static graph,
+linking and namespace objects) and M2 (top-level `await`) are implemented.
+`import.meta` and import attributes are spanned "not supported yet" errors, and
+`import()` is unsupported.
 
 - **Goal** (`frontend::Goal`). `Detect` parses as a Script; if that fails on an
   import / export declaration or `import.meta`, or the source is a valid
@@ -5246,17 +5245,31 @@ unsupported, and a top-level `await` drains the microtask queue in place (§6.7)
   hidden identifier for the binding itself, as is the callee of `ns.f()` when
   `f` is a function without `this`; so a program that uses its namespaces only
   this way creates no namespace object.
-- **Lowering** (`codegen::lower_all`). The static graph has no top-level
-  concurrency to observe, so the module bodies are lowered one after the other
-  into `main`, in evaluation order: there is no evaluator at run time, and an
-  exception ends the program as in a script. `Layout` fixes, before any body is
+- **Lowering** (`codegen::lower_all`). A graph without a top-level `await` has
+  no concurrency to observe, so the module bodies are lowered one after the
+  other into `main`, in evaluation order: there is no evaluator at run time.
+  After an exception the queued microtasks still run (§4.2). `Layout` fixes, before any body is
   lowered, the index of every top-level function and the module cell (§7.1) of
   every binding another module refers to; an importer reads the exporter's cell
   (a live binding), or calls its function declaration directly. The read is
   TDZ-checked unless the exporter completes before anything of the importer
-  runs, i.e. comes before the first module of the importer's cycle. Before the
+  runs, i.e. comes before the first module of the importer's cycle (with a
+  top-level `await` a module of a cycle can run while one the cycle waits for is
+  suspended, so then every read is checked). Before the
   first module body, the `var` cells are set to `undefined` and the namespace
   objects are created.
+- **Top-level `await`** (`codegen/evaluator.rs`). In a graph where any module
+  has a top-level `await`, `for await` or `await using`, every module body is
+  lifted to an arrow function in the module cell `*body*`: an `async` one
+  (§7.8) where the module has the `await`, else an ordinary one. One more
+  program, `evaluator.js`, is compiled in after the modules, with a record per
+  module holding its body and requests; it runs `Evaluate` of ECMA-262
+  §16.2.1.6 (the depth-first walk with its cycle roots, and
+  `AsyncModuleExecutionFulfilled` / `Rejected` with the evaluation order), so a
+  module that waits for nothing suspended runs meanwhile. It uses no builtin,
+  which preload scripts could have patched. Its last expression, the promise of
+  the evaluation, is what `main` returns. A single module needs no records: the
+  evaluator only calls its body.
 - **Namespace objects** (`emit/props/namespace.rs`) are `TYPE_PROXY` blocks
   (§6.11) of class `PROXY_CLASS_NAMESPACE`: the property helpers already hand a
   proxy to the `__proxy_*` helpers, whose first arm answers for a namespace.
@@ -5266,11 +5279,10 @@ unsupported, and a top-level `await` drains the microtask queue in place (§6.7)
   throws the `ReferenceError`. The arms, `__ns_new` and `__ns_value` exist only
   in a program with an `IrNode::Namespace` (`ProxyGate::Namespaces`). It renders
   as `[Module: null prototype] { a: 1, b: <uninitialized> }`.
-- **Body** (`codegen/module.rs`). Module code lowers into `main` like a
-  script's, with these differences: top-level `this` is `undefined` and does
+- **Body** (`codegen/module.rs`). Module code lowers like a script's, with these differences: top-level `this` is `undefined` and does
   not open the global object; `var`s and functions are never global-object
   properties; the lexical bindings are declared up front, in their TDZ
-  (`lower_module_stmts`), so a read before the declaration throws instead of
+  (`lower_module_top`), so a read before the declaration throws instead of
   falling back to the global object; `using` / `await using` are allowed at the
   top level. An export declaration is the declaration it holds; an anonymous
   default export binds the hidden name `*default*` and takes the `name`
@@ -5400,6 +5412,7 @@ its children.
 | `0` | success |
 | `1` | uncaught exception, unhandled rejection, out of memory, runtime trap, or I/O failure (unreadable input, unwritable output) |
 | `2` | compile error (parse or lowering); also clap usage errors |
+| `13` | a top-level `await` that nothing can settle |
 
 Errors are printed to stderr.
 
@@ -5652,10 +5665,7 @@ Each item below is current behaviour of this tree.
 **Input & semantics model**
 
 - TypeScript is type-stripped, never type-checked; `.tsx`/JSX is rejected.
-- A single module or script is compiled (§7.11): `import` declarations,
-  re-exports, `import.meta` and `import()` are compile errors.
-- Top-level `await` drains the microtask queue until its promise settles
-  instead of suspending the module, so jobs run ahead of code after it.
+- `import.meta`, `import()` and import attributes are compile errors (§7.11).
 - Strict-mode semantics only: sloppy-mode constructs (`with`, implicit globals)
   are rejected or throw, and the test262 runner skips `noStrict` tests.
 - Early errors are checked for strict scripts and modules: the ones a test262
@@ -5940,7 +5950,7 @@ steps.
   `Function` / sloppy ones stay open, §13).
 - ES modules: `import`/`export` across files, bundled at compile time into one
   module.
-- ES modules: see design/modules.md (stages M0 and M1 done, §7.11; M2-M4 open).
+- ES modules: see design/modules.md (stages M0-M2 done, §7.11; M3 and M4 open).
 - `RegExp` (phase 5b, done: design/regexp.md, §6.2, §7.9); `BigInt`
   (phase 5b, done: §6.10).
 - Binary data: `ArrayBuffer`, typed arrays (incl. `Float16Array` and the

@@ -75,8 +75,17 @@ impl Loader for MapLoader {
 pub struct Module {
     /// Its source.
     pub(crate) program: Program,
-    /// The index in the graph of the module each specifier it requests names.
-    pub(crate) requests: HashMap<String, usize>,
+    /// The specifiers it requests, in source order, each with the index in the
+    /// graph of the module it names.
+    pub(crate) requests: Vec<(String, usize)>,
+}
+
+impl Module {
+    /// The index of the module `specifier` names, when it is loaded.
+    pub(crate) fn request(&self, specifier: &str) -> Option<usize> {
+        let mut requests = self.requests.iter();
+        requests.find_map(|(known, module)| (known == specifier).then_some(*module))
+    }
 }
 
 /// A program and every module it loads, in evaluation order: the entry is the
@@ -92,7 +101,7 @@ impl Graph {
         Self {
             modules: vec![Module {
                 program,
-                requests: HashMap::new(),
+                requests: Vec::new(),
             }],
         }
     }
@@ -419,9 +428,9 @@ mod tests {
             ("/a.js", "import './main.js'; import './a.js'"),
         ])
         .expect("should load");
-        assert_eq!(graph.modules[0].requests["./main.js"], 1);
-        assert_eq!(graph.modules[0].requests["./a.js"], 0);
-        assert_eq!(graph.modules[1].requests["./a.js"], 0);
+        assert_eq!(graph.modules[0].request("./main.js"), Some(1));
+        assert_eq!(graph.modules[0].request("./a.js"), Some(0));
+        assert_eq!(graph.modules[1].request("./a.js"), Some(0));
     }
 
     #[test]

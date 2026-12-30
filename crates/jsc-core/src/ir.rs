@@ -2409,12 +2409,6 @@ pub enum IrNode {
         /// The finalizer callback, run for its side effect on settlement.
         on_finally: Box<IrNode>,
     },
-    /// Top-level `await v`: `PromiseResolve(%Promise%, v)`, mark that promise
-    /// handled, drain the guest microtask queue, then yield its fulfillment
-    /// value (or unwind its rejection through the exception globals). Lowers to the guest promise engine's
-    /// `__promise_await`. Only reachable at the top level (an `await` in an
-    /// async body is a `yield` of its state machine).
-    Await(Box<IrNode>),
     /// `new Promise(executor)`: allocate a fresh pending promise `P` and its
     /// resolving `env` `[P, alreadyResolved]` (stashed in `p_local`), build
     /// `resolve`/`reject` FUNCTION values over that `env` (via the settler
@@ -2740,6 +2734,8 @@ pub enum GenTerm {
 /// matching their position in this vector.
 #[derive(Debug, Clone, PartialEq)]
 pub struct IrProgram {
+    /// What `main` runs, which decides how the program ends.
+    pub entry: EntryKind,
     /// The number of `f64` locals `main` needs (indices `0..locals`).
     pub locals: u32,
     /// `main`'s statements, in source order.
@@ -2751,6 +2747,19 @@ pub struct IrProgram {
     /// The fixed positional-argument arity `K` of the uniform function ABI
     /// (every function's `params` is `K` plus the trailing env and argc).
     pub arity: u32,
+}
+
+/// The goal of the program `main` runs last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryKind {
+    /// A script: an exception ends the program at once.
+    Script,
+    /// A module graph without a top-level `await`: after an exception the
+    /// microtasks still run.
+    Module,
+    /// A module graph with a top-level `await`: `main` returns the promise of
+    /// its evaluation.
+    AsyncModule,
 }
 
 impl IrNode {
@@ -2964,7 +2973,6 @@ impl IrNode {
             | IrNode::JsonParse { arg: inner }
             | IrNode::PromiseResolve(inner)
             | IrNode::PromiseReject(inner)
-            | IrNode::Await(inner)
             | IrNode::PromiseCtor {
                 executor: inner, ..
             }
@@ -3213,7 +3221,6 @@ impl IrNode {
             | IrNode::JsonParse { arg: inner }
             | IrNode::PromiseResolve(inner)
             | IrNode::PromiseReject(inner)
-            | IrNode::Await(inner)
             | IrNode::PromiseCtor {
                 executor: inner, ..
             }

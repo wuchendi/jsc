@@ -295,6 +295,30 @@ fn nested_yield_and_await_run_correctly() {
             "let o = {f: function(a, b, c){ return a + b + c; }}; console.log(o.f(1, @ 7, 3));",
             "11\n",
         ),
+        // A spread method call keeps its receiver.
+        (
+            "let o = {x: 1, f(...a){ return this.x + a[0]; }}; \
+             let r = @ o.f(...[1]); console.log(o.f(...[@ 7]), o[(@ 7, 'f')](...[2]));",
+            "8 3\n",
+        ),
+        (
+            "let o = {x: 1, f(...a){ return this.x + a[0]; }}; \
+             console.log((@ 7, o).f(...[2]), o?.f(...[@ 7]), o.f?.(...[@ 7]));",
+            "3 8 8\n",
+        ),
+        // A class whose heritage or member names suspend.
+        (
+            "class P { p(){ return 'p'; } static s(){ return 's'; } }; let f = () => P; \
+             class A extends f(@ 7) { a(){ return super.p() + 'a'; } }; \
+             console.log(new A().a(), A.s());",
+            "pa s\n",
+        ),
+        (
+            "class P { p(){ return 'p'; } }; \
+             class A extends (@ 7, P) { #x = 1; [(@ 7) + 'm'](){ return super.p() + this.#x; } }; \
+             console.log(new A()['7m'](), new A() instanceof P);",
+            "p1 true\n",
+        ),
         ("let p = {v: @ 7}; console.log(p.v);", "7\n"),
         ("let p = {a: @ 7, b: 2}; console.log(p.a, p.b);", "7 2\n"),
         ("let a = [@ 7, 1]; console.log(a[0]);", "7\n"),

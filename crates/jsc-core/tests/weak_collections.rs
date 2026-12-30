@@ -334,9 +334,9 @@ fn stressed_uncaught(src: &str, stdout: &str, expected: &str) {
 
 /// A `WeakRef` whose target only it references keeps the target for the
 /// rest of the job that created it (`KeepDuringJob`), even though every
-/// allocation collects; once the checkpoint of a top-level `await` cleared
-/// the kept objects, the next collection clears the reference and `deref()`
-/// returns `undefined`.
+/// allocation collects; once the checkpoint after the microtasks cleared the
+/// kept objects, the next collection clears the reference and `deref()`
+/// returns `undefined`, as a finalization callback sees.
 #[test]
 fn weakref_cleared_after_checkpoint() {
     stressed(
@@ -346,9 +346,12 @@ fn weakref_cleared_after_checkpoint() {
          for (let i = 0; i < 20; i++) { let junk = [i, { i }]; }
          function tag() { let t = r.deref(); return t === undefined ? 'gone' : t.tag; }
          let before = tag();
-         await 0;
-         for (let i = 0; i < 20; i++) { let junk = [i, { i }]; }
-         console.log(before, tag());",
+         const registry = new FinalizationRegistry(() => {
+           for (let i = 0; i < 20; i++) { let junk = [i, { i }]; }
+           console.log(before, tag());
+         });
+         registry.register({}, 0);
+         for (let i = 0; i < 20; i++) { let junk = [i, { i }]; }",
         "x gone\n",
     );
 }

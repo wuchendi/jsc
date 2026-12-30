@@ -124,6 +124,7 @@ fn header(memory: &[u8], base: usize) -> [u8; 3] {
 /// Wrap a single expression into a one-statement program.
 fn expr_program(node: IrNode) -> IrProgram {
     IrProgram {
+        entry: crate::ir::EntryKind::Script,
         locals: 0,
         stmts: vec![IrStmt::Expr(node)],
         functions: Vec::new(),
@@ -290,6 +291,7 @@ fn array_element_assignment_writes_slot_and_yields_value() {
     // `let a = [10, 20]; a[1] = 5; a[0] + a[1]` => 15. The write must
     // land in the existing slot; the read-back sum confirms it.
     let program = IrProgram {
+        entry: crate::ir::EntryKind::Script,
         locals: 1,
         stmts: vec![
             IrStmt::Decl {
@@ -368,6 +370,7 @@ fn object_property_assignment_via_indexset_ir_updates_slot() {
     // Direct IR: `IndexSet` on an object pointer dispatches to `__set`,
     // stores 42 into the "x" entry, and yields the stored value.
     let program = IrProgram {
+        entry: crate::ir::EntryKind::Script,
         locals: 1,
         stmts: vec![
             IrStmt::Decl {
@@ -403,6 +406,7 @@ fn object_property_assignment_via_indexset_ir_missing_key_adds() {
     // Direct IR: an `IndexSet` whose key the object lacks appends it (`__set`
     // adds an own data property), so a later read finds it.
     let program = IrProgram {
+        entry: crate::ir::EntryKind::Script,
         locals: 1,
         stmts: vec![
             IrStmt::Decl {
@@ -483,6 +487,7 @@ fn strings_laid_out_under_the_emit_scope_match_the_module() {
     // the full-image default. Every string is one active data segment at its
     // address.
     let program = IrProgram {
+        entry: crate::ir::EntryKind::Script,
         locals: 0,
         stmts: ["a+b", "g", "xaab", "RegExp"]
             .into_iter()
@@ -662,6 +667,7 @@ fn emits_valid_module() {
 fn emits_valid_module_with_locals() {
     // `let x = 40; x + 2` — a declaration plus a reference over one local.
     let program = IrProgram {
+        entry: crate::ir::EntryKind::Script,
         locals: 1,
         stmts: vec![
             IrStmt::Decl {
@@ -685,6 +691,7 @@ fn emits_valid_module_with_locals() {
 fn emits_valid_module_with_while_loop() {
     // `let i = 0; while (i < 3) { i = i + 1 } i`
     let program = IrProgram {
+        entry: crate::ir::EntryKind::Script,
         locals: 1,
         stmts: vec![
             IrStmt::Decl {
@@ -729,6 +736,7 @@ fn emits_valid_module_with_switch() {
         })
     };
     let program = IrProgram {
+        entry: crate::ir::EntryKind::Script,
         locals: 3, // x, r, and the discriminant temp
         stmts: vec![
             IrStmt::Decl {
@@ -771,6 +779,7 @@ fn emits_valid_module_with_boxed_condition() {
     // `if (true) { 1 } else { 2 }` — the generalized `emit_cond` must
     // stay valid wasm when the condition is a boxed (non-number) jsval.
     let program = IrProgram {
+        entry: crate::ir::EntryKind::Script,
         locals: 0,
         stmts: vec![IrStmt::If {
             cond: IrNode::Bool(true),
@@ -854,6 +863,7 @@ fn emits_valid_module_with_function_and_call() {
     // (env-last): locals 0/1 are the argument slots, local 2 is the env slot,
     // local 3 is the argument-count slot.
     let program = IrProgram {
+        entry: crate::ir::EntryKind::Script,
         locals: 0,
         module_cells: 0,
         arity: 2,
@@ -884,6 +894,7 @@ fn emits_valid_module_with_function_value_and_indirect_call() {
     // (params = 1 arg slot + env + argc = 3; `x` is local 0, env is local 1,
     // argc is local 2).
     let program = IrProgram {
+        entry: crate::ir::EntryKind::Script,
         locals: 1,
         module_cells: 0,
         arity: 1,
