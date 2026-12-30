@@ -306,19 +306,6 @@ fn nested_yield_and_await_run_correctly() {
              console.log((@ 7, o).f(...[2]), o?.f(...[@ 7]), o.f?.(...[@ 7]));",
             "3 8 8\n",
         ),
-        // A class whose heritage or member names suspend.
-        (
-            "class P { p(){ return 'p'; } static s(){ return 's'; } }; let f = () => P; \
-             class A extends f(@ 7) { a(){ return super.p() + 'a'; } }; \
-             console.log(new A().a(), A.s());",
-            "pa s\n",
-        ),
-        (
-            "class P { p(){ return 'p'; } }; \
-             class A extends (@ 7, P) { #x = 1; [(@ 7) + 'm'](){ return super.p() + this.#x; } }; \
-             console.log(new A()['7m'](), new A() instanceof P);",
-            "p1 true\n",
-        ),
         ("let p = {v: @ 7}; console.log(p.v);", "7\n"),
         ("let p = {a: @ 7, b: 2}; console.log(p.a, p.b);", "7 2\n"),
         ("let a = [@ 7, 1]; console.log(a[0]);", "7\n"),
@@ -352,6 +339,31 @@ fn nested_yield_and_await_run_correctly() {
         ("@ 7; console.log(1);", "1\n"),
         ("let r = 0; if (true) { r = @ 7; } console.log(r);", "7\n"),
     ];
+    assert_suspending_bodies(cases);
+}
+
+/// A class whose heritage or member names suspend.
+#[test]
+fn class_definitions_suspend() {
+    assert_suspending_bodies(&[
+        (
+            "class P { p(){ return 'p'; } static s(){ return 's'; } }; let f = () => P; \
+             class A extends f(@ 7) { a(){ return super.p() + 'a'; } }; \
+             console.log(new A().a(), A.s());",
+            "pa s\n",
+        ),
+        (
+            "class P { p(){ return 'p'; } }; \
+             class A extends (@ 7, P) { #x = 1; [(@ 7) + 'm'](){ return super.p() + this.#x; } }; \
+             console.log(new A()['7m'](), new A() instanceof P);",
+            "p1 true\n",
+        ),
+    ]);
+}
+
+/// Run each body as a `function*` and as an `async function`, with `@` as the
+/// suspend keyword, and compare its output.
+fn assert_suspending_bodies(cases: &[(&str, &str)]) {
     for (body, expected) in cases {
         let generator = format!(
             "function* g(){{ {} }} let it = g(); it.next(); it.next(7); it.next(7); it.next(7);",
