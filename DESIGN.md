@@ -119,7 +119,7 @@ the JS side.
 ```
 jsc/
 ├── Cargo.toml                 # workspace, shared lints, [profile.release], [profile.dist]
-├── rust-toolchain.toml        # channel 1.99.1 (+ rustfmt, clippy)
+├── rust-toolchain.toml        # channel 1.101.0 (+ rustfmt, clippy)
 ├── crates/
 │   ├── jsc-core/              # library: the compiler pipeline
 │   │   ├── src/
@@ -219,7 +219,7 @@ in the options give the source a path, the modules it can import and its goal
 
 ### Workspace constraints
 
-- **Toolchain.** Rust edition 2024, MSRV 1.99, pinned to `1.99.1` by
+- **Toolchain.** Rust edition 2024, MSRV 1.101, pinned to `1.101.0` by
   `rust-toolchain.toml`.
 - **Safety.** `unsafe_code = "forbid"` in `[workspace.lints.rust]` (relaxed to
   `deny` only in `jsc-wasm`).
@@ -5520,7 +5520,7 @@ finds a regression, and `2` on a setup error.
 
 ## 11. CI gates
 
-All workflows use Rust toolchain `1.99.1`.
+All workflows use Rust toolchain `1.101.0`.
 
 ### `ci.yml` — Rust gate
 
@@ -5827,12 +5827,11 @@ Each item below is current behaviour of this tree.
 
 **Runtime**
 
-- Case-mapping tables are Unicode 17.0.0 (Rust std) and normalization tables
-  Unicode 18.0.0 (`icu_normalizer` 2.4.0), so behaviour can differ only on code
-  points new in 18.0.
-- The RegExp tables (case folding, the identifier rules, property escapes,
-  properties of strings) are the vendored UCD 17.0.0 / Emoji 17.0 files of
-  `tools/unicode-tables/data/` (§4.2).
+- Case-mapping tables (Rust std) and normalization tables (`icu_normalizer`
+  2.4.0) are Unicode 18.0.0. The RegExp tables (case folding, the identifier
+  rules, property escapes, properties of strings) are the vendored UCD 17.0.0 /
+  Emoji 17.0 files of `tools/unicode-tables/data/` (§4.2), so behaviour can
+  differ only on code points new in 18.0.
 - An `Error` whose `name` or `message` is a non-string object closing a cycle
   gets no `<ref *N>` marker.
 - The renderer's `Error` `name` / `message` lookup materializes a lazy

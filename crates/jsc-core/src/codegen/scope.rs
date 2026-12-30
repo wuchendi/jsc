@@ -667,13 +667,13 @@ impl<'a> LowerCtx<'a> {
     fn route_env(&mut self, binding_frame: usize, id: u32) -> u32 {
         let top = self.top();
         let mut slot = 0;
-        for j in (binding_frame + 1)..=top {
-            slot = if let Some(&existing) = self.frames[j].env_index.get(&id) {
+        for frame in &mut self.frames[binding_frame + 1..=top] {
+            slot = if let Some(&existing) = frame.env_index.get(&id) {
                 existing
             } else {
-                let new_slot = u32::try_from(self.frames[j].env.len()).unwrap_or(u32::MAX);
-                self.frames[j].env.push(id);
-                self.frames[j].env_index.insert(id, new_slot);
+                let new_slot = u32::try_from(frame.env.len()).unwrap_or(u32::MAX);
+                frame.env.push(id);
+                frame.env_index.insert(id, new_slot);
                 new_slot
             };
         }

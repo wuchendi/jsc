@@ -639,7 +639,7 @@ lookaround keep their values after it; inside a negative one they are
   (fold the operands first, complement after).
 - Data source: the fold table is generated from the vendored UCD 17.0.0
   `CaseFolding.txt` (§5.8 "Source"); `SPECIAL_UPPER` / `CASE_UPPER` stay
-  Rust-std Unicode 17.0.0.
+  Rust-std data (Unicode 18.0.0 since Rust 1.101).
 
 ### 5.7 Character class escapes
 
