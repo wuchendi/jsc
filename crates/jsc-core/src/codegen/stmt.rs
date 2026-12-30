@@ -726,8 +726,7 @@ impl LowerCtx<'_> {
                 .classes
                 .borrow()
                 .get(id.sym.as_ref())
-                .map(|info| info.fields.clone())
-                .unwrap_or_default(),
+                .map_or_default(|info| info.fields.clone()),
             _ => Vec::new(),
         };
         let own = field_props

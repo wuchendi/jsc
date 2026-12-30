@@ -236,9 +236,7 @@ fn opcount_snapshot() {
     let path = corpus_dir().join("snapshot.tsv");
     let mut measured = measure_corpus();
     assert!(!measured.is_empty(), "empty opcount corpus");
-    let snapshot = std::fs::read_to_string(&path)
-        .map(|t| parse_snapshot(&t))
-        .unwrap_or_default();
+    let snapshot = std::fs::read_to_string(&path).map_or_default(|t| parse_snapshot(&t));
 
     if std::env::var_os("JSC_OPCOUNT_UPDATE").is_some_and(|v| v == "1") {
         for (name, row) in &mut measured {

@@ -240,8 +240,7 @@ pub(super) fn receiver_fast_paths(
             vec![(ProtoKind::Generator, next)]
         }
         _ => date_fast_path(name)
-            .map(|op| vec![(ProtoKind::Date, IrNode::DateField { op, recv })])
-            .unwrap_or_default(),
+            .map_or_default(|op| vec![(ProtoKind::Date, IrNode::DateField { op, recv })]),
     }
 }
 
