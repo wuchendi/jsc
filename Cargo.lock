@@ -941,7 +941,6 @@ version = "0.1.0"
 name = "jsc-wasm"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "jsc-core",
  "wasm-bindgen",
 ]

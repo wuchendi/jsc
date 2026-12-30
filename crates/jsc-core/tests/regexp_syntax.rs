@@ -8,6 +8,7 @@ mod common;
 use std::fmt::Write;
 
 use jsc_core::error::CompileError;
+use jsc_core::frontend::{Dialect, Goal, Sources};
 use jsc_core::regexp::SyntaxIssue;
 
 /// One corpus line.
@@ -213,9 +214,10 @@ fn literal_error_is_spanned() {
             (start, start + literal.len()),
             "the span is the whole literal `{literal}`"
         );
-        let rendered = compile_error
-            .render(&src, "<eval>")
-            .expect("a rendered diagnostic");
+        let mut sources = Sources::default();
+        let program = sources.parse("<eval>", &src, Dialect::Js, Goal::Detect);
+        let err = jsc_core::codegen::lower(&program.expect("parses")).expect_err("rejected");
+        let rendered = sources.render(&err);
         assert!(rendered.contains("--> <eval>:2:9"), "{rendered}");
         assert!(rendered.contains(&"^".repeat(literal.len())), "{rendered}");
     }

@@ -6,17 +6,6 @@ mod common;
 
 use common::{assert_output, assert_uncaught};
 
-/// Compile `src` and assert it is rejected at compile time with a message
-/// containing `message`.
-#[allow(clippy::expect_used)]
-fn assert_compile_error(src: &str, message: &str) {
-    let text = common::compile_error(src);
-    assert!(
-        text.contains(message),
-        "expected a compile error containing `{message}` for `{src}`, got `{text}`"
-    );
-}
-
 #[test]
 fn an_anonymous_generator_expression_yields() {
     assert_output(
@@ -37,9 +26,10 @@ fn a_named_generator_expression_references_itself() {
 
 #[test]
 fn a_named_generator_expression_name_is_read_only() {
-    assert_compile_error(
-        "const g = function* h(){ h = 1; yield 0; }; g().next();",
-        "cannot assign to constant binding: h",
+    assert_output(
+        "const g = function* h(){ h = 1; yield 0; };
+         try { g().next(); } catch (e) { console.log(String(e)); }",
+        "TypeError: Assignment to constant variable.\n",
     );
 }
 

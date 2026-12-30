@@ -1108,6 +1108,9 @@ enum ProxyGate {
     Closed,
     /// A proxy may exist.
     Open,
+    /// The program creates module namespace objects, which share the proxy
+    /// paths (DESIGN.md §7.11); a proxy may exist too.
+    Namespaces,
 }
 
 /// The DESIGN.md §6.4 raw JSON gate: whether the program can call

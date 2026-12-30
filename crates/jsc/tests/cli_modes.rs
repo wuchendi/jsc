@@ -396,3 +396,50 @@ fn preload_runs_first() {
     assert!(built.status.success());
     assert!(built.stdout.starts_with(b"\0asm"));
 }
+
+/// Imports are resolved from the importing file (the working directory for
+/// inline source); a `.js` specifier in TypeScript names the `.ts` file. A
+/// built module needs none of them.
+#[test]
+fn imports_are_linked() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("imports_are_linked");
+    std::fs::create_dir_all(dir.join("lib")).expect("create temp dir");
+    let write = |name: &str, src: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, src).expect("write temp source");
+        path.to_str().expect("utf-8 path").to_owned()
+    };
+    let main = write(
+        "main.ts",
+        "import { twice } from './lib/twice.js'; const n: number = twice(2); console.log(n)",
+    );
+    write(
+        "lib/twice.ts",
+        "import { two } from '../two.mjs'; export const twice = (n: number) => n * two",
+    );
+    write("two.mjs", "export const two = 2");
+    assert_eq!(jsc_raw_stdout(&[&main]), "4\n");
+    let inline = Command::new(env!("CARGO_BIN_EXE_jsc"))
+        .args(["-e", "import { two } from './two.mjs'; console.log(two)"])
+        .current_dir(&dir)
+        .output()
+        .expect("failed to spawn jsc binary");
+    assert_eq!(inline.stdout, b"2\n");
+    let built = jsc_output(&["build", &main, "-o", "-"]);
+    assert!(built.stdout.starts_with(b"\0asm"));
+
+    let bare = write("bare.mjs", "import 'lodash'");
+    let missing = write("missing.mjs", "import { three } from './two.mjs'");
+    write("bad.mjs", "let a = ;");
+    let imports_bad = write("imports_bad.mjs", "import './bad.mjs'");
+    for (file, expected) in [
+        (&bare, "cannot resolve bare specifier 'lodash'"),
+        (&missing, "missing.mjs:1:10"),
+        (&imports_bad, "bad.mjs:1:9"),
+    ] {
+        let out = jsc_output(&[file]);
+        assert_eq!(out.status.code(), Some(2), "{file}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(expected), "{file}: {stderr}");
+    }
+}

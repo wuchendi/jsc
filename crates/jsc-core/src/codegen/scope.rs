@@ -498,6 +498,21 @@ impl<'a> LowerCtx<'a> {
         })
     }
 
+    /// Resolve `name` to a binding imported from another module.
+    fn resolve_import(&self, name: &str) -> Option<Resolved> {
+        let import = self.shared.imports.get(name)?;
+        let cell = IrNode::ModuleCell(import.slot);
+        Some(Resolved {
+            kind: AccessKind::Cell(if import.guard {
+                // The hidden name of `ns.x` ends in the export's name.
+                tdz_guard(cell, name.rsplit('.').next().unwrap_or(name))
+            } else {
+                cell
+            }),
+            mutable: false,
+        })
+    }
+
     /// Resolve `name` to a lexical top-level binding of an earlier preload
     /// script, unless a top-level function of this program shadows it. Its
     /// script completed, so it is initialized.
@@ -672,6 +687,7 @@ impl<'a> LowerCtx<'a> {
         let Some((fi, binding)) = self.find_binding(name) else {
             return self
                 .resolve_module(name)
+                .or_else(|| self.resolve_import(name))
                 .or_else(|| self.resolve_earlier(name));
         };
         // A parameter or block-scoped binding still in its TDZ (DESIGN.md
@@ -744,7 +760,15 @@ impl<'a> LowerCtx<'a> {
         if let Some(resolved) = self.resolve(name) {
             return Ok(resolved);
         }
-        if self.decl_func(name).is_some() {
+        if let Some(sig) = self.decl_func(name) {
+            if sig.imported {
+                return Ok(Resolved {
+                    kind: AccessKind::Cell(IrNode::CellNew(Box::new(IrNode::DeclFunc(
+                        sig.index - 1,
+                    )))),
+                    mutable: false,
+                });
+            }
             return Err(CompileError::spanned(
                 span,
                 format!("cannot assign to function declaration: {name}"),
@@ -802,6 +826,25 @@ impl<'a> LowerCtx<'a> {
                 global,
                 value: Box::new(value),
             },
+        }
+    }
+
+    /// The assignment of `value` to a resolved binding, yielding it. Assigning
+    /// to a constant throws once `value` is evaluated.
+    pub(super) fn write_to(target: Resolved, value: IrNode) -> IrNode {
+        if target.mutable {
+            return Self::write_of(target.kind, value);
+        }
+        let mut stmts = vec![IrStmt::Expr(value)];
+        if matches!(target.kind, AccessKind::Cell(_)) {
+            // In its TDZ the binding throws a `ReferenceError` instead.
+            stmts.push(IrStmt::Expr(Self::read_of(target.kind)));
+        }
+        IrNode::Block {
+            stmts,
+            value: Box::new(IrNode::Throw(Box::new(type_error(IrNode::Str(
+                "Assignment to constant variable.".into(),
+            ))))),
         }
     }
 

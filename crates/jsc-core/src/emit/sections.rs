@@ -920,6 +920,11 @@ pub(super) fn collect_node<'a>(node: &'a IrNode, strs: &mut Strs<'a>) {
             collect_node(obj, strs);
             collect_node(proto, strs);
         }
+        IrNode::Namespace { table, keys } => {
+            seed_strs_iter(namespace_strings(), strs);
+            collect_node(table, strs);
+            collect_node(keys, strs);
+        }
         IrNode::Array(elems) | IrNode::Seq(elems) => {
             for elem in elems {
                 collect_node(elem, strs);
@@ -1395,7 +1400,12 @@ pub(super) fn collect_node<'a>(node: &'a IrNode, strs: &mut Strs<'a>) {
 
 /// Record each of `texts` not yet seen, in order; see [`collect_node`].
 fn seed_strs(texts: &[&'static str], strs: &mut Strs<'_>) {
-    for &s in texts {
+    seed_strs_iter(texts.iter().copied(), strs);
+}
+
+/// [`seed_strs`] over an iterator.
+fn seed_strs_iter(texts: impl Iterator<Item = &'static str>, strs: &mut Strs<'_>) {
+    for s in texts {
         strs.add(s);
     }
 }
@@ -1493,11 +1503,17 @@ pub(super) fn holds_global(node: &IrNode) -> bool {
     }
 }
 
-/// Whether the program can create a proxy (DESIGN.md §6.11): it names
-/// `Proxy` as a global, a member or property key or a string literal, or it
+/// Whether the program creates a module namespace object (DESIGN.md §7.11).
+fn program_has_namespaces(program: &IrProgram) -> bool {
+    program_any(program, |n| matches!(n, IrNode::Namespace { .. }))
+}
+
+/// Whether the program can hold a proxy block (DESIGN.md §6.11): it creates a
+/// module namespace object (which is one), names `Proxy` as a global, a member or property key or a string literal, or it
 /// [`holds_global`] (which can find `Proxy` by a run-time key).
 fn program_has_proxies(program: &IrProgram) -> bool {
     program_any(program, |n| match n {
+        IrNode::Namespace { .. } => true,
         IrNode::Str(s) => s == "Proxy",
         IrNode::GlobalGet { global, .. } | IrNode::GlobalSet { global, .. }
             if global.name == "Proxy" =>
@@ -1670,7 +1686,9 @@ fn regexp_gate(program: &IrProgram) -> RegExpGate {
 
 /// The [`ProxyGate`] of `program` ([`program_has_proxies`]).
 fn proxy_gate(program: &IrProgram) -> ProxyGate {
-    if program_has_proxies(program) {
+    if program_has_namespaces(program) {
+        ProxyGate::Namespaces
+    } else if program_has_proxies(program) {
         ProxyGate::Open
     } else {
         ProxyGate::Closed

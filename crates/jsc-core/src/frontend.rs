@@ -48,46 +48,111 @@ pub enum Goal {
     Module,
 }
 
-/// Parse `src` in `dialect` with `goal` into an swc [`Program`].
-///
-/// The returned [`swc_ecma_ast::Program`] is swc's top-level AST node — a
-/// `Module` or a `Script` per `goal` — and is always plain ECMAScript:
-/// [`Dialect::Ts`] input is run through swc's resolver and TypeScript strip
-/// pass. Both fatal and recoverable swc parse errors reject the source as a
-/// spanned [`CompileError`] rather than panicking or silently accepting
-/// invalid input.
-pub fn parse(src: &str, dialect: Dialect, goal: Goal) -> anyhow::Result<Program> {
-    let cm: Lrc<SourceMap> = Lrc::default();
-    let fm = cm.new_source_file(Lrc::new(FileName::Anon), src.to_string());
+/// The source texts of one compilation: every span locates its file.
+#[derive(Default)]
+pub struct Sources {
+    map: SourceMap,
+    /// Each file with its name in diagnostics.
+    files: Vec<(String, Lrc<SourceFile>)>,
+}
 
-    let syntax = match dialect {
-        // `using` / `await using` declarations (DESIGN.md §7.10.1); the
-        // TypeScript syntax always accepts them.
-        Dialect::Js => Syntax::Es(EsSyntax {
-            explicit_resource_management: true,
-            ..EsSyntax::default()
-        }),
-        Dialect::Ts => Syntax::Typescript(TsSyntax::default()),
-    };
-    let mut program = match goal {
-        Goal::Detect => parse_detecting(syntax, &fm),
-        Goal::Script => parse_goal(syntax, &fm, false),
-        Goal::Module => parse_goal(syntax, &fm, true),
+impl std::fmt::Debug for Sources {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let labels = self.files.iter().map(|(label, _)| label);
+        f.debug_list().entries(labels).finish()
     }
-    // swc's error carries a source span and a message, so it takes the same
-    // spanned-diagnostic path as a codegen rejection.
-    .map_err(|e| CompileError::spanned(e.span(), e.kind().msg().into_owned()))?;
-    check_async_methods(&program, src, fm.start_pos)?;
-    check_source_text(&program, src, fm.start_pos)?;
-    if dialect == Dialect::Ts {
-        GLOBALS.set(&Globals::new(), || {
-            let unresolved_mark = Mark::new();
-            let top_level_mark = Mark::new();
-            program.mutate(resolver(unresolved_mark, top_level_mark, true));
-            program.mutate(strip(unresolved_mark, top_level_mark));
+}
+
+impl Sources {
+    /// Parse `src`, named `label` in diagnostics, in `dialect` with `goal`
+    /// into an swc [`Program`].
+    ///
+    /// The returned [`swc_ecma_ast::Program`] is swc's top-level AST node — a
+    /// `Module` or a `Script` per `goal` — and is always plain ECMAScript:
+    /// [`Dialect::Ts`] input is run through swc's resolver and TypeScript strip
+    /// pass. Both fatal and recoverable swc parse errors reject the source as a
+    /// spanned [`CompileError`] rather than panicking or silently accepting
+    /// invalid input.
+    ///
+    /// # Errors
+    ///
+    /// The first syntax error of `src`.
+    pub fn parse(
+        &mut self,
+        label: &str,
+        src: &str,
+        dialect: Dialect,
+        goal: Goal,
+    ) -> anyhow::Result<Program> {
+        let fm = self
+            .map
+            .new_source_file(Lrc::new(FileName::Anon), src.to_string());
+        self.files.push((label.to_owned(), fm.clone()));
+        let src: &str = &fm.src;
+
+        let syntax = match dialect {
+            // `using` / `await using` declarations (DESIGN.md §7.10.1); the
+            // TypeScript syntax always accepts them.
+            Dialect::Js => Syntax::Es(EsSyntax {
+                explicit_resource_management: true,
+                import_attributes: true,
+                ..EsSyntax::default()
+            }),
+            Dialect::Ts => Syntax::Typescript(TsSyntax::default()),
+        };
+        let mut program = match goal {
+            Goal::Detect => parse_detecting(syntax, &fm),
+            Goal::Script => parse_goal(syntax, &fm, false),
+            Goal::Module => parse_goal(syntax, &fm, true),
+        }
+        // swc's error carries a source span and a message, so it takes the same
+        // spanned-diagnostic path as a codegen rejection.
+        .map_err(|e| CompileError::spanned(e.span(), e.kind().msg().into_owned()))?;
+        check_async_methods(&program, src, fm.start_pos)?;
+        check_source_text(&program, src, fm.start_pos)?;
+        if dialect == Dialect::Ts {
+            GLOBALS.set(&Globals::new(), || {
+                let unresolved_mark = Mark::new();
+                let top_level_mark = Mark::new();
+                program.mutate(resolver(unresolved_mark, top_level_mark, true));
+                program.mutate(strip(unresolved_mark, top_level_mark));
+            });
+        }
+        Ok(program)
+    }
+
+    /// The compile error `err` as shown to the user: a spanned
+    /// [`CompileError`] is its rendered caret block, anything else its message.
+    pub fn render(&self, err: &anyhow::Error) -> String {
+        let block = err.downcast_ref::<CompileError>().and_then(|error| {
+            let span = error.span?;
+            let (label, file) = self
+                .files
+                .iter()
+                .rev()
+                .find(|(_, file)| file.start_pos <= span.lo)?;
+            let offset = |pos: BytePos| {
+                usize::try_from(pos.0.saturating_sub(file.start_pos.0)).unwrap_or(usize::MAX)
+            };
+            Some(crate::error::render(
+                &file.src,
+                label,
+                &error.msg,
+                offset(span.lo),
+                offset(span.hi),
+            ))
         });
+        block.unwrap_or_else(|| format!("{err:#}"))
     }
-    Ok(program)
+}
+
+/// [`Sources::parse`] of a single source.
+///
+/// # Errors
+///
+/// As [`Sources::parse`].
+pub fn parse(src: &str, dialect: Dialect, goal: Goal) -> anyhow::Result<Program> {
+    Sources::default().parse("<source>", src, dialect, goal)
 }
 
 /// Parse `fm` as a `Module` or a `Script`. A fatal error wins (it is the most

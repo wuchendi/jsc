@@ -1321,48 +1321,6 @@ fn for_let_binding_does_not_leak() {
 }
 
 #[test]
-fn const_plain_reassign_is_compile_error() {
-    // Assigning to a `const` binding with `=` is rejected at compile time.
-    assert!(
-        lower_src("const c = 1; c = 2;").is_err(),
-        "reassigning a const must be a compile error"
-    );
-}
-
-#[test]
-fn const_compound_reassign_is_compile_error() {
-    // Compound assignment (`+= -= *= /= %=`) to a `const` is rejected.
-    for src in [
-        "const c = 1; c += 1;",
-        "const c = 1; c -= 1;",
-        "const c = 1; c *= 2;",
-        "const c = 1; c /= 2;",
-        "const c = 1; c %= 2;",
-    ] {
-        assert!(
-            lower_src(src).is_err(),
-            "compound-assigning a const must be a compile error: {src}"
-        );
-    }
-}
-
-#[test]
-fn const_update_reassign_is_compile_error() {
-    // `++`/`--` (prefix or postfix) on a `const` is rejected.
-    for src in [
-        "const c = 1; c++;",
-        "const c = 1; c--;",
-        "const c = 1; ++c;",
-        "const c = 1; --c;",
-    ] {
-        assert!(
-            lower_src(src).is_err(),
-            "incrementing/decrementing a const must be a compile error: {src}"
-        );
-    }
-}
-
-#[test]
 fn const_shadow_in_inner_block_is_allowed() {
     // Shadowing a `const` with a new binding in an inner block is a fresh
     // declaration, not a reassignment, so it compiles.

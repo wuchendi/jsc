@@ -1,6 +1,6 @@
 //! Module goal bodies (design/modules.md §5, §9): the statement list a
 //! module body evaluates, the module early errors swc's parser does not
-//! report, and the forms not supported yet.
+//! report, and the forms not supported.
 
 use std::collections::{HashMap, HashSet};
 
@@ -17,7 +17,7 @@ use crate::error::CompileError;
 
 /// The hidden binding of an anonymous default export, which no source code
 /// can name (design/modules.md §5).
-const DEFAULT_BINDING: &str = "*default*";
+pub(super) const DEFAULT_BINDING: &str = "*default*";
 
 /// The `name` an anonymous function or class bound to `binding` takes.
 pub(super) fn binding_function_name(binding: &str) -> JsStr {
@@ -47,7 +47,7 @@ pub(super) fn statements(program: &Program) -> Vec<Stmt> {
 }
 
 /// The declaration an export item evaluates, if any.
-fn exported_declaration(decl: &ModuleDecl) -> Option<Decl> {
+pub(super) fn exported_declaration(decl: &ModuleDecl) -> Option<Decl> {
     match decl {
         ModuleDecl::ExportDecl(export) => Some(export.decl.clone()),
         ModuleDecl::ExportDefaultDecl(export) => match &export.decl {
@@ -95,21 +95,34 @@ fn default_expression(expr: &Expr, export: Span) -> Decl {
     }))
 }
 
-/// Reject the import / export forms this stage does not compile.
-pub(super) fn reject_unsupported(module: &Module) -> anyhow::Result<()> {
+/// Reject the TypeScript-only import / export forms, and a request of a module
+/// that is not among the loaded ones `requests` (a program compiled without
+/// its graph).
+pub(super) fn reject_unsupported(
+    module: &Module,
+    requests: &HashMap<String, usize>,
+) -> anyhow::Result<()> {
     for item in &module.body {
         let ModuleItem::ModuleDecl(decl) = item else {
             continue;
         };
-        let what = match decl {
-            ModuleDecl::Import(_) => "`import` declarations are not supported yet",
-            ModuleDecl::ExportAll(_) => "`export * from` is not supported yet",
-            ModuleDecl::ExportNamed(export) if export.src.is_some() => {
-                "`export … from` is not supported yet"
+        let src = match decl {
+            ModuleDecl::Import(import) => Some(&import.src),
+            ModuleDecl::ExportAll(export) => Some(&export.src),
+            ModuleDecl::ExportNamed(export) => export.src.as_ref(),
+            _ => None,
+        };
+        let what = match (decl, src) {
+            (_, Some(src)) => {
+                let specifier = src.value.to_string_lossy();
+                if requests.contains_key(specifier.as_ref()) {
+                    continue;
+                }
+                &format!("module '{specifier}' is not loaded")
             }
-            ModuleDecl::TsImportEquals(_) => "`import … = …` is not supported",
-            ModuleDecl::TsExportAssignment(_) => "`export =` is not supported",
-            ModuleDecl::TsNamespaceExport(_) => "`export as namespace` is not supported",
+            (ModuleDecl::TsImportEquals(_), _) => "`import … = …` is not supported",
+            (ModuleDecl::TsExportAssignment(_), _) => "`export =` is not supported",
+            (ModuleDecl::TsNamespaceExport(_), _) => "`export as namespace` is not supported",
             _ => continue,
         };
         return Err(CompileError::spanned(decl.span(), what).into());
@@ -183,7 +196,7 @@ pub(super) fn check_exports(module: &Module, stmts: &[Stmt]) -> Option<CompileEr
 }
 
 /// The names `decl` exports, each with its span.
-fn exported_names(decl: &ModuleDecl) -> Vec<(JsStr, Span)> {
+pub(super) fn exported_names(decl: &ModuleDecl) -> Vec<(JsStr, Span)> {
     match decl {
         ModuleDecl::ExportDecl(export) => {
             let mut names = Vec::new();
@@ -221,7 +234,7 @@ fn exported_names(decl: &ModuleDecl) -> Vec<(JsStr, Span)> {
     }
 }
 
-fn export_name(name: &ModuleExportName) -> (JsStr, Span) {
+pub(super) fn export_name(name: &ModuleExportName) -> (JsStr, Span) {
     match name {
         ModuleExportName::Ident(ident) => (JsStr::from(ident.sym.as_ref()), ident.span),
         ModuleExportName::Str(s) => (super::lit_str(s), s.span),

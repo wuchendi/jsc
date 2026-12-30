@@ -1332,6 +1332,14 @@ pub enum IrNode {
     /// method — reaches it without a closure env. `main`'s prologue allocates each
     /// cell holding the TDZ hole (see [`IrNode::IsHole`]) before any user code.
     ModuleCell(u32),
+    /// A module namespace exotic object (DESIGN.md §7.11).
+    Namespace {
+        /// An object literal: each export name with the pointer of its
+        /// binding's cell.
+        table: Box<IrNode>,
+        /// An array literal of the export names in code unit order.
+        keys: Box<IrNode>,
+    },
     /// A regular expression literal (design/regexp.md §3.5): each evaluation
     /// is a fresh `RegExp` object over the program cached in module cell
     /// `site` (the TDZ hole until the first evaluation compiles it). `source`
@@ -3085,6 +3093,7 @@ impl IrNode {
                     || new_target.as_deref().is_some_and(f)
             }
             IrNode::SetProto { obj, proto } => f(obj) || f(proto),
+            IrNode::Namespace { table, keys } => f(table) || f(keys),
             IrNode::PrivEnvStore { env, value, .. } => f(env) || f(value),
             IrNode::PrivateGet { obj, key, .. } => f(obj) || f(key),
             IrNode::PrivateBrand {
@@ -3346,6 +3355,7 @@ impl IrNode {
                 .chain(new_target.as_deref_mut())
                 .collect(),
             IrNode::SetProto { obj, proto } => vec![&mut **obj, &mut **proto],
+            IrNode::Namespace { table, keys } => vec![&mut **table, &mut **keys],
             IrNode::PrivEnvStore { env, value, .. } => vec![&mut **env, &mut **value],
             IrNode::PrivateGet { obj, key, .. } => vec![&mut **obj, &mut **key],
             IrNode::PrivateBrand {

@@ -2,9 +2,13 @@
 //! detection, module body semantics, module early errors and preload scripts.
 #![allow(clippy::expect_used, clippy::panic)]
 
+use std::path::Path;
+
 use jsc_core::codegen::{lower, lower_all};
 use jsc_core::emit::{CompileOptions, StackGuard, emit};
-use jsc_core::frontend::{Dialect, Goal, Program, parse};
+use jsc_core::frontend::{Dialect, Goal, Program, Sources, parse};
+use jsc_core::ir::IrProgram;
+use jsc_core::modules::{Graph, MapLoader};
 use jsc_core::run::{Capture, Sinks, run};
 mod common;
 use common::gc_stress_from_env;
@@ -13,15 +17,31 @@ fn parse_js(src: &str, goal: Goal) -> Program {
     parse(src, Dialect::Js, goal).unwrap_or_else(|e| panic!("`{src}` should parse: {e}"))
 }
 
+/// Link and lower the module `entry`, at `/main.js`, after the scripts
+/// `preloads`; it can import `files`, pairs of a path and a source. An error
+/// is its rendered diagnostic.
+fn link(preloads: &[&str], entry: &str, files: &[(&str, &str)]) -> Result<IrProgram, String> {
+    let mut sources = Sources::default();
+    let owned = |&(path, src): &(&str, &str)| (path.to_owned(), src.to_owned());
+    let loader = MapLoader::new(files.iter().map(owned));
+    let mut lower = || {
+        let scripts = preloads
+            .iter()
+            .map(|src| sources.parse("<preload>", src, Dialect::Js, Goal::Script))
+            .collect::<Result<Vec<_>, _>>()?;
+        let program = sources.parse("/main.js", entry, Dialect::Js, Goal::Module)?;
+        let graph = Graph::load(&mut sources, program, Path::new("/main.js"), &loader)?;
+        lower_all(&scripts, &graph)
+    };
+    let ir = lower();
+    ir.map_err(|error| sources.render(&error))
+}
+
 /// Run `module` as a module after the scripts `preloads`; its exit code,
 /// stdout and stderr.
-fn execute(preloads: &[&str], module: &str) -> (i32, String, String) {
-    let preloads: Vec<Program> = preloads
-        .iter()
-        .map(|src| parse_js(src, Goal::Script))
-        .collect();
-    let ir = lower_all(&preloads, &parse_js(module, Goal::Module))
-        .unwrap_or_else(|e| panic!("`{module}` should lower: {}", e.error));
+fn execute(preloads: &[&str], module: &str, files: &[(&str, &str)]) -> (i32, String, String) {
+    let ir =
+        link(preloads, module, files).unwrap_or_else(|e| panic!("`{module}` should lower: {e}"));
     let wasm = emit(
         &ir,
         CompileOptions {
@@ -45,7 +65,7 @@ fn prints(module: &str, expected: &str) {
 }
 
 fn prints_after(preloads: &[&str], module: &str, expected: &str) {
-    let (code, stdout, stderr) = execute(preloads, module);
+    let (code, stdout, stderr) = execute(preloads, module, &[]);
     assert_eq!(
         (code, stdout.as_str()),
         (0, expected),
@@ -53,9 +73,26 @@ fn prints_after(preloads: &[&str], module: &str, expected: &str) {
     );
 }
 
+/// Assert `module`, which can import `files`, prints `expected` and succeeds.
+fn prints_with(module: &str, files: &[(&str, &str)], expected: &str) {
+    let (code, stdout, stderr) = execute(&[], module, files);
+    assert_eq!(
+        (code, stdout.as_str()),
+        (0, expected),
+        "`{module}`: {stderr}"
+    );
+}
+
+/// The diagnostic linking `module`, which can import `files`, gives.
+fn link_error(module: &str, files: &[(&str, &str)]) -> String {
+    link(&[], module, files)
+        .err()
+        .unwrap_or_else(|| panic!("`{module}` should not link"))
+}
+
 /// Assert `module` ends with an uncaught error whose report holds `expected`.
 fn throws(module: &str, expected: &str) {
-    let (code, _, stderr) = execute(&[], module);
+    let (code, _, stderr) = execute(&[], module, &[]);
     assert_eq!(code, 1, "`{module}`");
     assert!(stderr.contains(expected), "`{module}`: {stderr}");
 }
@@ -237,15 +274,17 @@ fn early_error_corpus() {
 
 #[test]
 fn later_stages_are_rejected() {
-    for src in [
-        "import './a.js'",
-        "import a from './a.js'",
-        "export * from './a.js'",
-        "export { a } from './a.js'",
-        "import.meta",
-    ] {
+    let error = compile_error("import.meta").expect("should be rejected");
+    assert!(error.contains("not supported yet"), "{error}");
+    let error = link_error("import a from './a.json' with { type: 'json' }", &[]);
+    assert!(error.contains("not supported yet"), "{error}");
+}
+
+#[test]
+fn a_module_without_its_graph_is_rejected() {
+    for src in ["import './a.js'", "export * from './a.js'"] {
         let error = compile_error(src).expect("should be rejected");
-        assert!(error.contains("not supported yet"), "`{src}`: {error}");
+        assert!(error.contains("'./a.js' is not loaded"), "{error}");
     }
 }
 
@@ -284,12 +323,322 @@ fn preloads_run_first_in_the_same_realm() {
 
 #[test]
 fn preload_errors_name_their_program() {
-    let script = |src| parse_js(src, Goal::Script);
-    let entry = parse_js("1", Goal::Module);
-    let error = lower_all(&[script("1"), script("let a; let a")], &entry).expect_err("invalid");
-    assert_eq!(error.program, 1);
-    let error = lower_all(&[script("let a"), script("var a")], &entry).expect_err("invalid");
-    assert_eq!(error.program, 1);
-    let error = lower_all(&[script("1")], &parse_js("import 'a'", Goal::Module));
-    assert_eq!(error.expect_err("unsupported").program, 1);
+    let error = |preloads: &[&str]| link(preloads, "1", &[]).err().unwrap_or_default();
+    assert!(error(&["1", "let a; let a"]).contains("<preload>:1:12"));
+    assert!(error(&["let a", "var a"]).contains("<preload>:1:5"));
+}
+
+#[test]
+fn bindings_are_live() {
+    prints_with(
+        "import { n as m, up, obj } from './a.js'; import * as ns from './a.js';
+         console.log(m, ns.n); up(); console.log(m, ns.n, ns['n']); ns.up(); console.log(m);
+         const read = () => m; up(); console.log(read(), typeof m, `${m}`, obj.n);",
+        &[(
+            "/a.js",
+            "export let n = 1; export function up() { n += 1 } export const obj = { get n() { return n } }",
+        )],
+        "1 1\n2 2 2\n3\n4 number 4 4\n",
+    );
+}
+
+#[test]
+fn modules_run_once_in_post_order() {
+    prints_with(
+        "import './a.js'; import './b.js'; import './sub/../a.js'; console.log('main')",
+        &[
+            ("/a.js", "import './c.js'; console.log('a')"),
+            (
+                "/b.js",
+                "import './c.js'; import './a.js'; console.log('b')",
+            ),
+            ("/c.js", "console.log('c')"),
+        ],
+        "c\na\nb\nmain\n",
+    );
+}
+
+#[test]
+fn every_export_form_is_importable() {
+    prints_with(
+        "import def, { a, b as bee, 'any name' as any, Cls, fn, x, y, star, inner, viaDefault } from './a.js';
+         import anon from './anon.js'; import value from './value.js'; import Klass, { twice } from './klass.js';
+         console.log(def(), a, bee, any, new Cls().v, fn(), x, y, star, inner.star, viaDefault.name);
+         console.log(anon.name, anon(), value, Klass.name, new Klass().k, twice);",
+        &[
+            (
+                "/a.js",
+                "export default function main() { return 'def' }
+                 const local = 'a'; export { local as a, local as 'any name' };
+                 export var b = 'b'; export class Cls { v = 1 } export function fn() { return 'fn' }
+                 export const { x, k: [y] } = { x: 'x', k: ['y'] };
+                 export * from './star.js'; export * as inner from './star.js';
+                 export { default as viaDefault } from './anon.js';",
+            ),
+            ("/star.js", "export const star = '*'; export default 'hidden'"),
+            ("/anon.js", "export default function () { return 'anon' }"),
+            ("/value.js", "export default 40 + 2"),
+            ("/klass.js", "import K from './klass.js'; export default class Named { k = 'k' } export const twice = K === Named"),
+        ],
+        "def a b a 1 fn x y * * default\ndefault anon 42 Named k true\n",
+    );
+}
+
+#[test]
+fn cycles_see_functions_and_check_the_tdz() {
+    prints_with(
+        "import { even, log } from './b.js';
+         export function odd(n) { return n === 0 ? false : even(n - 1) }
+         export let late = 'now'; export var v = 1; console.log(log.join(), odd(7), even(7));",
+        &[(
+            "/b.js",
+            "import { odd, late, v } from './main.js'; import * as main from './main.js';
+             export function even(n) { return n === 0 ? true : odd(n - 1) }
+             export const log = [odd(0), v, typeof main];
+             const attempt = (f) => { try { log.push(f()) } catch (e) { log.push(String(e)) } };
+             attempt(() => late); attempt(() => main.late); attempt(() => main['la' + 'te']); attempt(() => typeof late);",
+        )],
+        "false,,object,\
+         ReferenceError: Cannot access 'late' before initialization,\
+         ReferenceError: Cannot access 'late' before initialization,\
+         ReferenceError: Cannot access 'late' before initialization,\
+         ReferenceError: Cannot access 'late' before initialization true false\n",
+    );
+}
+
+#[test]
+fn a_var_set_through_a_cycle_keeps_its_value() {
+    prints_with(
+        "import './b.js'; export var v; export function set() { v = 'set' } console.log(v);",
+        &[("/b.js", "import { set } from './main.js'; set()")],
+        "set\n",
+    );
+}
+
+#[test]
+fn modules_have_their_own_scope() {
+    prints_with(
+        "import { get } from './a.js'; const x = 'main'; function f() { return x }
+         class C { m() { return f() } } console.log(f(), get(), new C().m(), this, typeof globalThis.f);",
+        &[(
+            "/a.js",
+            "const x = 'a'; function f() { return x } class C { m() { return /./.test(f()) && f() } }
+             export const get = () => new C().m();",
+        )],
+        "main a main undefined undefined\n",
+    );
+}
+
+#[test]
+fn imports_are_shadowed_like_any_binding() {
+    prints_with(
+        "import { x } from './a.js'; import * as ns from './a.js';
+         { const x = 'block'; console.log(x) } console.log(((x) => x)('param'), x);
+         console.log(((ns) => ns.x)({ x: 'own' }), ns.x);",
+        &[("/a.js", "export const x = 'a'")],
+        "block\nparam a\nown a\n",
+    );
+}
+
+#[test]
+fn assigning_an_import_throws() {
+    prints_with(
+        "import { n, f } from './a.js'; import * as ns from './a.js'; const c = 1; let log = [];
+         const t = (g) => { try { g(); log.push('no') } catch (e) { log.push(e.name + ':' + e.message) } };
+         t(() => { n = log.push('value') }); t(() => { n++ }); t(() => { f = 1 }); t(() => { ns = 1 });
+         t(() => { [n] = [2] }); t(() => { for (n of [1]); }); t(() => { c += 1 }); t(() => { c ||= 2; n &&= 0 });
+         console.log(log.shift()); console.log(...new Set(log)); log = []; console.log(n);
+         t(() => { ns.n = 1 }); t(() => { ns.nope = 1 }); t(() => { delete ns.n }); t(() => { delete ns.nope });
+         console.log(log.join('\\n'));",
+        &[("/a.js", "export let n = 1; export function f() {}")],
+        "value\n\
+         TypeError:Assignment to constant variable.\n1\n\
+         TypeError:Cannot assign to read only property 'n' of object\n\
+         TypeError:Cannot assign to read only property 'nope' of object\n\
+         TypeError:Cannot delete property 'n' of object\nno\n",
+    );
+}
+
+const NAMESPACE: &[(&str, &str)] = &[(
+    "/a.js",
+    "export let b = 1; export const a = 'a'; export default 3; export function Z() { return this }",
+)];
+
+#[test]
+fn a_namespace_is_an_exotic_object() {
+    prints_with(
+        "import * as ns from './a.js'; import * as again from './a.js';
+         console.log(ns, ns === again, typeof ns, String(Object.prototype.toString.call(ns)));
+         console.log(Reflect.ownKeys(ns), Object.entries(ns).length, JSON.stringify(ns));
+         console.log(Object.getPrototypeOf(ns), Reflect.setPrototypeOf(ns, null), Reflect.setPrototypeOf(ns, {}));
+         console.log(Object.isExtensible(ns), Object.isSealed(ns), Object.isFrozen(ns), Reflect.preventExtensions(ns));
+         console.log('a' in ns, 'toString' in ns, ns.__proto__, Reflect.has(ns, Symbol.toStringTag), Reflect.get(ns, 'b', {}));
+         console.log(Object.getOwnPropertyDescriptor(ns, 'b'), Object.getOwnPropertyDescriptor(ns, 'nope'));
+         console.log(Object.getOwnPropertyDescriptor(ns, Symbol.toStringTag));",
+        NAMESPACE,
+        "[Module: null prototype] { Z: [Function: Z], a: a, b: 1, default: 3 } true object [object Module]\n\
+         [ Z, a, b, default, Symbol(Symbol.toStringTag) ] 4 {\"a\":\"a\",\"b\":1,\"default\":3}\n\
+         null true false\nfalse true false true\ntrue false undefined true 1\n\
+         { value: 1, writable: true, enumerable: true, configurable: false } undefined\n\
+         { value: Module, writable: false, enumerable: false, configurable: false }\n",
+    );
+}
+
+#[test]
+fn a_namespace_defines_only_what_it_holds() {
+    prints_with(
+        "import * as ns from './a.js'; const d = (k, desc) => Reflect.defineProperty(ns, k, desc);
+         console.log(d('b', { value: 1 }), d('b', { value: 2 }), d('b', { value: 1, enumerable: false }), d('b', {}),
+           d('nope', { value: 1 }), d(Symbol.toStringTag, { value: 'Module' }), d(Symbol.toStringTag, { value: 'x' }));
+         console.log(ns.Z() === ns, (0, ns.Z)(), { ...ns }.a, Object.keys(Object.create(ns)).length);
+         for (const key in ns) console.log(key, ns[key] === undefined);",
+        NAMESPACE,
+        "true false false true false true false\ntrue undefined a 0\n\
+         Z false\na false\nb false\ndefault false\n",
+    );
+}
+
+#[test]
+fn a_namespace_omits_ambiguous_names() {
+    prints_with(
+        "import * as ns from './a.js'; console.log(Object.keys(ns), ns.dup, ns.same);",
+        &[
+            (
+                "/a.js",
+                "export * from './b.js'; export * from './c.js'; export * from './a.js'",
+            ),
+            (
+                "/b.js",
+                "export const dup = 'b', own = 1; export { same } from './d.js'; export default 1",
+            ),
+            (
+                "/c.js",
+                "export const dup = 'c'; export { same } from './d.js'",
+            ),
+            ("/d.js", "export const same = 'd'"),
+        ],
+        "[ own, same ] undefined d\n",
+    );
+    // The same namespace object under one name is one binding.
+    prints_with(
+        "import { d } from './a.js'; console.log(d.same)",
+        &[
+            ("/a.js", "export * from './b.js'; export * from './c.js'"),
+            ("/b.js", "import * as d from './d.js'; export { d }"),
+            ("/c.js", "export * as d from './d.js'"),
+            ("/d.js", "export const same = 'd'"),
+        ],
+        "d\n",
+    );
+}
+
+#[test]
+fn a_namespace_survives_collection() {
+    prints_with(
+        "import * as ns from './a.js'; let keep = [];
+         for (let i = 0; i < 20000; i++) keep = [{ i }, ns.make(i)];
+         console.log(ns.last.i, Object.keys(ns), ns['la' + 'st'].i);",
+        &[(
+            "/a.js",
+            "export let last; export function make(i) { return last = { i } }",
+        )],
+        "19999 [ last, make ] 19999\n",
+    );
+}
+
+#[test]
+fn a_program_that_only_reads_members_has_no_namespace() {
+    let ir = link(
+        &[],
+        "import * as ns from './a.js'; console.log(ns.b, (0, ns.Z)(), ns.default)",
+        NAMESPACE,
+    )
+    .expect("links");
+    assert!(!format!("{ir:?}").contains("Namespace {"));
+}
+
+#[test]
+fn an_import_shadows_a_builtin_of_its_name() {
+    prints_with(
+        "import { Math, Date, Error } from './a.js'; console.log(Math.max(1, 2), Date(), new Error(1).own);",
+        &[(
+            "/a.js",
+            "export const Math = { max: () => 'mine' }; export function Date() { return 'date' }
+             export class Error { own = 'own' }",
+        )],
+        "mine date own\n",
+    );
+}
+
+#[test]
+fn patching_a_builtin_is_seen_by_every_module() {
+    prints_with(
+        "import './patch.js'; console.log([3].map((x) => x), Math.max(1, 2));",
+        &[(
+            "/patch.js",
+            "Array.prototype.map = () => 'patched'; Math.max = () => 'max'",
+        )],
+        "patched max\n",
+    );
+}
+
+#[test]
+fn an_error_stops_the_modules_after_it() {
+    let (code, stdout, stderr) = execute(
+        &[],
+        "import './a.js'; import './b.js'; console.log('main')",
+        &[
+            ("/a.js", "console.log('a'); throw new RangeError('stop')"),
+            ("/b.js", "console.log('b')"),
+        ],
+    );
+    assert_eq!((code, stdout.as_str()), (1, "a\n"));
+    assert!(stderr.contains("Uncaught RangeError: stop"), "{stderr}");
+}
+
+#[test]
+fn preloads_are_seen_by_imported_modules() {
+    let (code, stdout, stderr) = execute(
+        &["let count = 0; function bump() { return ++count }"],
+        "import { n } from './a.js'; console.log(n, bump(), count)",
+        &[("/a.js", "export const n = bump()")],
+    );
+    assert_eq!((code, stdout.as_str()), (0, "1 2 2\n"), "{stderr}");
+}
+
+#[test]
+fn link_errors() {
+    let files = [
+        ("/a.js", "export const a = 1; export default 2"),
+        ("/dup.js", "export * from './a.js'; export * from './b.js'"),
+        ("/b.js", "export const a = 2"),
+        ("/loop.js", "export { x } from './loop2.js'"),
+        ("/loop2.js", "export { x } from './loop.js'"),
+        ("/star.js", "export * from './a.js'"),
+        ("/bad.js", "export { nope } from './a.js'"),
+        ("/syntax.js", "let a; let a"),
+    ];
+    for (src, expected) in [
+        ("import { b } from './a.js'", "/main.js:1:10"),
+        (
+            "import { b } from './a.js'",
+            "SyntaxError: The requested module './a.js' does not provide an export named 'b'",
+        ),
+        ("import d from './star.js'", "an export named 'default'"),
+        (
+            "import { a } from './dup.js'",
+            "contains conflicting star exports for name 'a'",
+        ),
+        (
+            "import { x } from './loop.js'",
+            "Detected cycle while resolving name 'x' in './loop",
+        ),
+        ("import './bad.js'", "/bad.js:1:10"),
+        ("import './syntax.js'", "/syntax.js:1:12"),
+        ("import './none.js'", "/main.js:1:8"),
+        ("import 'bare'", "cannot resolve bare specifier 'bare'"),
+    ] {
+        let error = link_error(src, &files);
+        assert!(error.contains(expected), "`{src}`: {error}");
+    }
 }

@@ -23,12 +23,14 @@ pub(super) fn binding_id(ident: &swc_ecma_ast::BindingIdent) -> u32 {
 /// call to a sibling top-level function is a static reference, not a capture.
 /// Nested arrows and function expressions/declarations push a further scope.
 /// Every lexical top-level binding of a `preload` script is a module binding:
-/// the programs after it may name it.
+/// the programs after it may name it. So are the bindings `shared` with other
+/// modules.
 pub(super) fn analyze_captures(
     top_stmts: &[&Stmt],
     fn_decls: &[&FnDecl],
     top_vars: &[(String, u32)],
     preload: bool,
+    shared: &HashSet<String>,
 ) -> CaptureAnalysis {
     let mut resolver = CaptureResolver::default();
     // `main`'s outermost-scope bindings and their mutability, known up front so a
@@ -86,12 +88,14 @@ pub(super) fn analyze_captures(
         );
     }
     resolver.exit_function();
-    if preload {
-        let mut names: Vec<String> = resolver.top_bindings.keys().cloned().collect();
-        names.sort_unstable();
-        for name in names {
-            resolver.add_module_name(&name);
-        }
+    let mut names: Vec<String> = if preload {
+        resolver.top_bindings.keys().cloned().collect()
+    } else {
+        shared.iter().cloned().collect()
+    };
+    names.sort_unstable();
+    for name in names {
+        resolver.add_module_name(&name);
     }
     let module_mutable = resolver
         .module_names

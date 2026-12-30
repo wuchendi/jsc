@@ -1,6 +1,7 @@
 //! Opcount/fuel snapshot gate (`DESIGN.md` section 6.4).
 //!
-//! Every `tests/opcount/*.js` program is compiled in-process and measured:
+//! Every `tests/opcount/*.js` program, and every `main.mjs` in a directory
+//! there with the modules beside it, is compiled in-process and measured:
 //!
 //! - static columns, walked with `wasmparser` over the code section of `main`
 //!   and the user functions only (helpers are shared and excluded);
@@ -15,6 +16,8 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
+use jsc_core::frontend::{Dialect, Goal, Sources};
+use jsc_core::modules::{Graph, MapLoader};
 use jsc_core::run::{Capture, Sinks};
 use wasmparser::{Operator, Parser, Payload};
 
@@ -63,13 +66,28 @@ fn corpus_dir() -> PathBuf {
 /// below `imports` is a WASI call (`host_calls`); `prop_calls` counts calls to the
 /// property-access helpers `__get`/`__set`/`__has`/`__delete`.
 fn measure(src: &str) -> Row {
-    let program = jsc_core::frontend::parse(
-        src,
-        jsc_core::frontend::Dialect::Js,
-        jsc_core::frontend::Goal::Detect,
-    )
-    .expect("parse");
-    let ir = jsc_core::codegen::lower(&program).expect("lower");
+    measure_with(src, Path::new("/main.js"), &MapLoader::default())
+}
+
+/// [`measure`] the program in the file `path`, which can import the modules
+/// beside it.
+fn measure_file(path: &Path) -> Row {
+    let read = |path: &Path| std::fs::read_to_string(path).expect("read program");
+    let files = std::fs::read_dir(path.parent().expect("a directory"))
+        .expect("program dir")
+        .map(|entry| entry.expect("dir entry").path())
+        .filter(|path| path.extension().is_some_and(|e| e == "mjs"))
+        .map(|path| (path.display().to_string(), read(&path)));
+    measure_with(&read(path), path, &MapLoader::new(files))
+}
+
+fn measure_with(src: &str, path: &Path, loader: &MapLoader) -> Row {
+    let mut sources = Sources::default();
+    let program = sources
+        .parse("main", src, Dialect::Js, Goal::Detect)
+        .expect("parse");
+    let graph = Graph::load(&mut sources, program, path, loader).expect("load");
+    let ir = jsc_core::codegen::lower_all(&[], &graph).expect("lower");
     let user_bodies = ir.functions.len() + 1;
     let wasm = jsc_core::emit::emit(&ir, jsc_core::emit::CompileOptions::default());
 
@@ -139,8 +157,11 @@ fn measure_corpus() -> BTreeMap<String, Row> {
                 .and_then(|s| s.to_str())
                 .expect("utf-8 name")
                 .to_owned();
-            let src = std::fs::read_to_string(&path).expect("read program");
-            rows.insert(name, measure(&src));
+            rows.insert(name, measure_file(&path));
+        } else if path.is_dir() {
+            let name = path.file_name().and_then(|s| s.to_str());
+            let name = name.expect("utf-8 name").to_owned();
+            rows.insert(name, measure_file(&path.join("main.mjs")));
         }
     }
     rows

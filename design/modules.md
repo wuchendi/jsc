@@ -1,7 +1,20 @@
 # Phase 5d design: ECMAScript modules
 
-**Status: approved with the default of every question (§15); stage M0 is
-implemented (DESIGN §7.11).**
+**Status: approved with the default of every question (§15); stages M0 and
+M1 are implemented (DESIGN §7.11).** M1 differs from this document in:
+
+- **No guest evaluator** (§3.3, Q5): the order and the error behaviour of a
+  static graph without top-level `await` are known at compile time, so the
+  bodies are lowered into `main` in evaluation order (Q5 b). The evaluator, the
+  module body functions (§3.2) and the module table (§10.3) come with M2, which
+  needs them.
+- **No `TYPE_NAMESPACE`** (§4.3): a namespace object is a `TYPE_PROXY` block of
+  its own class, so every place that hands a proxy to its helpers handles
+  namespaces without a second dispatch.
+- **`ns.x` is resolved at compile time** (§10.2) where `ns` cannot be shadowed;
+  most programs then create no namespace object.
+- **Files**: `modules.rs` and `codegen/link.rs` instead of `modules/`.
+- **`file://` specifiers** (§2.2 rule 1) are not accepted.
 
 Design for the "ES modules" item of DESIGN §14 phase 5 (ECMA-262 §16.2
 Modules, §10.4.6 Module Namespace Exotic Objects, §13.3.10 `import()`,

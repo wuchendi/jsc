@@ -408,6 +408,12 @@ fn emit_node_inner(
             }));
             emit_node(obj, function, scratch, strings, helpers);
         }
+        IrNode::Namespace { table, keys } => {
+            emit_operand(table, function, scratch, strings, helpers);
+            emit_node(keys, function, scratch, strings, helpers);
+            function.instruction(&Instruction::Call(helpers.ns_new()));
+            emit_propagate_if_pending(function, helpers);
+        }
         IrNode::SuperBase(home) => {
             emit_node(home, function, scratch, strings, helpers);
             function.instruction(&Instruction::I32WrapI64);

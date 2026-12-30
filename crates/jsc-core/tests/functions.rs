@@ -275,11 +275,11 @@ fn named_function_expression_binds_its_own_name() {
     );
 }
 
-/// Assigning to a function expression own name is rejected like any constant.
+/// Assigning to a function expression own name throws like any constant.
 #[test]
 fn named_function_expression_name_is_read_only() {
-    assert!(
-        common::compile_error("(function f() { f = 1 })()")
-            .contains("cannot assign to constant binding: f")
+    assert_eval(
+        "let r; try { (function f() { f = 1 })() } catch (e) { r = String(e) } r",
+        "TypeError: Assignment to constant variable.",
     );
 }

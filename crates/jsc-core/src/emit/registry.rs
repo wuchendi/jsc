@@ -446,6 +446,8 @@ pub(super) enum Extra {
     ProxyDelete,
     ProxyOwnKeys,
     IsArray,
+    NsNew,
+    NsValue,
 }
 
 /// The `BigInt` runtime ([`bigint`]), after the extra helpers.
@@ -854,7 +856,7 @@ const CONV: [Row<Conv>; 26] = [
     }),
 ];
 
-const EXTRA: [Row<Extra>; 20] = [
+const EXTRA: [Row<Extra>; 22] = [
     (Extra::StackOverflow, (&[], &[]), |cx| {
         emit_stack_overflow(cx.strings, cx.helpers, cx.leaves)
     }),
@@ -916,6 +918,12 @@ const EXTRA: [Row<Extra>; 20] = [
     }),
     (Extra::IsArray, (&[I64], &[I32]), |cx| {
         emit_is_array(cx.strings, cx.helpers, cx.leaves)
+    }),
+    (Extra::NsNew, (&[I64, I64], &[I64]), |cx| {
+        emit_ns_new(cx.strings, cx.helpers, cx.leaves)
+    }),
+    (Extra::NsValue, (&[I64, I32], &[I64]), |cx| {
+        emit_ns_value(cx.strings, cx.helpers, cx.leaves)
     }),
 ];
 
