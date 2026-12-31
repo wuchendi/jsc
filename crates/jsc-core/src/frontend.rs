@@ -325,7 +325,7 @@ fn line_break_after_async(head: &str) -> bool {
 ///   (`var \u200D`), or whose `\u{…}` escape holds a `_` (an
 ///   `IdentifierName` is checked for the last two only);
 /// - an escape in a modifier before a member name (`g\u0065t m(){}`,
-///   `st\u0061tic m(){}`);
+///   `st\u0061tic m(){}`) or in a meta property (`import.m\u0065ta`);
 /// - in a string literal or an untagged template, a `\8` / `\9`, a `\0`
 ///   followed by a decimal digit, a legacy octal escape, or a `_` in a
 ///   `\u{…}` escape;
@@ -420,6 +420,18 @@ impl SourceScan<'_> {
 }
 
 impl Visit for SourceScan<'_> {
+    fn visit_meta_prop_expr(&mut self, node: &MetaPropExpr) {
+        // The name ends the node; a comment may come before it.
+        let text = self.text(node.span.lo, node.span.hi);
+        let mut parts = text.rsplit(|c: char| c.is_whitespace() || matches!(c, '.' | '/'));
+        if parts.next().is_some_and(|name| name.contains('\\')) {
+            self.fail(
+                node.span,
+                "Unexpected escape sequence in keyword".to_owned(),
+            );
+        }
+    }
+
     fn visit_ident(&mut self, node: &Ident) {
         self.name(node.span, &node.sym, true);
     }

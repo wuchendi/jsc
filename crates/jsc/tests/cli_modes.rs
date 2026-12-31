@@ -425,6 +425,20 @@ fn imports_are_linked() {
         .output()
         .expect("failed to spawn jsc binary");
     assert_eq!(inline.stdout, b"2\n");
+    let dynamic = write(
+        "dynamic.js",
+        "import('./lib/twice.ts').then(({ twice }) => console.log(twice(3)));
+         import('./meta.mjs').then((meta) => console.log(meta.default))",
+    );
+    write("meta.mjs", "export default import.meta.url");
+    let url = format!(
+        "file://{}",
+        dir.canonicalize()
+            .expect("exists")
+            .join("meta.mjs")
+            .display()
+    );
+    assert_eq!(jsc_raw_stdout(&[&dynamic]), format!("6\n{url}\n"));
     let built = jsc_output(&["build", &main, "-o", "-"]);
     assert!(built.stdout.starts_with(b"\0asm"));
 

@@ -36,8 +36,7 @@ IsHTMLDDA
 tail-call-optimization
 decorators
 
-# Module loading extensions (jsc compiles a single script; no import())
-dynamic-import
+# Module loading extensions
 import-attributes
 json-modules
 source-phase-imports*

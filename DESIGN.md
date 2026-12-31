@@ -5221,9 +5221,9 @@ it, §13: about 8 rows, e.g. `using-for-statement.js`,
 ### 7.11 Modules (phase 5d)
 
 Design: design/modules.md. Stages M0 (the module goal), M1 (the static graph,
-linking and namespace objects) and M2 (top-level `await`) are implemented.
-`import.meta` and import attributes are spanned "not supported yet" errors, and
-`import()` is unsupported.
+linking and namespace objects), M2 (top-level `await`) and M3 (`import()` and
+`import.meta`) are implemented. Import attributes are a spanned "not supported
+yet" error in a declaration and a rejection in `import()`.
 
 - **Goal** (`frontend::Goal`). `Detect` parses as a Script; if that fails on an
   import / export declaration or `import.meta`, or the source is a valid
@@ -5245,7 +5245,8 @@ linking and namespace objects) and M2 (top-level `await`) are implemented.
   hidden identifier for the binding itself, as is the callee of `ns.f()` when
   `f` is a function without `this`; so a program that uses its namespaces only
   this way creates no namespace object.
-- **Lowering** (`codegen::lower_all`). A graph without a top-level `await` has
+- **Lowering** (`codegen::lower_all`). A graph without a top-level `await` or
+  an `import()` has
   no concurrency to observe, so the module bodies are lowered one after the
   other into `main`, in evaluation order: there is no evaluator at run time.
   After an exception the queued microtasks still run (§4.2). `Layout` fixes, before any body is
@@ -5255,21 +5256,43 @@ linking and namespace objects) and M2 (top-level `await`) are implemented.
   TDZ-checked unless the exporter completes before anything of the importer
   runs, i.e. comes before the first module of the importer's cycle (with a
   top-level `await` a module of a cycle can run while one the cycle waits for is
-  suspended, so then every read is checked). Before the
+  suspended, and with an `import()` before a module only that reaches, so then
+  every read is checked). Before the
   first module body, the `var` cells are set to `undefined` and the namespace
   objects are created.
 - **Top-level `await`** (`codegen/evaluator.rs`). In a graph where any module
-  has a top-level `await`, `for await` or `await using`, every module body is
+  has a top-level `await`, `for await` or `await using`, or any program an
+  `import()`, every module body is
   lifted to an arrow function in the module cell `*body*`: an `async` one
   (§7.8) where the module has the `await`, else an ordinary one. One more
   program, `evaluator.js`, is compiled in after the modules, with a record per
   module holding its body and requests; it runs `Evaluate` of ECMA-262
   §16.2.1.6 (the depth-first walk with its cycle roots, and
   `AsyncModuleExecutionFulfilled` / `Rejected` with the evaluation order), so a
-  module that waits for nothing suspended runs meanwhile. It uses no builtin,
-  which preload scripts could have patched. Its last expression, the promise of
-  the evaluation, is what `main` returns. A single module needs no records: the
-  evaluator only calls its body.
+  module that waits for nothing suspended runs meanwhile. A global name in it
+  is always the intrinsic (`Shared::pristine`), whatever other programs assign.
+  Its last expression, the promise of
+  the evaluation, is what `main` returns when the entry is a module. A single
+  module without an `import()` needs no records: the evaluator only calls its
+  body.
+- **`import()`** (`codegen/import.js`, compiled in with the evaluator only when
+  there is one, in a script or a module). `Graph::load` also loads every module
+  a string literal operand names, and, for a program with a computed operand,
+  every module that one of its string or template literals starting with `./`,
+  `../` or `/` names. Those not in the entry's static graph follow the entry in
+  `Graph::modules`. Such a module, or one it requests, that cannot be loaded,
+  parsed or linked is no compile error: an `import()` of it rejects with the
+  `SyntaxError` (`Rejection`), or with a `TypeError` when the specifier leads
+  nowhere. An unsupported construct in one still is a compile error.
+  `import(s, o)` becomes a call `load(id, s, o)` of an `async` function, `id`
+  being the program: it converts `s`, checks `o`, and in a later job finds the
+  record of the module by comparing the specifier with those known for `id`
+  (none is a `TypeError`), awaits `evaluate(record)` and returns the namespace
+  object. A script entry is lowered like a preload when there are such modules:
+  they see its top level.
+- **`import.meta`** is a call of a function added to the module, which creates
+  the null-prototype object the first time. `url` is the `file:` URL of the
+  canonical path, or of the path in `files`.
 - **Namespace objects** (`emit/props/namespace.rs`) are `TYPE_PROXY` blocks
   (§6.11) of class `PROXY_CLASS_NAMESPACE`: the property helpers already hand a
   proxy to the `__proxy_*` helpers, whose first arm answers for a namespace.
@@ -5665,7 +5688,10 @@ Each item below is current behaviour of this tree.
 **Input & semantics model**
 
 - TypeScript is type-stripped, never type-checked; `.tsx`/JSX is rejected.
-- `import.meta`, `import()` and import attributes are compile errors (§7.11).
+- Import attributes and JSON modules are not supported (§7.11).
+- `import()` finds only modules bundled at compile time (§7.11): a computed
+  specifier that no literal of the importing file spells rejects, even if the
+  file exists.
 - Strict-mode semantics only: sloppy-mode constructs (`with`, implicit globals)
   are rejected or throw, and the test262 runner skips `noStrict` tests.
 - Early errors are checked for strict scripts and modules: the ones a test262

@@ -199,15 +199,10 @@ fn script_args(src: &Path) -> Vec<OsString> {
     vec!["--script".into(), src.into()]
 }
 
-/// The `jsc` arguments running the module test at `file` after the harness
-/// script at `harness`.
-fn module_args(harness: &Path, file: &Path) -> Vec<OsString> {
-    vec![
-        "--module".into(),
-        "--preload".into(),
-        harness.into(),
-        file.into(),
-    ]
+/// The `jsc` arguments running the test at `file`, whose goal `goal` selects,
+/// after the harness script at `harness`.
+fn own_file_args(goal: &str, harness: &Path, file: &Path) -> Vec<OsString> {
+    vec![goal.into(), "--preload".into(), harness.into(), file.into()]
 }
 
 /// Compiles and runs `sta.js` + `assert.js` + `includes` once, assembled for
@@ -288,7 +283,10 @@ fn run_test(env: &Env, index: usize, path: &str) -> Result<Record, String> {
             .collect(),
     };
     let detach = meta.includes.iter().any(|i| i == assemble::DETACH_INCLUDE);
-    let program = assemble::program(mode, &source, &env.sta, &env.assert, &includes, detach);
+    // An `import()` resolves its specifier from the test's own file.
+    let script_importing = mode.is_script() && meta.features.iter().any(|f| f == "dynamic-import");
+    let source = if script_importing { "" } else { &source };
+    let program = assemble::program(mode, source, &env.sta, &env.assert, &includes, detach);
     let name = format!("{}-{index}", std::process::id());
     let out = exec::run(
         &env.args.jsc,
@@ -297,7 +295,9 @@ fn run_test(env: &Env, index: usize, path: &str) -> Result<Record, String> {
         &program,
         |src| {
             if mode.is_module() {
-                module_args(src, &file)
+                own_file_args("--module", src, &file)
+            } else if script_importing {
+                own_file_args("--script", src, &file)
             } else {
                 script_args(src)
             }

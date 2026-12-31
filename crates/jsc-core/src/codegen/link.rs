@@ -12,9 +12,10 @@ use swc_ecma_ast::{
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
 use super::JsStr;
+use super::evaluator::dynamic_targets;
 use super::module::{DEFAULT_BINDING, export_name, exported_names};
 use crate::error::CompileError;
-use crate::modules::Module;
+use crate::modules::{Graph, Module, Rejection};
 
 /// What an import or export name stands for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,14 +44,40 @@ pub(super) struct Links {
     pub cycle_start: usize,
 }
 
-/// Link `modules`, whose top-level statements are `bodies`: a script or a
-/// graph with every request resolved.
-pub(super) fn link(modules: &[Module], bodies: &mut [Vec<Stmt>]) -> anyhow::Result<Vec<Links>> {
+/// Link the modules of `graph`, whose top-level statements are `bodies`.
+/// `errors` tells which of them cannot be linked: those have no body
+/// afterwards. A module the entry requests is not among them: its error is
+/// returned.
+pub(super) fn link(
+    graph: &Graph,
+    bodies: &mut [Vec<Stmt>],
+    errors: &mut [Option<Rejection>],
+) -> anyhow::Result<Vec<Links>> {
+    let modules = &graph.modules;
     let entries: Vec<Entries> = modules.iter().map(Entries::new).collect();
     let linker = Linker { entries: &entries };
-    let mut links: Vec<Links> = linker
-        .resolve_all(modules)?
-        .into_iter()
+    spread_errors(modules, errors);
+    for (id, entries) in entries.iter().enumerate() {
+        if errors[id].is_some() {
+            continue;
+        }
+        match linker.check(entries) {
+            Err(error) if id > graph.entry => errors[id] = Some(Rejection::syntax(&error)),
+            checked => checked?,
+        }
+    }
+    spread_errors(modules, errors);
+    for (body, _) in bodies.iter_mut().zip(&*errors).filter(|(_, e)| e.is_some()) {
+        body.clear();
+    }
+    let dynamic = dynamic_targets(modules, errors);
+    let mut links: Vec<Links> = entries
+        .iter()
+        .zip(&*errors)
+        .map(|(entries, error)| match error {
+            Some(_) => HashMap::new(),
+            None => linker.imports(entries),
+        })
         .zip(cycle_starts(modules))
         .map(|(imports, cycle_start)| Links {
             imports,
@@ -58,12 +85,12 @@ pub(super) fn link(modules: &[Module], bodies: &mut [Vec<Stmt>]) -> anyhow::Resu
             ..Links::default()
         })
         .collect();
-    if modules.len() == 1 && links[0].imports.is_empty() {
+    if modules.len() == 1 && links[0].imports.is_empty() && dynamic.is_empty() {
         return Ok(links);
     }
 
     let functions: Vec<Functions> = bodies.iter().map(|body| Functions::new(body)).collect();
-    let mut queue = VecDeque::new();
+    let mut queue: VecDeque<Target> = dynamic.into_iter().map(Target::Namespace).collect();
     for (body, links) in bodies.iter_mut().zip(&mut links) {
         if links.imports.is_empty() {
             continue;
@@ -96,6 +123,21 @@ pub(super) fn link(modules: &[Module], bodies: &mut [Vec<Stmt>]) -> anyhow::Resu
         }
     }
     Ok(links)
+}
+
+/// Give every module that requests one with an error that error.
+fn spread_errors(modules: &[Module], errors: &mut [Option<Rejection>]) {
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (id, module) in modules.iter().enumerate() {
+            if errors[id].is_none() {
+                let mut requests = module.requests.iter();
+                errors[id] = requests.find_map(|(_, request)| errors[*request].clone());
+                changed |= errors[id].is_some();
+            }
+        }
+    }
 }
 
 /// [`Links::cycle_start`] of each of `modules`.
@@ -279,38 +321,33 @@ struct Linker<'a> {
 }
 
 impl Linker<'_> {
-    /// What each import of each of `modules` stands for.
-    fn resolve_all(self, modules: &[Module]) -> anyhow::Result<Vec<HashMap<String, Target>>> {
-        debug_assert_eq!(modules.len(), self.entries.len());
-        for entries in self.entries {
-            for (module, name, from, span) in &entries.requests {
-                let msg = match self.resolve(*module, name) {
-                    Resolution::Found(_) => continue,
-                    Resolution::Missing => format!(
-                        "The requested module '{from}' does not provide an export named '{name}'"
-                    ),
-                    Resolution::Circular => {
-                        format!("Detected cycle while resolving name '{name}' in '{from}'")
-                    }
-                    Resolution::Ambiguous => format!(
-                        "The requested module '{from}' contains conflicting star exports \
-                         for name '{name}'"
-                    ),
-                };
-                return Err(CompileError::spanned(*span, format!("SyntaxError: {msg}")).into());
-            }
+    /// Check that each name `entries` takes from other modules resolves.
+    fn check(self, entries: &Entries) -> anyhow::Result<()> {
+        for (module, name, from, span) in &entries.requests {
+            let msg = match self.resolve(*module, name) {
+                Resolution::Found(_) => continue,
+                Resolution::Missing => format!(
+                    "The requested module '{from}' does not provide an export named '{name}'"
+                ),
+                Resolution::Circular => {
+                    format!("Detected cycle while resolving name '{name}' in '{from}'")
+                }
+                Resolution::Ambiguous => format!(
+                    "The requested module '{from}' contains conflicting star exports \
+                     for name '{name}'"
+                ),
+            };
+            return Err(CompileError::spanned(*span, format!("SyntaxError: {msg}")).into());
         }
-        Ok(self
-            .entries
-            .iter()
-            .map(|entries| {
-                entries
-                    .imports
-                    .iter()
-                    .filter_map(|(local, import)| Some((local.clone(), self.import(import)?)))
-                    .collect()
-            })
-            .collect())
+        Ok(())
+    }
+
+    /// What each import of `entries` stands for.
+    fn imports(self, entries: &Entries) -> HashMap<String, Target> {
+        let imports = entries.imports.iter();
+        imports
+            .filter_map(|(local, import)| Some((local.clone(), self.import(import)?)))
+            .collect()
     }
 
     /// What `import` stands for.

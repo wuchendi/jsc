@@ -22,13 +22,13 @@ sum 6
 From source (Rust 1.101+):
 
 ```bash
-git clone https://github.com/cdLab996/jsc.git
+git clone https://github.com/WuChenDi/jsc.git
 cd jsc
 cargo install --path crates/jsc      # installs the `jsc` binary
 # or: cargo build --release          # -> target/release/jsc
 ```
 
-Pushing a `v*` tag builds a static Linux x86_64 binary (`jsc-linux-x64.tar.gz`) and attaches it to a [GitHub Release](https://github.com/cdLab996/jsc/releases); other platforms build from source.
+Pushing a `v*` tag builds a static Linux x86_64 binary (`jsc-linux-x64.tar.gz`) and attaches it to a [GitHub Release](https://github.com/WuChenDi/jsc/releases); other platforms build from source.
 
 The browser package: `bun install`, then `bun run build:wasm` (builds `crates/jsc-wasm` into `packages/jsc/wasm`) and `bun run dev:web` for the playground.
 
@@ -134,7 +134,7 @@ Details are in [DESIGN.md](DESIGN.md).
 - **Strict-mode semantics only.** Sloppy-mode constructs such as `with` or assigning an undeclared variable are compile errors.
 - **Memory.** A precise mark-sweep collector frees unreachable blocks; the heap is capped at 512 MiB, and exhausting it throws a catchable `RangeError: out of memory`.
 - **`RegExp` without Annex B.** `RegExp` is complete for ES2026 (every flag including `v`, `\p{…}` over Unicode 17.0.0, lookbehind, named groups, modifiers, `RegExp.escape`), but has no Annex B pattern grammar (`/]/`, `\a` or octal escapes are `SyntaxError`s), no `RegExp.prototype.compile` and no legacy statics such as `RegExp.$1`; a match that needs more than 4 Mi backtrack entries throws `RangeError`.
-- **Missing built-ins.** No `SharedArrayBuffer` / `Atomics`, `Intl`, `eval` or the `Function` constructor. No `import()`, `import.meta`, JSON modules or bare specifiers (`import 'lodash'`) yet.
+- **Missing built-ins.** No `SharedArrayBuffer` / `Atomics`, `Intl`, `eval` or the `Function` constructor. No JSON modules or bare specifiers (`import 'lodash'`) yet. `import()` only finds modules bundled at compile time: those named by a string literal of the importing file.
 
 ## Roadmap
 

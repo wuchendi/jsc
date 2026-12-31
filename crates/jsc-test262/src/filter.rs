@@ -60,6 +60,11 @@ impl Mode {
         matches!(self, Self::Async | Self::ModuleAsync)
     }
 
+    /// Whether the test runs as a script after the harness.
+    pub fn is_script(self) -> bool {
+        matches!(self, Self::Strict | Self::Async)
+    }
+
     /// Whether the test runs as a module.
     pub fn is_module(self) -> bool {
         matches!(self, Self::Module | Self::ModuleAsync)

@@ -8,7 +8,7 @@ import { Separator } from '@/components/ui/separator'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import { EXAMPLES } from '@/lib/examples'
 
-const REPO_URL = 'https://github.com/cdLab996/jsc'
+const REPO_URL = 'https://github.com/WuChenDi/jsc'
 
 interface RunState {
   result: string

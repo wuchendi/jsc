@@ -44,6 +44,7 @@
 //!   statement list or directly in a `case` / `default` clause (DESIGN.md
 //!   §7.10.1; its other rules are swc's, and its bound names join the lexical
 //!   checks above like a `const`'s);
+//! - `new import(..)`, and an `import()` with a spread argument;
 //! - in a module: a top-level name declared twice, functions and imports
 //!   included, and the export errors of [`module::check_exports`].
 
@@ -53,10 +54,10 @@ use swc_common::{Span, Spanned};
 use swc_ecma_ast::{
     ArrowExpr, ArrowFunctionBody, AwaitExpr, BinExpr, BinaryOp, BlockStmt, BreakStmt, CallExpr,
     Callee, CatchClause, Class, ClassMember, Constructor, ContinueStmt, Decl, Expr, FnExpr,
-    ForHead, Function, FunctionBody, Ident, Key, MemberProp, MethodKind, ObjectLit, ObjectPatProp,
-    OptChainBase, ParamOrTsParamProp, Pat, PrivateName, Program, Prop, PropOrSpread, Regex,
-    ReturnStmt, StaticBlock, Stmt, SwitchStmt, UnaryExpr, UnaryOp, VarDeclKind, VarDeclOrExpr,
-    VarDeclarator, YieldExpr,
+    ForHead, Function, FunctionBody, Ident, Key, MemberProp, MethodKind, NewExpr, ObjectLit,
+    ObjectPatProp, OptChainBase, ParamOrTsParamProp, Pat, PrivateName, Program, Prop, PropOrSpread,
+    Regex, ReturnStmt, StaticBlock, Stmt, SwitchStmt, UnaryExpr, UnaryOp, VarDeclKind,
+    VarDeclOrExpr, VarDeclarator, YieldExpr,
 };
 use swc_ecma_visit::{Visit, VisitWith};
 
@@ -287,6 +288,16 @@ impl Checker {
     }
 }
 
+/// The `import()` that the constructor operand `callee` starts with, if any.
+fn leading_import(callee: &Expr) -> Option<Span> {
+    match callee {
+        Expr::Call(call) if matches!(call.callee, Callee::Import(_)) => Some(call.span),
+        Expr::Member(member) => leading_import(&member.obj),
+        Expr::TaggedTpl(tagged) => leading_import(&tagged.tag),
+        _ => None,
+    }
+}
+
 impl Visit for Checker {
     fn visit_function(&mut self, f: &Function) {
         self.nested(false, |this| {
@@ -311,7 +322,22 @@ impl Visit for Checker {
                 "`super()` is not allowed in a class static block".to_owned(),
             );
         }
+        if matches!(c.callee, Callee::Import(_))
+            && let Some(spread) = c.args.iter().find_map(|arg| arg.spread)
+        {
+            self.fail(
+                spread,
+                "`...` is not allowed in the arguments of `import()`".to_owned(),
+            );
+        }
         c.visit_children_with(self);
+    }
+
+    fn visit_new_expr(&mut self, n: &NewExpr) {
+        if let Some(span) = leading_import(&n.callee) {
+            self.fail(span, "`import()` cannot be the operand of `new`".to_owned());
+        }
+        n.visit_children_with(self);
     }
 
     fn visit_await_expr(&mut self, a: &AwaitExpr) {

@@ -86,8 +86,9 @@ fn measure_with(src: &str, path: &Path, loader: &MapLoader) -> Row {
     let program = sources
         .parse("main", src, Dialect::Js, Goal::Detect)
         .expect("parse");
-    let graph = Graph::load(&mut sources, program, path, loader).expect("load");
-    let ir = jsc_core::codegen::lower_all(&[], &graph).expect("lower");
+    let graph =
+        Graph::load(&mut sources, Vec::new(), (program, path.to_owned()), loader).expect("load");
+    let ir = jsc_core::codegen::lower_all(&graph).expect("lower");
     let user_bodies = ir.functions.len() + 1;
     let wasm = jsc_core::emit::emit(&ir, jsc_core::emit::CompileOptions::default());
 
