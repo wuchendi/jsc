@@ -1415,6 +1415,12 @@ struct Helpers<'a> {
 }
 
 impl Helpers<'_> {
+    /// The number of user functions under the uniform ABI. The direct ones
+    /// ([`direct::split`]) come after them.
+    fn boxed_functions(self) -> u32 {
+        self.settle_resolve_slot
+    }
+
     /// `__num_unit(data: i32, i: i32) -> i32`: a code unit behind a tagged pointer.
     fn num_unit(self) -> u32 {
         self.tail(registry::Tail::NumUnit)
@@ -1973,6 +1979,7 @@ mod binary;
 mod builder;
 mod builtins;
 mod convert;
+mod direct;
 mod dtoa;
 mod expr;
 mod function;
@@ -2090,6 +2097,11 @@ pub fn emit(program: &IrProgram, options: CompileOptions) -> Vec<u8> {
     // out the disposal objects; every layout query below must see that.
     let _disposal_scope = realm::DisposalScope::enter(program_has_disposal(program));
 
+    // The boxed functions come first and own the funcref-table slots, info
+    // entries and static blocks; the direct ones (DESIGN.md §4.2) follow.
+    let (split, n) = direct::split(program);
+    let program = &split;
+
     // Collect every distinct string literal and assign each a compile-time byte
     // offset in linear memory.
     let (offsets, strings_end) = collect_strings(program);
@@ -2097,7 +2109,6 @@ pub fn emit(program: &IrProgram, options: CompileOptions) -> Vec<u8> {
     // settlers, the builtins), the static declaration blocks, and the realm
     // image follow the string blobs, then the intern table and the Unicode
     // tables; the GC heap begins at the next page boundary.
-    let n = program.functions.len();
     let fn_count = i32::try_from(n).unwrap_or(i32::MAX);
     let info_count = fn_count + 2 + builtin_count();
     let blocks = strings_end + abi::FN_INFO_ENTRY_SIZE.cast_signed() * info_count;
@@ -2129,7 +2140,7 @@ pub fn emit(program: &IrProgram, options: CompileOptions) -> Vec<u8> {
     // Owned here so it outlives every `emit_main`/`emit_function` call below.
     let unwind = RefCell::new(Unwind::default());
     let (types, functions, mut helpers, import_types) =
-        build_type_and_function_sections(program, &unwind, layout);
+        build_type_and_function_sections(program, n, &unwind, layout);
     helpers.stack_guard = match options.stack_guard {
         StackGuard::Host => Some(abi::HOST_STACK_BUDGET),
         StackGuard::Runner => Some(abi::RUNNER_STACK_BUDGET),
@@ -2259,7 +2270,13 @@ pub fn emit(program: &IrProgram, options: CompileOptions) -> Vec<u8> {
         bodies.extend(unit);
     });
     if !options.full_runtime {
-        shake::shake(&mut bodies, &uses, n, helpers, &offsets);
+        shake::shake(
+            &mut bodies,
+            &uses,
+            program.functions.len(),
+            helpers,
+            &offsets,
+        );
     }
     for body in &bodies {
         code.function(body);
@@ -2272,7 +2289,7 @@ pub fn emit(program: &IrProgram, options: CompileOptions) -> Vec<u8> {
     let mut data = emit_data_section(
         &offsets,
         &intern,
-        &program.functions,
+        &program.functions[..n],
         layout,
         helpers.bigints(),
         regexp::passive_segments(&bodies, helpers),

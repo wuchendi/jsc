@@ -95,6 +95,19 @@ fn emit_node_inner(
                 emit_call_spread(&target, &spread, function, scratch, strings, helpers);
                 return;
             }
+            // A direct entry takes exactly the arguments of the call, and reads
+            // no receiver.
+            if *func > helpers.boxed_functions() {
+                let mark = function.temp_mark();
+                for arg in args {
+                    emit_node(arg, function, scratch, strings, helpers);
+                    function.root_node(arg);
+                }
+                function.release_temps(mark);
+                function.instruction(&Instruction::Call(*func + IMPORT_FUNC_COUNT));
+                emit_propagate_if_pending(function, helpers);
+                return;
+            }
             // Direct call to a known function declaration (env-last ABI): push the
             // K padded args, then a trailing `undefined` env (a top-level function
             // never captures) and the argument count, then a plain `call`. The

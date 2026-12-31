@@ -2612,6 +2612,9 @@ pub struct IrFunction {
     /// The number of leading wasm parameters (the `K` fixed argument slots plus
     /// the trailing env slot), bound to locals `0..params`.
     pub params: u32,
+    /// The number of source parameters: parameter `i` arrives in local `i`,
+    /// and one past the argument slots in the spread argument array.
+    pub arity: u32,
     /// The total number of `f64` locals (parameters included).
     pub locals: u32,
     /// The function body's statements, in source order. Empty for a generator
@@ -2744,6 +2747,42 @@ pub struct IrProgram {
     pub functions: Vec<IrFunction>,
     /// The number of module cells ([`IrNode::ModuleCell`] slots `0..module_cells`).
     pub module_cells: u32,
+}
+
+impl IrProgram {
+    /// Apply `rewrite` to every expression of `main` and of every function,
+    /// each after its sub-expressions.
+    pub(crate) fn rewrite_nodes(&mut self, rewrite: &mut dyn FnMut(&mut IrNode)) {
+        fn visit(node: &mut IrNode, rewrite: &mut dyn FnMut(&mut IrNode)) {
+            for child in node.children_mut() {
+                visit(child, rewrite);
+            }
+            rewrite(node);
+        }
+        let mut roots = Vec::new();
+        for stmt in &mut self.stmts {
+            stmt.nodes_mut_deep(&mut roots);
+        }
+        for function in &mut self.functions {
+            for stmt in &mut function.body {
+                stmt.nodes_mut_deep(&mut roots);
+            }
+            for segment in function.machine.iter_mut().flatten() {
+                for stmt in &mut segment.stmts {
+                    stmt.nodes_mut_deep(&mut roots);
+                }
+                match &mut segment.term {
+                    GenTerm::Yield { value, .. }
+                    | GenTerm::Branch { cond: value, .. }
+                    | GenTerm::Return(Some(value)) => roots.push(value),
+                    GenTerm::Return(None) | GenTerm::Jump(_) => {}
+                }
+            }
+        }
+        for root in roots {
+            visit(root, rewrite);
+        }
+    }
 }
 
 /// The goal of the program `main` runs last.

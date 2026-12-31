@@ -128,6 +128,7 @@ impl LowerCtx<'_> {
             let pos = arrows.len();
             arrows.push(IrFunction {
                 params: 0,
+                arity: 0,
                 locals: 0,
                 body: Vec::new(),
                 machine: None,
@@ -174,6 +175,7 @@ impl LowerCtx<'_> {
             .any(|segment| matches!(segment.term, GenTerm::Yield { raw: true, .. }));
         self.shared.arrows.borrow_mut()[sm_pos] = IrFunction {
             params: uniform_params,
+            arity: 0,
             locals: sm_locals,
             body: Vec::new(),
             machine: Some(segments),

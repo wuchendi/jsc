@@ -885,6 +885,8 @@ struct Frame {
     scopes: Vec<HashMap<String, Binding>>,
     /// The next local index to hand out in this frame.
     next: u32,
+    /// The number of parameters declared.
+    arity: u32,
     /// How many `switch`/loop bodies enclose the statement being lowered.
     breakable: u32,
     /// How many LOOP bodies enclose the statement being lowered (a subset of

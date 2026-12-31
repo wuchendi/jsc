@@ -218,6 +218,7 @@ impl LowerCtx<'_> {
         &mut self,
         param_pats: &[&'p Pat],
     ) -> anyhow::Result<(Params<'p>, Vec<IrStmt>)> {
+        self.frame().arity = u32::try_from(param_pats.len()).unwrap_or(u32::MAX);
         let tdz = has_param_expressions(param_pats);
         let mut params = Params {
             binds: Vec::new(),
@@ -619,6 +620,7 @@ impl LowerCtx<'_> {
         (
             IrFunction {
                 params: k + ABI_TRAILING_PARAMS,
+                arity: self.frame().arity,
                 locals: self.frame().next,
                 body,
                 machine: None,
@@ -878,6 +880,7 @@ impl LowerCtx<'_> {
             let pos = arrows.len();
             arrows.push(IrFunction {
                 params: 0,
+                arity: 0,
                 locals: 0,
                 body: Vec::new(),
                 machine: None,

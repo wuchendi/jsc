@@ -1095,13 +1095,13 @@ fn mutable_capture_reads_and_writes_the_same_cell() {
     let program = lower_src("function counter(){ let c=0; return function(){ c=c+1; return c } }")
         .expect("lower");
     let counter = &program.functions[0];
-    // `let c = 0` boxes the initializer. With zero parameters the uniform ABI
-    // reserves the env slot at local 0 and the argument-count slot at local 1,
-    // so the body's `c` is local 2.
+    // `let c = 0` boxes the initializer. The argument slots, the env
+    // slot and the argument count take locals 0 to 5, so the body's `c` is
+    // local 6.
     assert_eq!(
         counter.body[0],
         IrStmt::Decl {
-            local: 2,
+            local: 6,
             init: IrNode::CellNew(Box::new(IrNode::Num(0.0))),
         }
     );

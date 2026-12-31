@@ -356,7 +356,7 @@ fn parameter_forms_past_the_slots() {
         "19e6",
     );
     assert_eval(
-        "function f(a, b, c, d, e, ...r) { return e + r.length + r[1] } f(1, 2, 3, 4, 5, 6, 7) + f(1, 2)",
+        "function f(a, b, c, d, e, ...r) { return '' + e + r.length + r[1] } f(1, 2, 3, 4, 5, 6, 7) + f(1, 2)",
         "527undefined0undefined",
     );
 }
@@ -374,5 +374,75 @@ fn overflowing_calls_nest() {
         "let log = []; let t = x => (log.push(x), x);
          function f(a) { return a } f(t(1), t(2), t(3), t(4), t(5), t(6)); log.join('')",
         "123456",
+    );
+}
+
+/// A function called by name and through its value behaves the same, whatever
+/// its parameters, body and argument count.
+#[test]
+fn named_and_indirect_calls_agree() {
+    for (declaration, name) in [
+        ("function f(a, b) { return '' + a + b }", "f"),
+        ("function f(a, b = a + 1) { return '' + a + b }", "f"),
+        ("function f({ x } = { x: 7 }, b) { return '' + x + b }", "f"),
+        (
+            "function f(a, b) { a = a + 1; return (() => '' + a + b)() }",
+            "f",
+        ),
+        (
+            "function f(a, b) { return a > 0 ? f(a - 1, b) + 'r' : '' + a + b }",
+            "f",
+        ),
+        ("function f() { return 'none' }", "f"),
+        ("function f(a, ...r) { return a + ':' + r.length }", "f"),
+        ("function f(a) { return a + ':' + arguments.length }", "f"),
+        ("function f(a, b) { return typeof this + a + b }", "f"),
+        ("function f(a, b) { return typeof new.target + a + b }", "f"),
+        (
+            "function* g(a, b) { yield a; yield b } function f(a, b) { return [...g(a, b)].join() }",
+            "f",
+        ),
+        (
+            "function f(a, b) { try { throw a } catch (e) { return '' + e + b } }",
+            "f",
+        ),
+    ] {
+        for args in ["", "1", "1, 2", "1, 2, 3", "1, 2, 3, 4, 5", "...[1, 2]"] {
+            assert_eval(
+                &format!(
+                    "{declaration} let v = [{name}][0]; let o = {{ v }};
+                     let bound = o.v.bind(undefined);
+                     let named = {name}({args});
+                     [v({args}) === named, bound({args}) === named].join()"
+                ),
+                "true,true",
+            );
+        }
+    }
+}
+
+/// A function called by name keeps its own receiver, `name`, `length` and
+/// constructor behavior as a value.
+#[test]
+fn a_named_call_leaves_the_function_value_alone() {
+    assert_eval(
+        "function f(a, b) { return a + b } f(1, 2);
+         function P(x) { this.x = x } P.prototype.m = f;
+         function Q(x) { return { x } }
+         function R(x) { R.last = x } R(1);
+         let p = new P(5), r = new R(6);
+         [f.name, f.length, p.m(3, 4), p.x, new Q(8).x, Q(9).x, r instanceof R, R.last].join()",
+        "f,2,7,5,8,9,true,6",
+    );
+}
+
+/// Arguments of a named call are evaluated in order, the surplus ones too.
+#[test]
+fn named_call_arguments_run_in_order() {
+    assert_eval(
+        "let log = ''; let t = x => { log += x; return x };
+         function f(a, b) { return a - b }
+         [f(t(5), f(t(4), t(1))), f(t(9)), f(t(1), t(2), t(3)), log].join()",
+        "2,NaN,-1,5419123",
     );
 }

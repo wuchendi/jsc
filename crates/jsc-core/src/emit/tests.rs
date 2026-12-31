@@ -862,6 +862,7 @@ fn emits_valid_module_with_function_and_call() {
         })],
         functions: vec![IrFunction {
             params: 6,
+            arity: 2,
             locals: 6,
             body: vec![IrStmt::Return(Some(IrNode::Binary {
                 op: BinOp::Add,
@@ -873,6 +874,46 @@ fn emits_valid_module_with_function_and_call() {
         }],
     };
     validate(&emit(&program));
+}
+
+#[test]
+fn a_named_function_gets_a_direct_entry() {
+    let call = |args| IrStmt::Expr(IrNode::Call { func: 1, args });
+    let function = |body| IrFunction {
+        params: 6,
+        arity: 2,
+        locals: 6,
+        body: vec![IrStmt::Return(Some(body))],
+        machine: None,
+        info: crate::ir::FnInfo::default(),
+    };
+    let program = |body, args| IrProgram {
+        entry: crate::ir::EntryKind::Script,
+        locals: 0,
+        module_cells: 0,
+        stmts: vec![call(args)],
+        functions: vec![function(body)],
+    };
+
+    let (split, boxed) = super::direct::split(&program(IrNode::Local(0), vec![IrNode::Num(1.0)]));
+    assert_eq!(boxed, 1);
+    let params: Vec<u32> = split.functions.iter().map(|f| f.params).collect();
+    assert_eq!(params, [6, 2]);
+    assert_eq!(
+        split.stmts,
+        vec![IrStmt::Expr(IrNode::Call {
+            func: 2,
+            args: vec![IrNode::Num(1.0), IrNode::Undefined],
+        })]
+    );
+
+    // A receiver, or more arguments than parameters, takes the boxed entry.
+    for whole in [
+        program(IrNode::ThisGlobal, Vec::new()),
+        program(IrNode::Local(0), vec![IrNode::Undefined; 3]),
+    ] {
+        assert_eq!(super::direct::split(&whole), (whole, 1));
+    }
 }
 
 #[test]
@@ -901,6 +942,7 @@ fn emits_valid_module_with_function_value_and_indirect_call() {
         ],
         functions: vec![IrFunction {
             params: 6,
+            arity: 2,
             locals: 6,
             body: vec![IrStmt::Return(Some(IrNode::Local(0)))],
             machine: None,
