@@ -908,8 +908,7 @@ fn emit_async_step(
             wasm!(function; I64Const(UNDEFINED_BITS));
         }
         AsyncDisposeStep::Reject => {
-            // The reason is argument 0: slot 0, or under `K = 0` the spread
-            // argument array `__invoke1` publishes.
+            // The reason is argument 0.
             let walk = Walk::new(frame);
             let st = frame.base(1);
             frame.arg(function, 0);

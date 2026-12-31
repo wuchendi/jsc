@@ -166,7 +166,7 @@ pub(super) fn strings() -> impl Iterator<Item = &'static str> {
         .chain(ElementKind::ALL.map(ElementKind::name))
 }
 
-/// The IR fragments the bodies emit with `K = k`, for the static-string
+/// The IR fragments the bodies emit, for the static-string
 /// scan.
 pub(super) fn fragments() -> Vec<IrNode> {
     let frame = Frame::new();

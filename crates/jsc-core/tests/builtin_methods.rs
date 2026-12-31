@@ -348,8 +348,8 @@ fn push_past_the_maximum_length_throws() {
     );
 }
 
-/// With no positional argument slot (`K = 0`: callbacks read `arguments`)
-/// the array methods read their arguments from the spread argument array.
+/// The array methods read the arguments of a spread call, and their callbacks
+/// read `arguments`.
 #[test]
 fn array_method_arguments_past_the_argument_slots() {
     assert_uncaught(
@@ -375,8 +375,7 @@ fn array_method_argument_survives_a_nested_spread_call() {
     );
 }
 
-/// The string methods read their arguments past the slots (`K = 0`) from the
-/// spread argument array, also after a coercion of an earlier argument made
+/// The string methods read the arguments of a spread call, also after a coercion of an earlier argument made
 /// a nested spread call.
 #[test]
 fn string_method_arguments_past_the_argument_slots() {

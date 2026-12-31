@@ -721,8 +721,7 @@ fn date_calendar_fields_build_the_utc_time_value() {
     );
 }
 
-/// A spread construct passing more arguments than the `K` slots (these
-/// programs keep `K = 1`) hands `Date` every calendar field, read before a
+/// A spread construct passing more arguments than the `K` slots hands `Date` every calendar field, read before a
 /// field's `valueOf` can publish another spread argument array.
 #[test]
 fn date_reads_spread_arguments_past_the_slots() {
@@ -747,9 +746,8 @@ fn date_reads_spread_arguments_past_the_slots() {
 }
 
 /// `forEach` hands its callback all three arguments `(value, key, map)`
-/// (a Set: `(value, value, set)`) also when the program's widest call takes
-/// fewer (`K = 2`: only the `forEach(cb, thisArg)` call itself): the third
-/// travels in the published spread argument array. Also under `gc_stress`.
+/// (a Set: `(value, value, set)`) also when no call in the program passes
+/// that many. Also under `gc_stress`.
 #[test]
 fn for_each_passes_three_arguments_past_a_small_arity() {
     let callback = "function () {

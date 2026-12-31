@@ -1211,11 +1211,9 @@ pub enum IrNode {
     },
     /// Call a statically-known user-defined function by its wasm function index
     /// (a direct `call`, kept as an optimization for calls to a function
-    /// *declaration* by name). Under the uniform ABI the callee's wasm
-    /// signature is `(a0..a_{K-1}, env) -> i64`, so the backend pushes the
-    /// `args` — padded with `undefined` (or truncated) to the fixed `K`
-    /// positional slots — then a trailing `env` (`undefined` for a direct call,
-    /// since a top-level declaration never captures).
+    /// *declaration* by name). A direct entry takes the `args` alone; the
+    /// uniform one also `undefined` padding up to the `K` slots, an
+    /// `undefined` `env` (a top-level declaration never captures) and `argc`.
     Call {
         /// The wasm function index of the callee.
         func: u32,
@@ -2599,18 +2597,18 @@ pub struct IrCase {
 /// A user-defined function lowered to the numeric IR.
 ///
 /// Under the uniform ABI every function's wasm signature is
-/// `(a0..a_{K-1}, env) -> i64`, so the leading `params` locals are the fixed
+/// `(a0..a_{K-1}, env, argc) -> i64`, so the leading `params` locals are the
 /// `K` positional argument slots (locals `0..K`, source parameters binding to
-/// the first of them) followed by the **env slot** (local `K = params - 1`,
-/// the closure environment or `undefined`); the slot count is shared across
-/// every function so a single `call_indirect` type serves them all. Any
+/// the first of them), the **env slot** (local `K`, the closure environment or
+/// `undefined`) and the argument count. A direct entry's `params` are its own
+/// parameters alone, and the locals up to `K + 1` stay unused. Any
 /// further locals (`params..locals`) are declared inside the body. A source
 /// function with fewer than `K` parameters leaves the surplus argument slots
 /// unused. The function returns an `f64`, produced via [`IrStmt::Return`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct IrFunction {
-    /// The number of leading wasm parameters (the `K` fixed argument slots plus
-    /// the trailing env slot), bound to locals `0..params`.
+    /// The number of leading wasm parameters (the argument slots, `env` and
+    /// `argc`), bound to locals `0..params`.
     pub params: u32,
     /// The number of source parameters: parameter `i` arrives in local `i`,
     /// and one past the argument slots in the spread argument array.

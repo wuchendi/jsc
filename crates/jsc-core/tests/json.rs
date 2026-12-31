@@ -189,10 +189,8 @@ fn task_repros() {
     );
 }
 
-/// A replacer and a reviver receive `(key, value)` also in a program whose
-/// widest call takes one argument (`K = 1`, the replacer / reviver arriving
-/// through a spread call): the value travels in the published spread
-/// argument array instead of being dropped.
+/// A replacer and a reviver that arrive through a spread call receive
+/// `(key, value)`.
 #[test]
 fn replacer_and_reviver_get_the_value_past_a_small_arity() {
     assert_output(

@@ -78,7 +78,7 @@ pub(super) fn emit_method(
     emit_node(&node, function, frame.scratch(), strings, helpers);
 }
 
-/// The IR fragments the bodies emit, over the locals of `K = k`, for the
+/// The IR fragments the bodies emit, for the
 /// static-string scan.
 pub(super) fn fragments() -> Vec<IrNode> {
     let frame = Frame::new();

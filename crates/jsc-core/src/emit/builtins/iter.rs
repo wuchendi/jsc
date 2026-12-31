@@ -138,7 +138,7 @@ pub(super) fn strings() -> impl Iterator<Item = &'static str> {
         .chain(["next", "return", "value", "done"])
 }
 
-/// The IR fragments the bodies emit, over the locals of `K = k`, for the
+/// The IR fragments the bodies emit, for the
 /// static-string scan.
 pub(super) fn fragments() -> Vec<IrNode> {
     let local = Frame::new().i64(0);

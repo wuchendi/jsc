@@ -167,7 +167,7 @@ pub(super) fn upsert_strings() -> impl Iterator<Item = &'static str> {
         .chain(UPSERT_NOT_CALLABLE)
 }
 
-/// The IR fragments the bodies emit, over the locals of `K = k`, for the
+/// The IR fragments the bodies emit, for the
 /// static-string scan.
 pub(super) fn fragments() -> Vec<IrNode> {
     let frame = Frame::new();
@@ -501,8 +501,7 @@ pub(super) fn emit_for_each(
 /// Call the adder in i64 `adder` with `this` = the collection in i64 `map`
 /// on `args` (a Set's one value, a Map's key and value): inline
 /// `__map_set` when the i32 `builtin_adder` is given and set, else a call
-/// ([`push_call`], so a Map's value survives a program arity `K` of 1; a
-/// throw left pending).
+/// ([`push_call`]; a throw left pending).
 fn call_adder(
     function: &mut FnBuilder<'_>,
     frame: Frame,

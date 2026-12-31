@@ -601,11 +601,10 @@ fn finreg_cleanup_throw_is_uncaught() {
 }
 
 /// The `WeakMap` constructor hands each entry's value to the adder also in a
-/// program whose widest call takes one argument (`K = 1`): the value travels
-/// in the published spread array past the positional slots. 2, 4, 5 and 9
+/// program whose widest call takes one argument. 2, 4, 5 and 9
 /// entries cross the store's growth boundaries (four pairs, doubling), with
 /// string and number values; the same entries through repeated `set` calls
-/// (a `K = 2` program) agree, and so does a run under `gc_stress`.
+/// agree, and so does a run under `gc_stress`.
 #[test]
 fn weakmap_ctor_two_entries_keep_values() {
     let expected = "s0,1|s0,1,s2,3|s0,1,s2,3,s4|s0,1,s2,3,s4,5,s6,7,s8";

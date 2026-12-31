@@ -31,6 +31,8 @@ use wasm_encoder::{
     TableSection, TableType, TypeSection, ValType,
 };
 
+pub use direct::user_function_count;
+
 use builder::{FnBuilder, LocalClass, Sink, TempClass};
 use gc::emit_alloc_const;
 use roots::LeafSet;

@@ -155,7 +155,7 @@ pub(super) fn strings() -> impl Iterator<Item = &'static str> {
         .chain(crate::emit::binary::STRINGS)
 }
 
-/// The IR fragments the bodies emit with `K = k`, for the static-string
+/// The IR fragments the bodies emit, for the static-string
 /// scan.
 pub(super) fn fragments() -> Vec<IrNode> {
     let frame = Frame::new();
@@ -405,8 +405,7 @@ fn emit_ctor(
     let (resizable, flags, data) = (frame.w32(0), frame.w32(1), frame.w32(2));
     wasm!(function; GlobalGet(NEW_TARGET_GLOBAL), LocalSet(nt));
     // The IR reader decodes the construct marker in `argc` for an argument
-    // past the `K` slots (a spread construct, or a species construct under
-    // `K = 0`).
+    // past the `K` slots (a spread construct).
     for (i, local) in [(0, len_v), (1, options)] {
         emit_node(
             &frame.body().arg(i),

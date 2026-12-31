@@ -103,8 +103,7 @@ pub(super) fn strings() -> impl Iterator<Item = &'static str> {
         .chain(more_strings())
 }
 
-/// The IR fragments the bodies emit, over the argument slots of `K = k`, for
-/// the static-string scan.
+/// The IR fragments the bodies emit, for the static-string scan.
 pub(super) fn fragments() -> Vec<IrNode> {
     let o = Frame::new().i64(0);
     let body = Body::new();
@@ -1230,8 +1229,8 @@ fn more_strings() -> impl Iterator<Item = &'static str> {
         .chain(mutating_strings())
 }
 
-/// The IR fragments of the statics and the non-mutating methods, over the
-/// locals of `K = k`, for the static-string scan.
+/// The IR fragments of the statics and the non-mutating methods, for the
+/// static-string scan.
 fn more_fragments() -> Vec<IrNode> {
     let frame = Frame::new();
     let o = frame.i64(0);
@@ -1863,8 +1862,7 @@ pub(super) fn emit_from_async(
         FromAsyncOp::Entry => from_async_entry(function, frame, helpers),
         FromAsyncOp::Run => from_async_run(function, frame, strings, helpers),
         FromAsyncOp::Resume | FromAsyncOp::Reject => {
-            // The settled value is argument 0: slot 0, or under `K = 0` the
-            // spread argument array `__invoke1` publishes.
+            // The settled value is argument 0.
             frame.arg(function, 0);
             wasm!(function;
                 LocalSet(reason),

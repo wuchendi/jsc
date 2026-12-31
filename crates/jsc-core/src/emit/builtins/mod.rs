@@ -147,6 +147,8 @@ struct Frame {
     spread: Option<u32>,
 }
 
+// The layout is fixed, but its locals belong to a frame.
+#[allow(clippy::unused_self)]
 impl Frame {
     /// The frame of a body reading arguments past the slots from
     /// `$__spread_args` itself.

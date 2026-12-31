@@ -92,7 +92,7 @@ JS source ──▶ swc AST ──▶ IR ──────────▶ wasm 
 2. **codegen** (`codegen/`) — runs a whole-program scan for the global facts
    (§6.4), then walks the AST and builds an `IrProgram`: the `main` entry
    (top-level statements), the lifted user functions with their `name` /
-   `length` / kind, and per-program facts (uniform arity `K`, module-cell
+   `length` / kind, and per-program facts (the module-cell
    count). This stage owns scoping, capture analysis, desugaring, the
    generator/async state machines, and every compile-time rejection.
 3. **emit** (`emit/`) — walks the IR and produces the module: types, imports,
@@ -138,7 +138,6 @@ jsc/
 │   │   │   │   ├── op.rs              # operator, Math and builtin-name mapping
 │   │   │   │   ├── function.rs        # function / arrow / method / class lifting
 │   │   │   │   ├── capture.rs         # capture analysis
-│   │   │   │   ├── arity.rs           # uniform-ABI K scan
 │   │   │   │   ├── scope.rs           # scope stack, binding resolution, TDZ guard
 │   │   │   │   └── generator.rs       # generator / async state-machine CFG
 │   │   │   ├── regexp/            # regex pattern parser: ES2025 grammar, early errors, flags
@@ -289,22 +288,28 @@ every function — is truthy.
 
 **Types.** `_start` has type `() -> ()` and the internal `main` has type
 `() -> i64` (it returns the completion value). Every user function (declarations,
-expressions, arrows, methods, constructors, generator state machines), every
-builtin body, and the two `new Promise` settlers share **one** uniform type:
+expressions, arrows, methods, constructors, generator state machines) that is
+called through a value, every builtin body, and the two `new Promise` settlers
+share **one** uniform type:
 
 ```text
 (a0: i64, …, a_{K-1}: i64, env: i64, argc: i64) -> i64
 ```
 
-`K` is the program-wide positional arity, computed by `codegen/arity.rs` from
-every function's parameter count and every call site's argument count
-(including the extra `(element, index, array)` arguments the array
-higher-order builtins pass their callbacks, and setters, which are called with
-one argument by assignment); when builtins are reachable as values `K` also
-covers the widest call (§6.4). `env` is the closure environment (`undefined`
-for a non-capturing callee); `argc` is the actual argument count as a number
-jsval, or the **construct marker** `-(n + 1)` when the callee runs under `new`
-(§7.6). A single signature lets `call_indirect` serve every function.
+`K` is fixed at four (`abi::ARG_SLOTS`), whatever the program declares or
+passes: the arguments of a call that passes more travel in the spread argument
+array (§4.3). `env` is the closure environment (`undefined` for a non-capturing
+callee); `argc` is the actual argument count as a number jsval, or the
+**construct marker** `-(n + 1)` when the callee runs under `new` (§7.6). A
+single signature lets `call_indirect` serve every function.
+
+**Direct entries** (`emit/direct.rs`). A top-level function declaration that
+some call names gets a second function whose wasm parameters are exactly its
+own (`(a0, …) -> i64`, one type per parameter count): it holds the body, and
+the uniform one, which the function value reaches, only calls it. A function
+that reads anything else of the uniform frame keeps its body there and has no
+direct entry: `this`, `new.target`, `arguments`, a rest parameter, a
+parameter past the `K` slots.
 
 **Function index space.**
 
@@ -312,7 +317,8 @@ jsval, or the **construct marker** `-(n + 1)` when the callee runs under `new`
 |---|---|
 | `0`–`3` | WASI imports `fd_write`, `clock_time_get`, `random_get`, `proc_exit` (§6.1) |
 | `4` | `main` (not exported) |
-| `5 … 4+n` | the `n` user functions |
+| `5 … 4+n` | the `n` user functions under the uniform type |
+| then | the direct entries |
 | then | runtime helpers in a fixed order (§6.2): `__alloc` … `__to_number` |
 | then | `__invoke1`, `__async_step`, the two `new Promise` settlers, `new_string`, `__new_array`, `__has_own` |
 | then | the builtin bodies, one per `Builtin::ALL` entry (`emit/realm.rs`) |
@@ -553,8 +559,10 @@ the RegExp tables.
 ### 4.3 Calling convention
 
 - **Direct calls.** A call to a statically known top-level function declaration
-  emits `call` with its arguments, then `undefined` padding up to `K` slots, then
-  `env = undefined`, then `argc`.
+  emits `call`. When the function has a direct entry (§4.2) and the call passes
+  at most its parameters, that is its arguments and `undefined` for each
+  missing one, nothing else. Otherwise it is the uniform entry: the arguments,
+  `undefined` padding up to `K` slots, `env = undefined`, then `argc`.
 - **Indirect calls.** A call through a function *value* evaluates the callee
   once, checks that it is callable (a `TYPE_FUNCTION` block; otherwise it throws
   a `TypeError` naming the callee, `x is not a function`), pushes the arguments
@@ -563,11 +571,12 @@ the RegExp tables.
   read last so the callee data is read only after every argument (which may
   itself contain calls) has been evaluated.
 - **Arity.** Calls are not arity-checked: missing arguments read as `undefined`,
-  extra arguments are ignored, and `argc` carries the real count. A spread call
+  extra arguments are ignored, and `argc` carries the real count. A call with
+  more than `K` arguments is emitted as a spread call. A spread call
   (`f(...xs)`) fills the `K` positional slots from the flattened array and
   publishes the whole array in `$__spread_args`, so a callee that gathers its
-  arguments (a rest parameter, `arguments`, a variadic builtin, a builtin
-  constructor's argument such as the `Promise` executor) reads the elements
+  arguments (a parameter past the slots, a rest parameter, `arguments`, a
+  variadic builtin) reads the elements
   beyond `K` from it. Every builtin body reads an argument past `K` from that
   array (`undefined` past `argc`), never as a silent `undefined`. A nested
   spread call publishes a fresh array, so a builtin that reads an argument
@@ -576,25 +585,10 @@ the RegExp tables.
   rooted local and reads that; when every argument it reads fits in `K` it
   emits no snapshot.
 - **Builtin calls into user code.** A builtin calling a function value with
-  more arguments than `K` (a `forEach` callback's `(value, key, map)`, a
-  replacer's `(key, value)`, a `replace` callback's `(match, position,
-  string)`, a constructor's executor under `K = 0`) never drops the surplus:
-  it fills the `K` slots, passes the real `argc`, and publishes all the
-  arguments in a fresh spread argument array, exactly like a spread call. When
-  that allocation runs out of memory the callee is not called and the
-  `RangeError` propagates. The same holds for a promise reaction or a
-  `FinalizationRegistry` cleanup callback under `K = 0` (`__invoke1` passes
-  its one argument in a one-element spread array), for a one-argument
-  accessor-style call under `K = 0` (a setter, `@@toPrimitive` with its hint,
-  `@@hasInstance`: the same one-element array; on OOM the call yields
-  `undefined` with the `RangeError` pending), for an inline array
-  higher-order method whose callback may gather more than `K` arguments (the
-  shared spill array is allocated, and checked, before the first callback),
-  and for an IR call node a builtin builds with more literal arguments than
-  `K`: it is emitted as the equivalent spread call (a direct call, an indirect
-  call, a method call, or a `new` /
-  `super(..)`), a compile-time choice that leaves every call fitting in `K` —
-  every source call — unchanged.
+  more arguments than `K` (a `replace` callback's captures) fills the slots,
+  passes the real `argc`, and publishes all the arguments in a fresh spread
+  argument array, exactly like a spread call. When that allocation runs out of
+  memory the callee is not called and the `RangeError` propagates.
 - **`this`.** `this` rides the `$__this` global rather than a parameter. A method
   call `obj.m(args)` evaluates `obj` and the arguments, then sets
   `$__this = obj` immediately before `call_indirect`; a plain call resets it to
@@ -1645,9 +1639,7 @@ hands the operation to its traps.
   `TypeError` before calling it).
 - **`__set(recv, key, v)`** — strict `OrdinarySet`. The first own-or-inherited
   hit decides: an accessor calls its setter with `this = recv` (a getter-only
-  accessor throws `Cannot set property k of object which has only a getter`;
-  with `K = 0` the value is passed in a one-element spread argument array, so
-  a builtin setter such as `__proto__`'s still receives it),
+  accessor throws `Cannot set property k of object which has only a getter`),
   a non-writable data property throws, an own writable one is overwritten;
   otherwise a `0b0111` own data property is added (a non-extensible object
   throws). An array element the array does not own consults the chain
@@ -2155,8 +2147,6 @@ unresolvable name throws `ReferenceError` (strict).
   `assign`, `Reflect` occurs as an identifier, member or property name, or
   string literal (a class's own `constructor` excepted). Then no builtin
   prototype can be reached, and the dirty-bit tests below fold away.
-- **`reaches_builtins`** — some builtin namespace member or constructor can be
-  called through its value; then `K` covers the widest call (§4.2).
 
 **Dirty bits.** `$__intrinsics_dirty` has one bit per watched intrinsic, set by
 `__set` / `__define` / `__delete` / `__define_own` / `__set_integrity` /
@@ -3260,10 +3250,7 @@ appended to the end of `registry::Extra` (no other group moves). Each
    helper, which is itself proxy-aware, so proxy chains recurse);
 4. otherwise calls the trap with `this = handler` through `call_spilling`
    (`emit/builtins/array.rs`, `push_call`'s core), passing **every**
-   argument (up to four:
-   `target, key, value, receiver`), so under a small `K` the surplus goes in
-   a fresh spread argument array, never dropped (the phase-4 args-past-`K`
-   bug class);
+   argument (up to four: `target, key, value, receiver`);
 5. checks the invariants below, each failure a `TypeError`.
 
 The messages are five keyed `__prop_throw` modes (`emit/mod.rs`
@@ -4755,8 +4742,7 @@ value closes the sync iterator unless done. A missing `return` fulfills
 rejects with `TypeError: The iterator does not provide a 'throw' method`.
 The consumers (`for await`, async `yield*`) await `next()` through the
 state machine (`AsyncIteratorNext` / `AsyncIteratorComplete` /
-`AsyncIteratorReturn`); the wrapper's builtin bodies need a positional
-slot, so a program with a `for await` has `K` ≥ 1 (§4.2).
+`AsyncIteratorReturn`).
 `Array.fromAsync` is a builtin promise-reaction state machine over a state
 block (`emit/builtins/array.rs`): it returns a promise at once (every abrupt
 completion rejects it), takes `@@asyncIterator`, else `@@iterator` through
@@ -4765,10 +4751,7 @@ result, array-like element and mapped value (one microtask turn per step); a
 `mapFn` throw or rejection, or a failed define, closes the iterator
 (`AsyncIteratorClose`, its `return()` result awaited) before rejecting. Its
 reactions (and the `%AsyncFromSyncIteratorPrototype%` methods) read the
-settled value as argument 0: slot 0, or under `K` = 0 the one-element spread
-argument array `__invoke1` publishes (the wrapper passes a received value
-on to the sync method the same way), so a program that reaches them by a
-computed key with no wider call still runs them.
+settled value as argument 0.
 
 **Promises.** `new Promise(executor)`, `Promise.resolve`, `Promise.reject`,
 `Promise.try`, `Promise.all` / `allSettled` / `any` / `race` / `allKeyed` /
@@ -4900,8 +4883,7 @@ finally { DISPOSE(n) .. DISPOSE(1); if (needs && !awaited) await undefined; if (
   internal builtin `__dispose_method` of `lookup` (`Builtin::Disposal(
   DisposalOp::Method(lookup))`, one body per `DisposeLookup`, in
   `emit/builtins/disposal.rs`, gated, §7.10.5) with the resource as `this`,
-  the `K` slots `undefined`, `env` `0` and `argc` `0` (so `K` = 0 needs no
-  spread array): `Sync` / `Async` throw
+  the `K` slots `undefined`, `env` `0` and `argc` `0`: `Sync` / `Async` throw
   mode `68` for a non-object, then `GetMethod(value, @@dispose)` /
   `GetMethod(value, @@asyncDispose)` (the getter runs once; `null` /
   `undefined` is `undefined`; a non-callable throws mode `69` keyed
@@ -5077,8 +5059,7 @@ is `IrNode::ErrorProto(ErrorKind::SuppressedError)` (the intrinsic, never a
   `awaited`; `Resume` runs on, `Reject` records the reason first; after the
   last record `needs && !awaited` awaits `undefined` once; then `P` rejects
   with `err` or fulfills with `undefined`. `Reject` reads the reason as
-  argument 0 (slot 0, or under `K` = 0 the spread argument array
-  `__invoke1` publishes), so no `K` is forced.
+  argument 0.
 - **Rendering** (§6.9): no new arm; a stack renders through the ordinary
   object path as `DisposableStack {}` / `AsyncDisposableStack {}`.
 
@@ -5323,7 +5304,7 @@ Design: design/modules.md, all of whose stages are implemented.
 - **Preload scripts** (`codegen::lower_all`). Scripts evaluated before the
   modules in the same realm. Each program, script or module, is a unit of
   `main`: its own function table, module-cell range and capture analysis over
-  shared locals, arity `K` and `GlobalFacts`. A preload's `var`s and functions are always global-object
+  shared locals and `GlobalFacts`. A preload's `var`s and functions are always global-object
   properties, and its top-level `let` / `const` / `class` bindings are module
   cells the later programs resolve before the global object.
 

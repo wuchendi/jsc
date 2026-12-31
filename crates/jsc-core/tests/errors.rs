@@ -1412,8 +1412,7 @@ fn aggregate_error_shape() {
 }
 
 /// A spread call or construct passing more arguments than the `K` slots
-/// still hands `AggregateError` its message and options (the programs keep
-/// `K = 1`), read before the message's `toString` can publish another spread
+/// still hands `AggregateError` its message and options, read before the message's `toString` can publish another spread
 /// argument array.
 #[test]
 fn aggregate_error_reads_spread_arguments_past_the_slots() {
@@ -1461,9 +1460,8 @@ fn aggregate_error_rejects_non_iterables() {
     );
 }
 
-/// With no positional argument slot (`K = 0`) the message and options of a
-/// spread Error construct (a subclass's implicit `super(...args)` included)
-/// are read from the spread argument array, the message after
+/// The message and options of a spread Error construct (a subclass's implicit
+/// `super(...args)` included) reach the constructor, the message read after
 /// `GetPrototypeFromConstructor`.
 #[test]
 fn error_arguments_past_the_argument_slots() {

@@ -353,7 +353,7 @@ pub(super) fn species_constructor(
 }
 
 /// `Construct(c, «a, b»)` of the constructor in i64 `c` (the arguments in a
-/// spread argument array, whatever `K`).
+/// spread argument array).
 pub(super) fn construct2(frame: Frame, c: u32, [a, b]: [u32; 2]) -> IrNode {
     IrNode::Construct {
         callee: Box::new(IrNode::Local(c)),

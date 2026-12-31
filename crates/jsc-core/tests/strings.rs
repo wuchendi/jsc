@@ -752,8 +752,7 @@ fn string_builders_store_units_in_place() {
 }
 
 /// A `replace` / `replaceAll` callback receives `(match, position, string)`
-/// also when the program's widest call takes two arguments (`K = 2`): the
-/// string travels in the published spread argument array.
+/// also when no call in the program passes that many.
 #[test]
 fn replace_callback_gets_the_string_past_a_small_arity() {
     assert_output(

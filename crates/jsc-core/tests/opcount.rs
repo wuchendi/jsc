@@ -61,7 +61,7 @@ fn corpus_dir() -> PathBuf {
 
 /// Measure one program. Function index layout (`emit/mod.rs`): the four WASI
 /// imports come first (`0..imports`), then `main`, then the `n` user functions
-/// (`n` = `IrProgram::functions.len()`), then the runtime helpers. "User code"
+/// (`n` = `emit::user_function_count`), then the runtime helpers. "User code"
 /// is code-section bodies `0..=n` (`main` + user functions); a `call` target
 /// below `imports` is a WASI call (`host_calls`); `prop_calls` counts calls to the
 /// property-access helpers `__get`/`__set`/`__has`/`__delete`.
@@ -91,7 +91,7 @@ fn measure_with(src: &str, path: &Path, loader: &MapLoader) -> Row {
     let graph =
         Graph::load(&mut sources, Vec::new(), (program, path.to_owned()), loader).expect("load");
     let ir = jsc_core::codegen::lower_all(&graph).expect("lower");
-    let user_bodies = ir.functions.len() + 1;
+    let user_bodies = jsc_core::emit::user_function_count(&ir) + 1;
     let wasm = jsc_core::emit::emit(&ir, jsc_core::emit::CompileOptions::default());
 
     let mut imports = 0u32;

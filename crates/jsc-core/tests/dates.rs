@@ -872,10 +872,8 @@ fn date_now_from_wasi_clock() {
     );
 }
 
-/// With no positional argument slot (`K = 0`: no function declares a
-/// parameter, no call passes an argument) every argument of a spread
-/// `new Date(...)` / `Date.UTC(...)` is past the slots, read from the spread
-/// argument array; with one slot (`K = 1`) the fields after the first are.
+/// A spread `new Date(...)` / `Date.UTC(...)` reads the fields past the slots
+/// from the spread argument array.
 #[test]
 fn date_fields_past_the_argument_slots() {
     let report = "const d = new Date(...[2020, 1, 2, 3, 4, 5, 6]);

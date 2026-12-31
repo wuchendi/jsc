@@ -74,7 +74,7 @@ pub(super) fn strings() -> impl Iterator<Item = &'static str> {
         .chain([" is not async iterable", "return", "throw"])
 }
 
-/// The IR fragments the bodies emit, over the locals of `K = k`, for the
+/// The IR fragments the bodies emit, for the
 /// static-string scan.
 pub(super) fn fragments() -> Vec<IrNode> {
     let frame = Frame::new();

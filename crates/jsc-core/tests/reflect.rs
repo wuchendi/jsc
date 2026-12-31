@@ -661,8 +661,7 @@ fn functions_over_proxies() {
 /// The program of [`construct_new_target_prototype_getter_keeps_args`]:
 /// `newTarget` is a proxy over a function whose `get` trap, for
 /// `"prototype"`, first makes a nested spread call with more than `K`
-/// arguments (every direct call here passes at most three, so `K` is small)
-/// and then returns the realm prototype; every constructor must still see
+/// arguments and then returns the realm prototype; every constructor must still see
 /// its own arguments, not the nested call's.
 const STALE_ARGS_PROGRAM: &str = "
     function sum(...xs) { let s = 0; for (const x of xs) s += x; return s; }

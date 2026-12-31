@@ -373,10 +373,7 @@ fn emit_exotic_len(function: &mut impl Sink, o: u32) {
 /// Invoke the accessor function value in i64 local `callee` with `this` = the
 /// i64 local `this`, passing `arg` (an i64 local) as its only argument when
 /// given; the result stays on the stack. Only emitted when the program has
-/// accessors (so the funcref table exists). With `K = 0` (no setter declares
-/// a parameter; the callee may be a builtin setter such as `__proto__`'s) the
-/// argument goes in a fresh one-element spread argument array, as for any
-/// call passing more than `K` arguments.
+/// accessors (so the funcref table exists).
 pub(super) fn emit_accessor_call(
     function: &mut impl Sink,
     callee: u32,

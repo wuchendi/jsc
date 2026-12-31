@@ -17,6 +17,8 @@ pub(super) struct Body {
     spread: Option<u32>,
 }
 
+// The layout is fixed, but its locals belong to a frame.
+#[allow(clippy::unused_self)]
 impl Body {
     /// The body reading arguments past the slots from `$__spread_args` itself.
     pub(super) const fn new() -> Self {
@@ -186,7 +188,7 @@ fn is_nullish(value: IrNode) -> IrNode {
     }
 }
 
-/// The body of `ctor` over the `K = k` argument slots.
+/// The body of `ctor` over the argument slots.
 pub(super) fn fragment(ctor: BuiltinCtor) -> IrNode {
     let body = Body::new();
     match ctor {
@@ -209,7 +211,6 @@ pub(super) fn fragment(ctor: BuiltinCtor) -> IrNode {
         BuiltinCtor::Error(ErrorKind::SuppressedError) => suppressed_error(&body),
         // The message is read after `GetPrototypeFromConstructor`.
         BuiltinCtor::Error(kind) => {
-            let (body, capture) = (Body::new(), None);
             let (proto, options) = (body.temp(1), body.temp(3));
             let error = IrNode::error_from_argument(
                 kind,
@@ -229,7 +230,7 @@ pub(super) fn fragment(ctor: BuiltinCtor) -> IrNode {
                 },
                 IrNode::install_error_cause(error, IrNode::Local(options), proto, body.temp(0)),
             ];
-            IrNode::Seq(capture.into_iter().chain(steps).collect())
+            IrNode::Seq(steps)
         }
         // The allocation only: `map_set::emit_ctor` adds the iterable's values.
         BuiltinCtor::Map | BuiltinCtor::Set => {
@@ -259,12 +260,9 @@ pub(super) fn fragment(ctor: BuiltinCtor) -> IrNode {
         BuiltinCtor::TypedArray => {
             throw_type_error("Abstract class TypedArray not directly constructable")
         }
-        // Under `K = 0` the executor of a spread construct (a subclass's
-        // implicit `super(...args)`, a species construct) is in the spread
-        // argument array, read after the `new.target.prototype` lookup. A
-        // non-callable executor throws before that lookup.
+        // A non-callable executor throws before the `new.target.prototype`
+        // lookup.
         BuiltinCtor::Promise => {
-            let (body, capture) = (Body::new(), None);
             let callable = IrNode::Binary {
                 op: BinOp::Eq,
                 lhs: Box::new(IrNode::TypeOf(Box::new(body.arg(0)))),
@@ -280,7 +278,7 @@ pub(super) fn fragment(ctor: BuiltinCtor) -> IrNode {
                 p_local: body.temp(3),
             };
             let steps = IrNode::Seq(vec![check, body.with_proto(ctor, promise)]);
-            body.requires_new(ctor, after(capture, steps))
+            body.requires_new(ctor, steps)
         }
         BuiltinCtor::Date => date(),
         // Hand-written bodies (`symbol::emit_ctor`, `bigint::emit_ctor`).

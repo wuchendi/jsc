@@ -2624,9 +2624,7 @@ fn emit_promise_resolve(
 /// stashed in the dedicated `p_local`; (2) build `resolve`/`reject` FUNCTION
 /// values pointing at the settler funcref slots with that env; (3) call
 /// `executor(resolve, reject)` synchronously through `call_indirect` (env-last
-/// ABI), padding the two settlers to the fixed `K` positional slots (under
-/// `K < 2` publishing them as the spread argument array, which carries the
-/// overflow); (4) if the executor left `$exc_pending` set (it threw), clear the
+/// ABI), padding the two settlers to the fixed `K` positional slots; (4) if the executor left `$exc_pending` set (it threw), clear the
 /// flag and call `reject` with the thrown value — a no-op once `resolve` /
 /// `reject` ran, else `P` rejects rather than the throw propagating; (5) push
 /// `P` (env slot 0).
@@ -3104,7 +3102,7 @@ pub(super) fn is_static_function(callee: &IrNode) -> bool {
 /// the callee's boxed jsval result on the stack. The `args` node (an
 /// [`IrNode::ArraySpread`]) is materialized into a heap array; its elements are
 /// then spread into the uniform ABI's fixed `K` positional slots (padding with
-/// `undefined`, dropping any beyond `K`) with the array's length passed as the
+/// `undefined`) with the array's length passed as the
 /// dynamic `argc`. A `Direct` target `call`s a known function index; an
 /// `Indirect` target evaluates the callee first (JS order) and `call_indirect`s.
 pub(super) fn emit_call_spread(

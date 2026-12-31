@@ -59,6 +59,13 @@ pub(super) fn split(program: &IrProgram) -> (IrProgram, usize) {
     (program, boxed)
 }
 
+/// The number of user functions [`super::emit`] writes for `program`, the
+/// direct entries included; the runtime helpers follow them.
+#[must_use]
+pub fn user_function_count(program: &IrProgram) -> usize {
+    split(program).0.functions.len()
+}
+
 /// The [`IrNode::Call`] index of the function at `position` of
 /// [`IrProgram::functions`].
 fn function_index(position: usize) -> u32 {

@@ -4,7 +4,7 @@ use registry::{Core, Group, Sig, Tail};
 
 /// Build the module's type and function sections and resolve the [`Helpers`].
 ///
-/// Function 0 is `main` (`() -> i64`, type 0). Every user function shares the ONE
+/// Function 0 is `main` (`() -> i64`, type 0). Every boxed user function shares the ONE
 /// uniform-ABI signature `(a0..a_{K-1}, env, argc) -> i64` (type 1, `K` = [`ARG_SLOTS`],
 /// all `i64`), so a single `call_indirect` type serves them all; user function
 /// `i` (0-based) is wasm function `i + 1`. The runtime helpers follow, declared

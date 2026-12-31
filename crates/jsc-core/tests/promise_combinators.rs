@@ -285,8 +285,8 @@ fn resolve_and_reject_reject_a_non_constructor_this() {
 
 // --- one-argument programs ---------------------------------------------------------
 //
-// The widest call in each of these sources takes one argument (`K = 1`), so the
-// executor's `reject` and a two-handler `then` overflow the positional slots.
+// The widest call in each of these sources takes one argument, fewer than
+// the executor and a two-handler `then` receive.
 
 #[test]
 fn combinators_in_one_argument_programs() {
