@@ -1806,7 +1806,7 @@ fn emit_replace(
     wasm!(function; LocalSet(r));
     let args = [search, r, s].map(CallArg::Val);
     let spread = frame.scratch() + 38;
-    call_spilling(function, frame.k, spread, replacer, None, &args, helpers);
+    call_spilling(function, spread, replacer, None, &args, helpers);
     wasm!(function; LocalSet(v));
     return_if_pending(function);
     to_string(function, v, helpers);

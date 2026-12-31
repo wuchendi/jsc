@@ -65,11 +65,11 @@ pub(super) fn emit_alloc(
         &mut function,
         helpers,
         stress,
-        |f| wasm!(f; LocalGet(k), I32Const(16), I32Shl),
+        |f| wasm!(f; LocalGet(ENV_LOCAL), I32Const(16), I32Shl),
     );
     wasm!(function;
         Loop(BlockType::Empty),
-        LocalGet(k), Call(helpers.gc_take_pages()), LocalTee(page), I32Eqz,
+        LocalGet(ENV_LOCAL), Call(helpers.gc_take_pages()), LocalTee(page), I32Eqz,
         If(BlockType::Empty),
     );
     gc::emit_collect_retry(&mut function, helpers, tried, 1);
@@ -82,7 +82,7 @@ pub(super) fn emit_alloc(
         End,
         LocalGet(page), I32Const(16), I32ShrU, I32Const(i32::from(abi::GC_PAGE_LARGE_HEAD)),
         I32Store8(mem8(u64::from(abi::GC_PAGE_TABLE))),
-        LocalGet(page), LocalGet(k), I32Store(mem32(u64::from(abi::GC_LARGE_PAGES_OFFSET))),
+        LocalGet(page), LocalGet(ENV_LOCAL), I32Store(mem32(u64::from(abi::GC_LARGE_PAGES_OFFSET))),
         LocalGet(page), GlobalGet(GC_LARGE_GLOBAL),
         I32Store(mem32(u64::from(abi::GC_LARGE_NEXT_OFFSET))),
         LocalGet(page), GlobalSet(GC_LARGE_GLOBAL),
@@ -493,9 +493,7 @@ pub(super) fn emit_new_array(helpers: Helpers<'_>, proto: i64, leaves: &LeafSet)
 /// [`super::emit_call_indirect`]'s env-last ABI: push the
 /// single real argument into slot `a0` (padding the remaining `K-1` positional
 /// slots with `undefined`), reset `this`, push the callee's own environment, the
-/// argument count (`1`), and the funcref-table index, then `call_indirect`
-/// (with `K = 0` the argument rides a one-element spread argument array
-/// instead). The
+/// argument count (`1`), and the funcref-table index, then `call_indirect`. The
 /// callback's result is left on the stack; a throw inside it sets `$exc_pending`
 /// (which the caller checks after the call), so no propagation is emitted here.
 /// The two `i64` params occupy locals 0/1; one extra `i32` local holds the
@@ -503,32 +501,13 @@ pub(super) fn emit_new_array(helpers: Helpers<'_>, proto: i64, leaves: &LeafSet)
 pub(super) fn emit_invoke1(helpers: Helpers<'_>, leaves: &LeafSet) -> Function {
     let mut function = helper_builder(leaves, &[ROOT_JS, ROOT_JS], &[RAW_I32]);
     let (callee, arg, base) = (0, 1, 2);
-    let k = helpers.max_args;
-    // With `K = 0` the argument has no positional slot: it goes in a fresh
-    // one-element spread argument array (built in `base` before `base` takes
-    // the callee), published for the callee like any call passing more than
-    // `K` arguments. When that allocation runs out of memory the callee is not
-    // called: `undefined` is returned with the `RangeError` pending.
-    if k == 0 {
-        wasm!(function;
-            I32Const(1), Call(helpers.new_array()), LocalSet(base),
-            GlobalGet(EXC_PENDING_GLOBAL),
-            If(BlockType::Empty), I64Const(UNDEFINED_BITS), Return, End,
-            LocalGet(base),
-        );
-        emit_array_elems(&mut function);
-        wasm!(function; LocalGet(arg), I64Store(elem_slot(0)));
-        emit_publish_spread_args(base, &mut function);
-    }
     // base = i32.wrap(callee).
     function.instruction(&Instruction::LocalGet(callee));
     function.instruction(&Instruction::I32WrapI64);
     function.instruction(&Instruction::LocalSet(base));
-    // K padded positional slots: `arg` fills `a0`, the rest are `undefined`.
-    if k >= 1 {
-        function.instruction(&Instruction::LocalGet(arg));
-    }
-    for _ in 1..k {
+    // The positional slots: `arg` fills `a0`, the rest are `undefined`.
+    function.instruction(&Instruction::LocalGet(arg));
+    for _ in 1..ARG_SLOTS {
         function.instruction(&Instruction::I64Const(UNDEFINED_BITS));
     }
     // A callback runs as a plain call: bind `this = undefined`.
@@ -564,13 +543,10 @@ pub(super) fn emit_invoke1(helpers: Helpers<'_>, leaves: &LeafSet) -> Function {
 /// (local `K`) holds the pair's shared `TYPE_ENV` block from
 /// `__promise_resolving`: `[promise, alreadyResolved]`. Once `alreadyResolved`
 /// is set it does nothing; else it sets it and calls
-/// `__promise_settle(promise, state, a0)` (`a0` is `undefined` when the ABI has
-/// no positional slot), which resolves per the spec. It returns `undefined`.
-/// `K = helpers.max_args`; no extra locals are declared.
+/// `__promise_settle(promise, state, a0)` , which resolves per the spec. It returns `undefined`.
 pub(super) fn emit_settler(state: i32, helpers: Helpers<'_>, leaves: &LeafSet) -> Function {
-    let k = helpers.max_args;
     let mut function = FnBuilder::new(leaves);
-    for _ in 0..=k {
+    for _ in 0..=ARG_SLOTS {
         function.param(ROOT_JS); // a0..a_{K-1}, env
     }
     function.param(RAW_I64); // argc
@@ -580,7 +556,7 @@ pub(super) fn emit_settler(state: i32, helpers: Helpers<'_>, leaves: &LeafSet) -
         memory_index: 0,
     };
     // `alreadyResolved`: a second call of either function is a no-op.
-    function.instruction(&Instruction::LocalGet(k));
+    function.instruction(&Instruction::LocalGet(ENV_LOCAL));
     function.instruction(&Instruction::I32WrapI64);
     function.instruction(&Instruction::I64Load(done));
     function.instruction(&Instruction::I64Const(TRUE_BITS));
@@ -589,11 +565,11 @@ pub(super) fn emit_settler(state: i32, helpers: Helpers<'_>, leaves: &LeafSet) -
     function.instruction(&Instruction::I64Const(UNDEFINED_BITS));
     function.instruction(&Instruction::Return);
     function.instruction(&Instruction::End);
-    function.instruction(&Instruction::LocalGet(k));
+    function.instruction(&Instruction::LocalGet(ENV_LOCAL));
     function.instruction(&Instruction::I32WrapI64);
     function.instruction(&Instruction::I64Const(TRUE_BITS));
     function.instruction(&Instruction::I64Store(done));
-    function.instruction(&Instruction::LocalGet(k));
+    function.instruction(&Instruction::LocalGet(ENV_LOCAL));
     function.instruction(&Instruction::I32WrapI64);
     function.instruction(&Instruction::I64Load(MemArg {
         offset: u64::from(abi::RESOLVING_PROMISE_OFFSET),
@@ -601,11 +577,7 @@ pub(super) fn emit_settler(state: i32, helpers: Helpers<'_>, leaves: &LeafSet) -
         memory_index: 0,
     }));
     function.instruction(&Instruction::I32Const(state));
-    if k >= 1 {
-        function.instruction(&Instruction::LocalGet(0)); // a0 = the resolution
-    } else {
-        function.instruction(&Instruction::I64Const(UNDEFINED_BITS));
-    }
+    function.instruction(&Instruction::LocalGet(0)); // a0 = the resolution
     function.instruction(&Instruction::Call(helpers.promise_settle()));
     // A resolving function returns `undefined`.
     function.instruction(&Instruction::I64Const(UNDEFINED_BITS));
@@ -1175,7 +1147,7 @@ pub(super) fn emit_array_concat(
     function.instruction(&Instruction::If(BlockType::Empty));
     function.instruction(&Instruction::LocalGet(dst));
     function.instruction(&Instruction::LocalGet(dlen));
-    function.instruction(&Instruction::LocalGet(k));
+    function.instruction(&Instruction::LocalGet(ENV_LOCAL));
     function.instruction(&Instruction::I32Add);
     function.instruction(&Instruction::I32Store(mem32(ARRAY_LEN_OFFSET)));
     function.instruction(&Instruction::Br(2));
@@ -1191,7 +1163,7 @@ pub(super) fn emit_array_concat(
     function.instruction(&Instruction::I32Const(8));
     function.instruction(&Instruction::I32Add);
     function.instruction(&Instruction::LocalSet(from));
-    function.instruction(&Instruction::LocalGet(k));
+    function.instruction(&Instruction::LocalGet(ENV_LOCAL));
     function.instruction(&Instruction::I32Const(1));
     function.instruction(&Instruction::I32Add);
     function.instruction(&Instruction::LocalTee(k));
@@ -1227,18 +1199,18 @@ fn emit_concat_by_index(
     // By index: for (; k < slen; k++) __array_push(dst, Get(src, k)).
     function.instruction(&Instruction::Block(BlockType::Empty));
     function.instruction(&Instruction::Loop(BlockType::Empty));
-    function.instruction(&Instruction::LocalGet(k));
+    function.instruction(&Instruction::LocalGet(ENV_LOCAL));
     function.instruction(&Instruction::LocalGet(slen));
     function.instruction(&Instruction::I32GeU);
     function.instruction(&Instruction::BrIf(1));
     // An index past a length a getter shrank is absent from `src` itself.
-    function.instruction(&Instruction::LocalGet(k));
+    function.instruction(&Instruction::LocalGet(ENV_LOCAL));
     function.instruction(&Instruction::LocalGet(src));
     function.instruction(&Instruction::I32Load(mem32(ARRAY_LEN_OFFSET)));
     function.instruction(&Instruction::I32LtU);
     function.instruction(&Instruction::If(BlockType::Result(ValType::I64)));
     function.instruction(&Instruction::LocalGet(src));
-    function.instruction(&Instruction::LocalGet(k));
+    function.instruction(&Instruction::LocalGet(ENV_LOCAL));
     function.instruction(&Instruction::Call(sparse_get));
     function.instruction(&Instruction::Else);
     function.instruction(&Instruction::I64Const(HOLE_BITS));
@@ -1248,7 +1220,7 @@ fn emit_concat_by_index(
     function.instruction(&Instruction::I64Eq);
     function.instruction(&Instruction::If(BlockType::Empty));
     function.instruction(&Instruction::LocalGet(src));
-    function.instruction(&Instruction::LocalGet(k));
+    function.instruction(&Instruction::LocalGet(ENV_LOCAL));
     function.instruction(&Instruction::Call(proto_elem));
     function.instruction(&Instruction::LocalSet(elem));
     function.instruction(&Instruction::GlobalGet(EXC_PENDING_GLOBAL));
@@ -1261,7 +1233,7 @@ fn emit_concat_by_index(
     emit_elem_read(function, elem);
     function.instruction(&Instruction::Call(array_push));
     function.instruction(&Instruction::Drop);
-    function.instruction(&Instruction::LocalGet(k));
+    function.instruction(&Instruction::LocalGet(ENV_LOCAL));
     function.instruction(&Instruction::I32Const(1));
     function.instruction(&Instruction::I32Add);
     function.instruction(&Instruction::LocalSet(k));
@@ -1772,14 +1744,14 @@ pub(super) fn emit_str_to_array(
         LocalGet(i), I32Const(1), I32Add, LocalSet(i),
         End,
         // store[k] = box(dst); k += 1.
-        LocalGet(store), LocalGet(k), I32Const(3), I32Shl, I32Add,
+        LocalGet(store), LocalGet(ENV_LOCAL), I32Const(3), I32Shl, I32Add,
         LocalGet(dst), I64ExtendI32U, I64Const(HEAP_BITS), I64Or,
         I64Store(mem64(ELEMS_DATA_OFFSET)),
-        LocalGet(k), I32Const(1), I32Add, LocalSet(k),
+        LocalGet(ENV_LOCAL), I32Const(1), I32Add, LocalSet(k),
         Br(0),
         End, End,
         // The array holds `k` code points (a pair is one element).
-        LocalGet(arr), LocalGet(k), I32Store(mem32(ARRAY_LEN_OFFSET)),
+        LocalGet(arr), LocalGet(ENV_LOCAL), I32Store(mem32(ARRAY_LEN_OFFSET)),
         // Rebox the array handle base as a heap jsval.
         LocalGet(arr), I64ExtendI32U, I64Const(HEAP_BITS), I64Or,
         End,

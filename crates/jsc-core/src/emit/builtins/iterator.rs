@@ -429,7 +429,7 @@ fn call_args(
 ) {
     let args: Vec<CallArg> = args.iter().copied().map(CallArg::Val).collect();
     let spread = frame.scratch() + 38;
-    call_spilling(function, frame.k, spread, callee, this, &args, helpers);
+    call_spilling(function, spread, callee, this, &args, helpers);
 }
 
 /// Push the result of the internal protocol builtin `op` with `this` = i64
@@ -442,7 +442,7 @@ pub(super) fn call_protocol(
     env: Option<u32>,
     helpers: Helpers<'_>,
 ) {
-    for _ in 0..helpers.max_args {
+    for _ in 0..ARG_SLOTS {
         wasm!(function; I64Const(UNDEFINED_BITS));
     }
     wasm!(function; LocalGet(this), GlobalSet(THIS_GLOBAL));

@@ -169,8 +169,8 @@ pub(super) fn upsert_strings() -> impl Iterator<Item = &'static str> {
 
 /// The IR fragments the bodies emit, over the locals of `K = k`, for the
 /// static-string scan.
-pub(super) fn fragments(k: u32) -> Vec<IrNode> {
-    let frame = Frame::new(k);
+pub(super) fn fragments() -> Vec<IrNode> {
+    let frame = Frame::new();
     let local = frame.i64(0);
     let mut nodes = vec![not_iterable(local), not_an_entry(local)];
     nodes.extend(
@@ -416,7 +416,7 @@ pub(super) fn emit_upsert(
     if computed {
         let spread = frame.scratch() + 38;
         let args = [CallArg::Val(key)];
-        call_spilling(function, frame.k, spread, value, None, &args, helpers);
+        call_spilling(function, spread, value, None, &args, helpers);
         wasm!(function; LocalSet(value));
         return_if_pending(function);
     }
@@ -546,7 +546,7 @@ pub(super) fn emit_ctor(
     } else {
         (BuiltinCtor::Map, Collection::Map)
     };
-    let alloc = super::ctor::fragment(ctor, frame.k);
+    let alloc = super::ctor::fragment(ctor);
     emit_node(&alloc, function, frame.scratch(), strings, helpers);
     wasm!(function; LocalSet(map));
     return_if_pending(function);

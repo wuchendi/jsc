@@ -333,7 +333,7 @@ fn emit_ctor(
         );
         wasm!(function; LocalSet(local));
     }
-    let requires_new = super::ctor::fragment(BuiltinCtor::DataView, frame.k);
+    let requires_new = super::ctor::fragment(BuiltinCtor::DataView);
     emit_drop(function, frame, &requires_new, strings, helpers);
     return_if_pending(function);
     is_kind(function, buffer, abi::TYPE_ARRAYBUFFER);

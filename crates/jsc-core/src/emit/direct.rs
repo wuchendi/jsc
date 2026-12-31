@@ -9,8 +9,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use super::sections::{function_any, program_any};
-use super::{IrFunction, IrNode, IrProgram, IrStmt};
-use crate::abi;
+use super::{ARG_SLOTS, IrFunction, IrNode, IrProgram, IrStmt};
 use crate::ir::FnInfo;
 
 /// `program` with its direct functions appended after the boxed ones, and the
@@ -85,7 +84,7 @@ fn called_by_name(program: &IrProgram) -> HashSet<u32> {
 /// `new.target`, the environment, the argument count, or an argument past the
 /// slots.
 fn needs_boxed_frame(function: &IrFunction) -> bool {
-    function.arity > abi::ARG_SLOTS
+    function.arity > ARG_SLOTS
         || function.machine.is_some()
         || function_any(function, |node| {
             matches!(

@@ -302,7 +302,7 @@ fn emit_spread_list<S: Sink>(value: u32, state: u32, function: &mut S, helpers: 
     for _ in 0..3 {
         enter_frame(helpers);
     }
-    for _ in 0..helpers.max_args {
+    for _ in 0..ARG_SLOTS {
         function.instruction(&Instruction::I64Const(UNDEFINED_BITS));
     }
     function.instruction(&Instruction::LocalGet(value));
@@ -437,17 +437,16 @@ fn emit_hof_index(function: &mut impl Sink, idx: u32) {
 /// environment (at `+FUNC_ENV_OFFSET`) as the env-last argument, the argument
 /// count `argc`, and its funcref-table index (at `+FUNC_INDEX_OFFSET`), and
 /// `call_indirect`. The real positional args (already pushed by the caller)
-/// number `pushed`, at most `helpers.max_args`. Leaves the callback's boxed
+/// number `argc`, at most [`ARG_SLOTS`]. Leaves the callback's boxed
 /// jsval result.
 fn emit_hof_invoke(
     function: &mut impl Sink,
     helpers: Helpers<'_>,
     cb: u32,
     this: Option<u32>,
-    pushed: u32,
-    argc: HofArgc,
+    argc: u32,
 ) {
-    for _ in pushed..helpers.max_args {
+    for _ in argc..ARG_SLOTS {
         function.instruction(&Instruction::I64Const(UNDEFINED_BITS));
     }
     // The real positional args are already on the stack, so setting the
@@ -467,17 +466,7 @@ fn emit_hof_invoke(
     }));
     // Argument count (env-last ABI): the arguments the callback receives, so
     // a rest-parameter callback collects exactly those.
-    match argc {
-        HofArgc::Fixed(n) => emit_argc(n as usize, function),
-        HofArgc::Spilled { all, pushed, spill } => {
-            emit_argc(all as usize, function);
-            emit_argc(pushed as usize, function);
-            function.instruction(&Instruction::LocalGet(spill));
-            function.instruction(&Instruction::I64Const(0));
-            function.instruction(&Instruction::I64Ne);
-            function.instruction(&Instruction::Select);
-        }
-    }
+    emit_argc(argc as usize, function);
     function.instruction(&Instruction::LocalGet(cb));
     function.instruction(&Instruction::I32Load(MemArg {
         offset: FUNC_INDEX_OFFSET,
@@ -494,68 +483,6 @@ fn emit_hof_invoke(
     emit_propagate_if_pending(function, helpers);
 }
 
-/// The argument count [`emit_hof_invoke`] passes.
-#[derive(Clone, Copy)]
-enum HofArgc {
-    /// Always `n`.
-    Fixed(u32),
-    /// `all` when the i64 local `spill` holds the published spread argument
-    /// array (nonzero), else the `pushed` positional ones.
-    Spilled { all: u32, pushed: u32, spill: u32 },
-}
-
-/// Seed the i64 local `spill` before an [`emit_array_hof`] loop whose
-/// callback (base in i32 local `cb`) is passed `all > K` arguments: a fresh
-/// `all`-element array that every invocation refills and publishes as the
-/// spread argument array, so the arguments past the `K` positional slots
-/// reach a callback gathering them (a rest parameter, `arguments`, a variadic
-/// or bound builtin; each copies them out on entry, so one array serves the
-/// whole loop). When no user function gathers its arguments only a builtin
-/// callee (a funcref slot past the user functions and the settlers) can, so
-/// any other callback keeps `spill = 0` and receives the `K` positional
-/// arguments alone, as if passed directly. When the allocation runs out of
-/// memory no callback runs: the `RangeError` unwinds like any throw.
-fn emit_hof_spill_seed<S: Sink>(
-    function: &mut S,
-    helpers: Helpers<'_>,
-    cb: u32,
-    spill: u32,
-    all: u32,
-) {
-    // Allocate the spread argument array into `spill`; when that runs out of
-    // memory, unwind with the `RangeError` before any callback runs.
-    let alloc = |function: &mut S| {
-        function.instruction(&Instruction::I32Const(all.cast_signed()));
-        function.instruction(&Instruction::Call(helpers.new_array()));
-        function.instruction(&Instruction::I64ExtendI32U);
-        function.instruction(&Instruction::I64Const(HEAP_BITS));
-        function.instruction(&Instruction::I64Or);
-        function.instruction(&Instruction::LocalSet(spill));
-        emit_propagate_if_pending(function, helpers);
-    };
-    if helpers.gathers_arguments {
-        alloc(function);
-    } else {
-        let first_builtin = helpers.builtin_slot(Builtin::ALL[0]);
-        function.instruction(&Instruction::LocalGet(cb));
-        function.instruction(&Instruction::I32Load(MemArg {
-            offset: FUNC_INDEX_OFFSET,
-            align: 2,
-            memory_index: 0,
-        }));
-        function.instruction(&Instruction::I32Const(first_builtin.cast_signed()));
-        function.instruction(&Instruction::I32GeU);
-        function.instruction(&Instruction::If(BlockType::Empty));
-        enter_frame(helpers);
-        alloc(function);
-        function.instruction(&Instruction::Else);
-        function.instruction(&Instruction::I64Const(0));
-        function.instruction(&Instruction::LocalSet(spill));
-        leave_frame(helpers);
-        function.instruction(&Instruction::End);
-    }
-}
-
 /// The `TypeError` of `reduce` over no element without an initial value.
 pub(super) const REDUCE_EMPTY: CalleeErrorText<'static> = [
     "Reduce of empty array with no initial value",
@@ -569,10 +496,7 @@ pub(super) const REDUCE_EMPTY: CalleeErrorText<'static> = [
 /// `this_arg` into `this`; a counted loop over `0..len` then invokes the
 /// callback per element still present (below the current length, not a hole)
 /// through the uniform `call_indirect` ABI via [`emit_hof_invoke`], passing
-/// `(element, index, array)` (`reduce`: `(acc, element, index, array)`): the
-/// first `K` in the positional slots, all of them through the spread argument
-/// array when there are more than `K` and the callback may gather them
-/// ([`emit_hof_spill_seed`]):
+/// `(element, index, array)` (`reduce`: `(acc, element, index, array)`):
 ///
 /// - `Map` fills a fresh same-length array `res[i] = fn(..)`, a skipped index
 ///   staying a hole.
@@ -609,10 +533,7 @@ pub(super) fn emit_array_hof<S: Sink>(
     let this = scratch + 14;
     // The visited element: the store slot, or (for a hole) the inherited one.
     let elem = scratch + 16;
-    // The spread argument array of a callback passed more than `K` arguments.
-    let spill = scratch + 15;
     let all = if op == ArrayHofOp::Reduce { 4 } else { 3 };
-    let spilled = all > helpers.max_args;
 
     // Prologue: receiver base -> `arr`, its length -> `len`, then the
     // callback (IsCallable, DF4: a non-function throws before any iteration,
@@ -644,9 +565,6 @@ pub(super) fn emit_array_hof<S: Sink>(
         function.instruction(&Instruction::LocalSet(this));
     }
     let this = this_arg.map(|_| this);
-    if spilled {
-        emit_hof_spill_seed(function, helpers, cb, spill, all);
-    }
     function.instruction(&Instruction::I32Const(0));
     function.instruction(&Instruction::LocalSet(idx));
 
@@ -691,48 +609,13 @@ pub(super) fn emit_array_hof<S: Sink>(
             function.instruction(&Instruction::I64Or);
         }
     };
-    // Push the positional arguments (`reduce`'s accumulator is pushed by the
-    // caller), refill and publish the spread argument array when spilled,
-    // and invoke.
+    // Push the arguments (`reduce`'s accumulator is pushed by the caller) and
+    // invoke.
     let call = |function: &mut S, before: u32| {
-        let n = all.min(helpers.max_args);
-        for j in before..n {
+        for j in before..all {
             callback_arg(function, j - before);
         }
-        if !spilled {
-            emit_hof_invoke(function, helpers, cb, this, n, HofArgc::Fixed(n));
-            return;
-        }
-        if !helpers.gathers_arguments {
-            function.instruction(&Instruction::LocalGet(spill));
-            function.instruction(&Instruction::I64Const(0));
-            function.instruction(&Instruction::I64Ne);
-            function.instruction(&Instruction::If(BlockType::Empty));
-        }
-        for j in 0..all {
-            function.instruction(&Instruction::LocalGet(spill));
-            function.instruction(&Instruction::I32WrapI64);
-            emit_array_elems(function);
-            if j < before {
-                function.instruction(&Instruction::LocalGet(acc));
-            } else {
-                callback_arg(function, j - before);
-            }
-            function.instruction(&Instruction::I64Store(elem_slot(u64::from(j))));
-        }
-        function.instruction(&Instruction::LocalGet(spill));
-        function.instruction(&Instruction::GlobalSet(SPREAD_ARGS_GLOBAL));
-        let argc = if helpers.gathers_arguments {
-            HofArgc::Fixed(all)
-        } else {
-            function.instruction(&Instruction::End);
-            HofArgc::Spilled {
-                all,
-                pushed: n,
-                spill,
-            }
-        };
-        emit_hof_invoke(function, helpers, cb, this, n, argc);
+        emit_hof_invoke(function, helpers, cb, this, all);
     };
 
     // Counted loop: `while (idx < len) { <body>; idx++ }`.
@@ -800,9 +683,7 @@ pub(super) fn emit_array_hof<S: Sink>(
                 function.instruction(&Instruction::If(BlockType::Result(ValType::I64)));
                 enter_frame(helpers);
             }
-            if helpers.max_args > 0 {
-                function.instruction(&Instruction::LocalGet(acc));
-            }
+            function.instruction(&Instruction::LocalGet(acc));
             call(function, 1);
             if init.is_none() {
                 function.instruction(&Instruction::Else);

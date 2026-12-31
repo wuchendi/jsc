@@ -37,13 +37,13 @@ use wasm_encoder::{BlockType, Function, Instruction, MemArg, ValType};
 use super::realm::SpeciesOp;
 use super::registry::Tail;
 use super::{
-    Builtin, BuiltinCtor, EXC_PENDING_GLOBAL, EXC_VALUE_GLOBAL, FALSE_BITS, FIN_JOBS_GLOBAL,
-    FnBuilder, HEAP_BITS, HOLE_BITS, Helpers, Intrinsic, JOB_HEAD_GLOBAL, JOB_TAIL_GLOBAL,
-    KEPT_OBJECTS_GLOBAL, LeafSet, PROC_EXIT_IMPORT, PROMISE_SEQ_GLOBAL, RAW_I32,
-    REJECTED_HEAD_GLOBAL, ROOT_BASE, ROOT_JS, SPREAD_ARGS_GLOBAL, Sink, StrOffsets, THIS_GLOBAL,
-    TRUE_BITS, UNDEFINED_BITS, abi, elem_slot, emit_alloc_const, emit_argc, emit_array_elems,
-    emit_callback, emit_is_function, emit_is_object, emit_is_pointer, emit_load_type_byte,
-    emit_settler_value, finish_builder, helper_builder, intrinsic_bits, static_key,
+    ARG_SLOTS, Builtin, BuiltinCtor, EXC_PENDING_GLOBAL, EXC_VALUE_GLOBAL, FALSE_BITS,
+    FIN_JOBS_GLOBAL, FnBuilder, HEAP_BITS, HOLE_BITS, Helpers, Intrinsic, JOB_HEAD_GLOBAL,
+    JOB_TAIL_GLOBAL, KEPT_OBJECTS_GLOBAL, LeafSet, PROC_EXIT_IMPORT, PROMISE_SEQ_GLOBAL, RAW_I32,
+    REJECTED_HEAD_GLOBAL, ROOT_BASE, ROOT_JS, Sink, StrOffsets, THIS_GLOBAL, TRUE_BITS,
+    UNDEFINED_BITS, abi, elem_slot, emit_alloc_const, emit_argc, emit_array_elems, emit_callback,
+    emit_is_function, emit_is_object, emit_is_pointer, emit_load_type_byte, emit_settler_value,
+    finish_builder, helper_builder, intrinsic_bits, static_key,
 };
 
 /// Emit each listed instruction in order.
@@ -642,7 +642,7 @@ fn emit_run_job(helpers: Helpers<'_>, leaves: &LeafSet) -> Function {
         emit_settler_value(slot, env, &mut f, scratch, helpers);
         wasm!(f; LocalSet(out));
     }
-    call_then(&mut f, [callback, value, resolve, reject], dst, helpers);
+    call_then(&mut f, [callback, value, resolve, reject], helpers);
     wasm!(f;
         Drop,
         GlobalGet(EXC_PENDING_GLOBAL),
@@ -705,33 +705,16 @@ fn emit_run_job(helpers: Helpers<'_>, leaves: &LeafSet) -> Function {
 
 /// Push `Call(then, thenable, «resolve, reject»)` for the jsvals in the
 /// locals `[then, thenable, resolve, reject]` (a throw left pending), over
-/// the uniform env-last ABI: the two arguments fill the `K` positional slots;
-/// under `K < 2` they also ride in the spread argument array (built through
-/// the free i32 local `base`), which carries the overflow.
+/// the uniform env-last ABI: the two arguments fill the first
+/// positional slots.
 fn call_then(
     f: &mut FnBuilder<'_>,
     [then, thenable, resolve, reject]: [u32; 4],
-    base: u32,
     helpers: Helpers<'_>,
 ) {
-    let k = helpers.max_args;
-    if k < 2 {
-        wasm!(f; I32Const(2), Call(helpers.new_array()), LocalSet(base));
-        for (i, arg) in [(0, resolve), (1, reject)] {
-            wasm!(f; LocalGet(base));
-            emit_array_elems(f);
-            wasm!(f; LocalGet(arg), I64Store(elem_slot(i)));
-        }
-        wasm!(f; LocalGet(base));
-        box_heap(f);
-        wasm!(f; GlobalSet(SPREAD_ARGS_GLOBAL));
-    }
-    for i in 0..k {
-        match i {
-            0 => wasm!(f; LocalGet(resolve)),
-            1 => wasm!(f; LocalGet(reject)),
-            _ => wasm!(f; I64Const(UNDEFINED_BITS)),
-        }
+    wasm!(f; LocalGet(resolve), LocalGet(reject));
+    for _ in 2..ARG_SLOTS {
+        wasm!(f; I64Const(UNDEFINED_BITS));
     }
     wasm!(f;
         LocalGet(thenable), GlobalSet(THIS_GLOBAL),

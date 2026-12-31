@@ -5,7 +5,7 @@ use registry::{Core, Group, Sig, Tail};
 /// Build the module's type and function sections and resolve the [`Helpers`].
 ///
 /// Function 0 is `main` (`() -> i64`, type 0). Every user function shares the ONE
-/// uniform-ABI signature `(a0..a_{K-1}, env, argc) -> i64` (type 1, `K = max_args`,
+/// uniform-ABI signature `(a0..a_{K-1}, env, argc) -> i64` (type 1, `K` = [`ARG_SLOTS`],
 /// all `i64`), so a single `call_indirect` type serves them all; user function
 /// `i` (0-based) is wasm function `i + 1`. The runtime helpers follow, declared
 /// by [`registry::declare`].
@@ -37,30 +37,7 @@ pub(super) fn build_type_and_function_sections<'a>(
     functions.function(0);
 
     let n = boxed;
-    // The uniform function type (type 1) and the fixed positional arity K:
-    // every function's `params` is the K argument slots plus the
-    // ABI_TRAILING_PARAMS (env, argc) slots.
-    let fn_type: u32 = 1;
-    let max_args = abi::ARG_SLOTS;
-    let leading = max_args + ABI_TRAILING_PARAMS; // K args + env + argc
-    types
-        .ty()
-        .function(vec![ValType::I64; leading as usize], [ValType::I64]);
-    for _ in 0..n {
-        functions.function(fn_type);
-    }
-    // A direct function takes exactly its own parameters: one type per count.
-    let mut direct_types = HashMap::new();
-    for function in &program.functions[boxed..] {
-        let ty = *direct_types.entry(function.params).or_insert_with(|| {
-            let ty = types.len();
-            types
-                .ty()
-                .function(vec![ValType::I64; function.params as usize], [ValType::I64]);
-            ty
-        });
-        functions.function(ty);
-    }
+    let fn_type = declare_user_functions(program, boxed, &mut types, &mut functions);
 
     // Every DEFINED function index is shifted up by IMPORT_FUNC_COUNT because the
     // WASI imports occupy the lowest function indices: `main` is function
@@ -127,8 +104,6 @@ pub(super) fn build_type_and_function_sections<'a>(
         settle_resolve_slot: u32::try_from(n).unwrap_or(u32::MAX),
         settle_reject_slot: u32::try_from(n).unwrap_or(u32::MAX).saturating_add(1),
         fn_type,
-        max_args,
-        gathers_arguments: program_any(program, |n| matches!(n, IrNode::SpreadArgsGlobal)),
         // A proxy trap runs user code at any property access, as a getter
         // does (DESIGN.md §6.11); a BigInt typed-array element read may run
         // out of memory, leaving a `RangeError` pending (DESIGN.md §6.3); a
@@ -158,6 +133,40 @@ pub(super) fn build_type_and_function_sections<'a>(
     let import_types = std::array::from_fn(|i| import_types.get(i).copied().unwrap_or(0));
 
     (types, functions, helpers, import_types)
+}
+
+/// Declare the user functions of `program`, the first `boxed` under the uniform
+/// type (whose index this returns), and their types.
+fn declare_user_functions(
+    program: &IrProgram,
+    boxed: usize,
+    types: &mut TypeSection,
+    functions: &mut FunctionSection,
+) -> u32 {
+    // The uniform function type (type 1) and its `K` argument slots:
+    // every function's `params` is the K argument slots plus the
+    // ABI_TRAILING_PARAMS (env, argc) slots.
+    let fn_type: u32 = 1;
+    let leading = ARG_SLOTS + ABI_TRAILING_PARAMS; // K args + env + argc
+    types
+        .ty()
+        .function(vec![ValType::I64; leading as usize], [ValType::I64]);
+    for _ in 0..boxed {
+        functions.function(fn_type);
+    }
+    // A direct function takes exactly its own parameters: one type per count.
+    let mut direct_types = HashMap::new();
+    for function in &program.functions[boxed..] {
+        let ty = *direct_types.entry(function.params).or_insert_with(|| {
+            let ty = types.len();
+            types
+                .ty()
+                .function(vec![ValType::I64; function.params as usize], [ValType::I64]);
+            ty
+        });
+        functions.function(ty);
+    }
+    fn_type
 }
 
 /// Build the module's global section: the page frontier (`$__heap_ptr`,
@@ -524,8 +533,8 @@ pub(super) fn collect_strings(program: &IrProgram) -> (StrOffsets, i32) {
         .into_iter()
         .filter(|b| binary || !b.is_binary())
         .filter(|b| disposal || !b.is_disposal())
-        .filter_map(|b| builtins::fragment(b, abi::ARG_SLOTS))
-        .chain(builtins::fragments(abi::ARG_SLOTS, binary, gates))
+        .filter_map(builtins::fragment)
+        .chain(builtins::fragments(binary, gates))
         .collect();
     // `"length"` is always interned: the property helpers compare a key against
     // it to resolve a string's or array's exotic `length`.

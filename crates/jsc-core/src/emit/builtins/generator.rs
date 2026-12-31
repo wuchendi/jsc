@@ -30,8 +30,8 @@ pub(super) fn strings() -> impl Iterator<Item = &'static str> {
 
 /// The IR fragments the bodies emit, over the locals of `K = k`, for the
 /// static-string scan.
-pub(super) fn fragments(k: u32) -> Vec<IrNode> {
-    let local = Frame::new(k).i64(0);
+pub(super) fn fragments() -> Vec<IrNode> {
+    let local = Frame::new().i64(0);
     vec![
         resume(local, local),
         done_result(local),
@@ -279,8 +279,8 @@ pub(super) fn async_strings() -> impl Iterator<Item = &'static str> {
 
 /// The IR fragments the async generator bodies emit, for the static-string
 /// scan.
-pub(super) fn async_fragments(k: u32) -> Vec<IrNode> {
-    let local = Frame::new(k).i64(0);
+pub(super) fn async_fragments() -> Vec<IrNode> {
+    let local = Frame::new().i64(0);
     vec![iter_result(local, false)]
 }
 
@@ -466,10 +466,9 @@ fn take_exception(function: &mut FnBuilder<'_>, local: u32) {
 
 /// Call builtin `builtin` directly with argument 0 from `generator`,
 /// argument 1 from `arg` (or `undefined`) and `env` = `env`, dropping its
-/// result. Only emitted when `K >= 2`.
+/// result.
 fn call_internal(
     function: &mut FnBuilder<'_>,
-    frame: Frame,
     builtin: Builtin,
     generator: u32,
     arg: Option<u32>,
@@ -482,7 +481,7 @@ fn call_internal(
     } else {
         wasm!(function; I64Const(UNDEFINED_BITS));
     }
-    for _ in 2..frame.k {
+    for _ in 2..ARG_SLOTS {
         wasm!(function; I64Const(UNDEFINED_BITS));
     }
     wasm!(function; I64Const(env));
@@ -500,11 +499,6 @@ pub(super) fn emit_async_method(
     strings: &StrOffsets,
     helpers: Helpers<'_>,
 ) {
-    if frame.k < 2 {
-        // No async generator exists without a state machine (K >= 2).
-        wasm!(function; I64Const(UNDEFINED_BITS));
-        return;
-    }
     let (this, arg, promise) = (frame.i64(0), frame.i64(1), frame.i64(2));
     let (record, tail) = (frame.base(0), frame.base(1));
     wasm!(function; GlobalGet(THIS_GLOBAL), LocalSet(this));
@@ -547,7 +541,6 @@ pub(super) fn emit_async_method(
     );
     call_internal(
         function,
-        frame,
         Builtin::AsyncGeneratorDrain,
         this,
         None,
@@ -566,10 +559,6 @@ pub(super) fn emit_async_drain(
     strings: &StrOffsets,
     helpers: Helpers<'_>,
 ) {
-    if frame.k < 2 {
-        wasm!(function; I64Const(UNDEFINED_BITS));
-        return;
-    }
     let (generator, value) = (frame.i64(0), frame.i64(1));
     let kind = frame.i32(0);
     let [next, throw, ret] = [
@@ -648,7 +637,6 @@ pub(super) fn emit_async_drain(
         wasm!(function; LocalGet(kind), I32Const(code), I32Eq, If(BlockType::Empty));
         call_internal(
             function,
-            frame,
             Builtin::AsyncGeneratorStep,
             generator,
             Some(value),
@@ -659,7 +647,6 @@ pub(super) fn emit_async_drain(
     }
     call_internal(
         function,
-        frame,
         Builtin::AsyncGeneratorStep,
         generator,
         Some(value),
@@ -681,10 +668,6 @@ pub(super) fn emit_async_step(
     strings: &StrOffsets,
     helpers: Helpers<'_>,
 ) {
-    if frame.k < 2 {
-        wasm!(function; I64Const(UNDEFINED_BITS));
-        return;
-    }
     let (generator, sent, result) = (frame.i64(0), frame.i64(1), frame.i64(2));
     frame.arg(function, 0);
     wasm!(function; LocalSet(generator));
@@ -693,13 +676,13 @@ pub(super) fn emit_async_step(
     set_limits(function, generator, abi::GEN_BUSY | abi::GEN_RUNNING, true);
     set_limits(function, generator, abi::GEN_AWAIT, false);
     for mode in [abi::GEN_RESUME_MODE_THROW, abi::GEN_RESUME_MODE_RETURN] {
-        wasm!(function; LocalGet(frame.k), I64Const(step_mode(mode)), I64Eq, If(BlockType::Empty));
+        wasm!(function; LocalGet(frame.env()), I64Const(step_mode(mode)), I64Eq, If(BlockType::Empty));
         pend_resumption(function, generator, sent, mode);
         wasm!(function; I64Const(UNDEFINED_BITS), LocalSet(sent), End);
     }
     // SM(sent, gen, …, env = gen.env, argc = 2).
     wasm!(function; LocalGet(sent), LocalGet(generator));
-    for _ in 2..frame.k {
+    for _ in 2..ARG_SLOTS {
         wasm!(function; I64Const(UNDEFINED_BITS));
     }
     wasm!(function; LocalGet(generator), I32WrapI64, I64Load(m64(u64::from(abi::GEN_ENV_OFFSET))));
@@ -748,7 +731,7 @@ pub(super) fn emit_async_step(
             // `if await`, `loop`).
             take_exception(function, sent);
             wasm!(function;
-                I64Const(step_mode(abi::GEN_RESUME_MODE_THROW)), LocalSet(frame.k),
+                I64Const(step_mode(abi::GEN_RESUME_MODE_THROW)), LocalSet(frame.env()),
                 Br(2),
             );
         },
@@ -769,12 +752,8 @@ pub(super) fn emit_async_reaction(
     strings: &StrOffsets,
     helpers: Helpers<'_>,
 ) {
-    if frame.k < 2 {
-        wasm!(function; I64Const(UNDEFINED_BITS));
-        return;
-    }
     let (generator, value) = (frame.i64(0), frame.i64(1));
-    wasm!(function; LocalGet(frame.k), LocalSet(generator));
+    wasm!(function; LocalGet(frame.env()), LocalSet(generator));
     frame.arg(function, 0);
     wasm!(function; LocalSet(value));
     match reaction {
@@ -786,7 +765,6 @@ pub(super) fn emit_async_reaction(
             };
             call_internal(
                 function,
-                frame,
                 Builtin::AsyncGeneratorStep,
                 generator,
                 Some(value),
@@ -811,7 +789,6 @@ pub(super) fn emit_async_reaction(
     }
     call_internal(
         function,
-        frame,
         Builtin::AsyncGeneratorDrain,
         generator,
         None,

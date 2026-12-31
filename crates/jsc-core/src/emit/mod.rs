@@ -35,7 +35,7 @@ use builder::{FnBuilder, LocalClass, Sink, TempClass};
 use gc::emit_alloc_const;
 use roots::LeafSet;
 
-use crate::abi;
+use crate::abi::{self, ARG_SLOTS};
 use crate::ir::{
     ArrayHofOp, BinOp, BuiltinCtor, CalleeError, ConvertOp, DateOp, DisposeLookup, ElementKind,
     EntryKind, ErrorKind, FnKind, GlobalIntrinsic, GlobalRef, InstanceOfKind, IrCase, IrFunction,
@@ -52,6 +52,12 @@ const MEMORY_EXPORT_NAME: &str = abi::MEMORY_EXPORT_NAME;
 /// defined function, funcref-table element and function export index is
 /// shifted up by this count.
 const IMPORT_FUNC_COUNT: u32 = 4;
+
+/// The local of a uniform-ABI function's `env` parameter.
+const ENV_LOCAL: u32 = ARG_SLOTS;
+
+/// The local of a uniform-ABI function's `argc` parameter.
+const ARGC_LOCAL: u32 = ENV_LOCAL + 1;
 
 /// The function index of the WASI `fd_write` import.
 const FD_WRITE_IMPORT: u32 = 0;
@@ -1365,16 +1371,6 @@ struct Helpers<'a> {
     /// The wasm type index of the uniform function signature
     /// `(a0..a_{K-1}, env, argc) -> i64`, used as the `call_indirect` type.
     fn_type: u32,
-    /// The fixed positional-argument arity `K` of the uniform ABI: how many
-    /// argument slots every call site pushes (padding with `undefined` or
-    /// truncating extras).
-    max_args: u32,
-    /// Whether some user function gathers its arguments past the `K`
-    /// positional slots (a rest parameter or `arguments`, which snapshot
-    /// [`IrNode::SpreadArgsGlobal`]). When `false`, only a builtin callee can
-    /// observe more than `K` arguments, so a call passing more of them
-    /// publishes the spread argument array only for a builtin callee.
-    gathers_arguments: bool,
     /// Whether the program builds any accessor ([`IrNode::MakeAccessor`]),
     /// can create a proxy, or can read a `BigInt` typed-array element (which
     /// may run out of memory). When `false`, `__get` / `__set` omit the getter/setter invocation and

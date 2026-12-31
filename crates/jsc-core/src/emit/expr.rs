@@ -90,7 +90,7 @@ fn emit_node_inner(
             function.instruction(&Instruction::LocalTee(*local));
         }
         IrNode::Call { func, args } => {
-            if let Some(spread) = spilled_args(args, helpers) {
+            if let Some(spread) = spilled_args(args) {
                 let target = SpreadCallee::Direct(*func);
                 emit_call_spread(&target, &spread, function, scratch, strings, helpers);
                 return;
@@ -119,7 +119,7 @@ fn emit_node_inner(
             // leak its receiver into this callee.
             emit_reset_this(function);
             function.instruction(&Instruction::I64Const(UNDEFINED_BITS));
-            emit_argc(call_argc(args.len(), helpers), function);
+            emit_argc(args.len(), function);
             // `func` is codegen's index (main = 0, user functions 1..=n); the WASI
             // imports shift every defined function up by IMPORT_FUNC_COUNT.
             function.release_temps(mark);
@@ -229,7 +229,7 @@ fn emit_node_inner(
         IrNode::CellSet { cell, value } => {
             emit_cell_set(cell, value, function, scratch, strings, helpers);
         }
-        IrNode::EnvLoad(slot) => emit_env_load(*slot, function, helpers),
+        IrNode::EnvLoad(slot) => emit_env_load(*slot, function),
         IrNode::EnvStore { slot, value } => {
             emit_env_store(*slot, value, function, scratch, strings, helpers);
         }
@@ -882,20 +882,16 @@ fn emit_node_inner(
 }
 
 /// The argument array of an IR call passing more arguments than the `K`
-/// positional slots, or `None` when they fit. A source call never does (the
-/// arity scan widens `K` to the widest call); an IR fragment built by a
-/// builtin can, and its call is then emitted as the equivalent spread call,
-/// which passes every argument and the real `argc` instead of dropping the
-/// surplus. The decision is compile-time only: a call that fits emits as
-/// before.
-fn spilled_args(args: &[IrNode], helpers: Helpers<'_>) -> Option<IrNode> {
-    (args.len() > helpers.max_args as usize)
+/// positional slots, or `None` when they fit: the call is then emitted as the
+/// equivalent spread call.
+fn spilled_args(args: &[IrNode]) -> Option<IrNode> {
+    (args.len() > ARG_SLOTS as usize)
         .then(|| IrNode::ArraySpread(args.iter().cloned().map(SpreadElem::Item).collect()))
 }
 
 /// Push the `K` positional argument jsvals of a uniform-ABI call frame onto the
 /// stack (env-last ABI): every argument, then `undefined` padding up to
-/// `helpers.max_args` slots. Callers route a call with more than `K` arguments
+/// [`ARG_SLOTS`]. Callers route a call with more than `K` arguments
 /// to its spread form first ([`spilled_args`]), so nothing is dropped. The
 /// trailing `env` slot is pushed by the caller *after* these (a direct call
 /// pushes `undefined`; an indirect call pushes the callee's own environment),
@@ -907,7 +903,7 @@ pub(super) fn emit_call_args(
     strings: &StrOffsets,
     helpers: Helpers<'_>,
 ) {
-    let k = helpers.max_args as usize;
+    let k = ARG_SLOTS as usize;
     for arg in args {
         emit_node(arg, function, scratch, strings, helpers);
         function.root_node(arg);
@@ -956,7 +952,7 @@ pub(super) fn emit_method_call_user(
     else {
         unreachable!("emit_method_call_user is only called with a MethodCallUser node")
     };
-    if let Some(spread) = spilled_args(args, helpers) {
+    if let Some(spread) = spilled_args(args) {
         // `obj[key](...args)`: the receiver into `obj_local`, the member read
         // from it, then the spread call binding `this` = the receiver.
         let callee = IrNode::Seq(vec![
@@ -1065,7 +1061,7 @@ fn emit_bound_call(
         memory_index: 0,
     }));
     // Argument count (env-last ABI: after env, before the funcref index).
-    emit_argc(call_argc(argc, helpers), function);
+    emit_argc(argc, function);
     // Funcref-table index (at FUNC_INDEX_OFFSET), on top for call_indirect.
     function.instruction(&Instruction::LocalGet(base));
     function.instruction(&Instruction::I32Load(MemArg {
@@ -1106,7 +1102,7 @@ pub(super) fn emit_this_call(
         unreachable!("emit_this_call is only called with a ThisCall node")
     };
     let this_local = *this_local;
-    if let Some(spread) = spilled_args(args, helpers) {
+    if let Some(spread) = spilled_args(args) {
         // Bind `this` = the enclosing instance, as a method call on it would.
         let target = SpreadCallee::Method {
             callee: callee.clone(),
@@ -1155,7 +1151,7 @@ pub(super) fn emit_this_call(
         memory_index: 0,
     }));
     // Argument count (env-last ABI: after env, before the funcref index).
-    emit_argc(call_argc(args.len(), helpers), function);
+    emit_argc(args.len(), function);
     // Funcref-table index (at FUNC_INDEX_OFFSET), on top for call_indirect.
     function.instruction(&Instruction::LocalGet(base));
     function.instruction(&Instruction::I32Load(MemArg {
@@ -1609,7 +1605,7 @@ pub(super) fn emit_proto_guard<S: Sink>(
     function.instruction(&Instruction::LocalGet(local));
     function.instruction(&Instruction::GlobalSet(THIS_GLOBAL));
     function.instruction(&Instruction::I64Const(env));
-    emit_argc(call_argc(args.len(), helpers), function);
+    emit_argc(args.len(), function);
     match string {
         Some(builtin) if !inline_string => {
             let slot = |b: Builtin| Instruction::I32Const(helpers.builtin_slot(b).cast_signed());
@@ -1840,7 +1836,7 @@ pub(super) fn emit_construct<S: Sink>(
         unreachable!("emit_construct is only called with a Construct node")
     };
     if spread.is_none()
-        && let Some(spread) = spilled_args(args, helpers)
+        && let Some(spread) = spilled_args(args)
     {
         let node = IrNode::Construct {
             callee: callee.clone(),
@@ -1872,7 +1868,7 @@ pub(super) fn emit_construct<S: Sink>(
     match spread {
         Some(spread) => {
             emit_spread_args_setup(spread, base, len, function, scratch, strings, helpers);
-            emit_spread_arg_slots(base, len, function, helpers);
+            emit_spread_arg_slots(base, len, function);
         }
         None => emit_call_args(args, function, scratch, strings, helpers),
     }
@@ -1946,7 +1942,7 @@ pub(super) fn emit_construct<S: Sink>(
         emit_publish_spread_args(base, function);
         emit_spread_construct_argc(len, function);
     } else {
-        emit_construct_argc(call_argc(args.len(), helpers), function);
+        emit_construct_argc(args.len(), function);
     }
     function.instruction(&Instruction::LocalGet(f));
     function.instruction(&Instruction::I32WrapI64);
@@ -2280,13 +2276,6 @@ fn emit_spread_construct_argc(len: u32, function: &mut impl Sink) {
     function.instruction(&Instruction::I64ReinterpretF64);
 }
 
-/// The `argc` a plain (non-spread) call with `count` source arguments passes:
-/// clamped to the `K` slots it fills, so a count above `K` only ever comes
-/// from a spread call, which publishes its overflow in `$__spread_args`.
-pub(super) fn call_argc(count: usize, helpers: Helpers<'_>) -> usize {
-    count.min(helpers.max_args as usize)
-}
-
 /// Push the trailing `argc` argument of a uniform-ABI call frame: the
 /// actual source argument `count` as a NUMBER jsval (its `f64` bit pattern),
 /// letting a callee's rest parameter collect exactly the real arguments. Pushed
@@ -2546,11 +2535,10 @@ pub(super) fn emit_cell_load(function: &mut impl Sink) {
 }
 
 /// Emit `IrNode::EnvLoad`: load the boxed-cell pointer at env slot `slot`. The
-/// environment jsval is the closure's last wasm parameter (local
-/// `helpers.max_args` under the env-last ABI); its cell pointers begin at
+/// environment jsval is the parameter after the argument slots; its cell pointers begin at
 /// `+HEADER_SIZE+4`.
-pub(super) fn emit_env_load(slot: u32, function: &mut impl Sink, helpers: Helpers<'_>) {
-    function.instruction(&Instruction::LocalGet(helpers.max_args));
+pub(super) fn emit_env_load(slot: u32, function: &mut impl Sink) {
+    function.instruction(&Instruction::LocalGet(ENV_LOCAL));
     function.instruction(&Instruction::I32WrapI64);
     function.instruction(&Instruction::I64Load(MemArg {
         offset: HEADER_SIZE as u64 + 4 + 8 * u64::from(slot),
@@ -2573,7 +2561,7 @@ fn emit_env_store(
     let tmp = scratch + 5;
     emit_node(value, function, scratch, strings, helpers);
     function.instruction(&Instruction::LocalSet(tmp));
-    function.instruction(&Instruction::LocalGet(helpers.max_args));
+    function.instruction(&Instruction::LocalGet(ENV_LOCAL));
     function.instruction(&Instruction::I32WrapI64);
     function.instruction(&Instruction::LocalGet(tmp));
     function.instruction(&Instruction::I64Store(MemArg {
@@ -2666,23 +2654,17 @@ pub(super) fn emit_promise_ctor(
     function.instruction(&Instruction::LocalSet(p_local));
 
     // Push the K padded positional args: resolve (a0), reject (a1), then undefined
-    // padding. Under `K < 2` the settlers overflow the slots instead: they ride
-    // in the spread argument array published after the executor is evaluated
-    // (as a builtin call does), so a callee reading argument 1 past `K` (the
-    // `GetCapabilitiesExecutor`, `arguments`) still sees `reject`.
+    // padding.
     // The settlers wait on the operand stack across the second settler's
     // allocation and the executor's evaluation: root each as a temp until the
     // call (the callee roots its own parameters).
-    let k = helpers.max_args as usize;
     let mark = function.temp_mark();
-    if k >= 2 {
-        for slot in [helpers.settle_resolve_slot, helpers.settle_reject_slot] {
-            emit_settler_value(slot, p_local, function, scratch, helpers);
-            function.root_temp(TempClass::Jsval);
-        }
-        for _ in 2..k {
-            function.instruction(&Instruction::I64Const(UNDEFINED_BITS));
-        }
+    for slot in [helpers.settle_resolve_slot, helpers.settle_reject_slot] {
+        emit_settler_value(slot, p_local, function, scratch, helpers);
+        function.root_temp(TempClass::Jsval);
+    }
+    for _ in 2..ARG_SLOTS {
+        function.instruction(&Instruction::I64Const(UNDEFINED_BITS));
     }
 
     // Evaluate the executor once, stash its block base, and call it env-last. A
@@ -2702,30 +2684,6 @@ pub(super) fn emit_promise_ctor(
     }
     function.instruction(&Instruction::I32WrapI64);
     function.instruction(&Instruction::LocalSet(exec_base));
-    if k < 2 {
-        let spread = scratch + 4;
-        function.instruction(&Instruction::I32Const(2));
-        function.instruction(&Instruction::Call(helpers.new_array()));
-        function.instruction(&Instruction::I64ExtendI32U);
-        function.instruction(&Instruction::I64Const(HEAP_BITS));
-        function.instruction(&Instruction::I64Or);
-        function.instruction(&Instruction::LocalSet(spread));
-        for (i, slot) in (0u64..).zip([helpers.settle_resolve_slot, helpers.settle_reject_slot]) {
-            function.instruction(&Instruction::LocalGet(spread));
-            function.instruction(&Instruction::I32WrapI64);
-            emit_array_elems(function);
-            emit_settler_value(slot, p_local, function, scratch, helpers);
-            function.instruction(&Instruction::I64Store(elem_slot(i)));
-        }
-        function.instruction(&Instruction::LocalGet(spread));
-        function.instruction(&Instruction::GlobalSet(SPREAD_ARGS_GLOBAL));
-        if k == 1 {
-            function.instruction(&Instruction::LocalGet(spread));
-            function.instruction(&Instruction::I32WrapI64);
-            emit_array_elems(function);
-            function.instruction(&Instruction::I64Load(elem_slot(0)));
-        }
-    }
     emit_reset_this(function);
     function.instruction(&Instruction::LocalGet(exec_base));
     function.instruction(&Instruction::I64Load(MemArg {
@@ -2859,7 +2817,7 @@ pub(super) fn emit_call_indirect(
     strings: &StrOffsets,
     helpers: Helpers<'_>,
 ) {
-    if let Some(spread) = spilled_args(args, helpers) {
+    if let Some(spread) = spilled_args(args) {
         let target = SpreadCallee::Indirect(Box::new(callee.clone()), not_callable.clone());
         emit_call_spread(&target, &spread, function, scratch, strings, helpers);
         return;
@@ -2897,7 +2855,7 @@ pub(super) fn emit_call_indirect(
         memory_index: 0,
     }));
     // Argument count (env-last ABI: after env, before the funcref index).
-    emit_argc(call_argc(args.len(), helpers), function);
+    emit_argc(args.len(), function);
     // Funcref-table index (at FUNC_INDEX_OFFSET), on top for call_indirect.
     function.instruction(&Instruction::LocalGet(base));
     function.instruction(&Instruction::I32Load(MemArg {
@@ -3167,7 +3125,7 @@ pub(super) fn emit_call_spread(
     match target {
         SpreadCallee::Direct(func) => {
             emit_spread_args_setup(args, base, len, function, scratch, strings, helpers);
-            emit_spread_arg_slots(base, len, function, helpers);
+            emit_spread_arg_slots(base, len, function);
             // A plain (non-method) call binds `this = undefined`.
             emit_reset_this(function);
             // A top-level declaration never captures, so its env slot is `undefined`.
@@ -3198,7 +3156,7 @@ pub(super) fn emit_call_spread(
             }
             function.instruction(&Instruction::I32WrapI64);
             function.instruction(&Instruction::LocalSet(cb));
-            emit_spread_arg_slots(base, len, function, helpers);
+            emit_spread_arg_slots(base, len, function);
             // A plain indirect call binds `this = undefined`; a method call
             // binds the receiver.
             if let SpreadCallee::Method { this_local, .. } = target {
@@ -3256,13 +3214,8 @@ fn emit_spread_args_setup(
 /// `store + ELEMS_DATA_OFFSET + 8*i`, `store` the handle's element store) when
 /// `i < len`, else `undefined`. Any element beyond `K` stays in the array,
 /// which [`emit_publish_spread_args`] hands to the callee.
-pub(super) fn emit_spread_arg_slots(
-    base: u32,
-    len: u32,
-    function: &mut impl Sink,
-    helpers: Helpers<'_>,
-) {
-    for i in 0..helpers.max_args {
+pub(super) fn emit_spread_arg_slots(base: u32, len: u32, function: &mut impl Sink) {
+    for i in 0..ARG_SLOTS {
         // len > i ? array[i] : undefined.
         function.instruction(&Instruction::LocalGet(len));
         function.instruction(&Instruction::I32Const(i.cast_signed()));

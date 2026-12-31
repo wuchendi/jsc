@@ -178,7 +178,7 @@ fn emit_revocable(
 /// The revoke function: clear its proxy's target and handler (idempotent),
 /// return `undefined`.
 fn emit_revoke(function: &mut FnBuilder<'_>, frame: Frame) {
-    let env = frame.k;
+    let env = frame.env();
     emit_is_pointer(function, env);
     wasm!(function;
         If(BlockType::Empty),
@@ -214,7 +214,7 @@ fn emit_call(
     let (handler, trap) = (frame.y64(0), frame.y64(1));
     let (n, dst, i) = (frame.i32(0), frame.base(1), frame.i32(2));
     let (shift, c, tmp) = (frame.x32(0), frame.f64(0), frame.y64(2));
-    let env = frame.k;
+    let env = frame.env();
     wasm!(function;
         GlobalGet(THIS_GLOBAL), LocalSet(this),
         GlobalGet(NEW_TARGET_GLOBAL), LocalSet(nt),
@@ -226,7 +226,7 @@ fn emit_call(
     );
     return_if_pending(function);
     wasm!(function; I32Const(0), LocalSet(shift));
-    super::function::store_args(function, frame, dst, shift, 0, n, i, tmp);
+    super::function::store_args(function, dst, shift, 0, n, i, tmp);
     wasm!(function;
         LocalGet(dst), I64ExtendI32U, I64Const(HEAP_BITS), I64Or, LocalSet(args),
         LocalGet(env), I32WrapI64, I64Load(m64(abi::PROXY_TARGET_OFFSET)), LocalSet(target),

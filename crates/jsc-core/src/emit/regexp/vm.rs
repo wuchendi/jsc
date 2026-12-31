@@ -1429,7 +1429,8 @@ mod regexp_vm {
             unicode: strings_end,
         };
         let unwind = std::cell::RefCell::new(Unwind::default());
-        let (.., helpers, _) = build_type_and_function_sections(&program, &unwind, layout);
+        let (split, boxed) = crate::emit::direct::split(&program);
+        let (.., helpers, _) = build_type_and_function_sections(&split, boxed, &unwind, layout);
         let main = driver(
             helpers,
             address(pattern),

@@ -1754,8 +1754,9 @@ fn empty_program_helpers<R>(check: impl FnOnce(super::Helpers<'_>, &[u8]) -> R) 
         unicode: strings_end,
     };
     let unwind = std::cell::RefCell::new(super::Unwind::default());
+    let (split, boxed) = super::direct::split(&program);
     let (.., helpers, _) =
-        super::sections::build_type_and_function_sections(&program, &unwind, layout);
+        super::sections::build_type_and_function_sections(&split, boxed, &unwind, layout);
     check(helpers, &emit(&program))
 }
 
@@ -1891,8 +1892,9 @@ fn leaf_declarations_match_bodies() {
         unicode: strings_end,
     };
     let unwind = std::cell::RefCell::new(super::Unwind::default());
+    let (split, boxed) = super::direct::split(&program);
     let (.., helpers, _) =
-        super::sections::build_type_and_function_sections(&program, &unwind, layout);
+        super::sections::build_type_and_function_sections(&split, boxed, &unwind, layout);
     let bytes = emit(&program);
     let mut calls: Vec<Vec<u32>> = Vec::new();
     for payload in Parser::new(0).parse_all(&bytes) {
@@ -1932,8 +1934,9 @@ fn unicode_and_libm_leaves() {
         unicode: strings_end,
     };
     let unwind = std::cell::RefCell::new(super::Unwind::default());
+    let (split, boxed) = super::direct::split(&program);
     let (.., helpers, _) =
-        super::sections::build_type_and_function_sections(&program, &unwind, layout);
+        super::sections::build_type_and_function_sections(&split, boxed, &unwind, layout);
     let leaves = super::roots::leaf_set(helpers);
     let lookups = super::unicode::helper_graph(helpers);
     let math = super::libm::helper_graph(helpers);
@@ -1960,8 +1963,9 @@ fn number_conversion_leaves() {
         unicode: strings_end,
     };
     let unwind = std::cell::RefCell::new(super::Unwind::default());
+    let (split, boxed) = super::direct::split(&program);
     let (.., helpers, _) =
-        super::sections::build_type_and_function_sections(&program, &unwind, layout);
+        super::sections::build_type_and_function_sections(&split, boxed, &unwind, layout);
     let leaves = super::roots::leaf_set(helpers);
     for helper in [
         helpers.umul128(),
@@ -2004,8 +2008,9 @@ fn gc_page_helpers_are_leaves() {
         unicode: strings_end,
     };
     let unwind = std::cell::RefCell::new(super::Unwind::default());
+    let (split, boxed) = super::direct::split(&program);
     let (.., helpers, _) =
-        super::sections::build_type_and_function_sections(&program, &unwind, layout);
+        super::sections::build_type_and_function_sections(&split, boxed, &unwind, layout);
     let leaves = super::roots::leaf_set(helpers);
     for helper in [
         helpers.gc_take_pages(),
@@ -2181,8 +2186,9 @@ fn shaken_stubs<R>(src: &str, check: impl FnOnce(bool, super::Helpers<'_>, &[boo
         unicode: strings_end,
     };
     let unwind = std::cell::RefCell::new(super::Unwind::default());
+    let (split, boxed) = super::direct::split(&program);
     let (.., helpers, _) =
-        super::sections::build_type_and_function_sections(&program, &unwind, layout);
+        super::sections::build_type_and_function_sections(&split, boxed, &unwind, layout);
     let bytes = super::emit(
         &program,
         CompileOptions {

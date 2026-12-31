@@ -312,7 +312,7 @@ pub(super) fn emit_to_locale_string(
     wasm!(function; I32Eqz, If(BlockType::Empty));
     throw_type_error(function, frame, TO_STRING_NOT_CALLABLE, strings, helpers);
     wasm!(function; End);
-    for _ in 0..frame.k {
+    for _ in 0..ARG_SLOTS {
         wasm!(function; I64Const(UNDEFINED_BITS));
     }
     wasm!(function; LocalGet(this), GlobalSet(THIS_GLOBAL));

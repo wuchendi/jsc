@@ -8,7 +8,7 @@ pub(super) fn user_builder(params: u32, locals: u32, leaves: &LeafSet) -> FnBuil
     use LocalClass::{Base, Jsval, Raw};
     let mut b = FnBuilder::new(leaves);
     for param in 0..params {
-        b.param(if param == abi::ARG_SLOTS + 1 {
+        b.param(if param == ARGC_LOCAL {
             Raw(ValType::I64)
         } else {
             Jsval

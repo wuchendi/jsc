@@ -781,15 +781,7 @@ pub(in crate::emit) fn emit_rx_exec_generic(
     );
     emit_is_function(&mut f, exec, helpers);
     wasm!(f; If(BlockType::Empty));
-    call_spilling(
-        &mut f,
-        helpers.max_args,
-        spread,
-        exec,
-        Some(r),
-        &[CallArg::Val(s)],
-        helpers,
-    );
+    call_spilling(&mut f, spread, exec, Some(r), &[CallArg::Val(s)], helpers);
     wasm!(f; LocalSet(result));
     bail_if_pending(&mut f);
     emit_is_object(&mut f, result);

@@ -9,43 +9,37 @@ use super::*;
 
 use super::date::date_fields_time;
 
-/// The fragment builder of one body: the `K` argument slots, `argc` and the
-/// i64 temps of a [`Frame`].
+/// The fragment builder of one body: the argument slots, `argc` and the i64
+/// temps of a [`Frame`].
 pub(super) struct Body {
-    /// The uniform ABI's positional arity `K`.
-    pub(super) k: u32,
     /// The rooted local holding a snapshot of `$__spread_args`, read instead
-    /// of the global past the `K` slots.
+    /// of the global past the slots.
     spread: Option<u32>,
 }
 
 impl Body {
-    /// The body under `K = k`, reading arguments past the slots from
-    /// `$__spread_args` itself.
-    pub(super) const fn new(k: u32) -> Self {
-        Self::with_spread(k, None)
+    /// The body reading arguments past the slots from `$__spread_args` itself.
+    pub(super) const fn new() -> Self {
+        Self::with_spread(None)
     }
 
-    /// The body under `K = k` reading arguments past the slots from the
-    /// snapshot in local `spread`, when given.
-    pub(super) const fn with_spread(k: u32, spread: Option<u32>) -> Self {
-        Self { k, spread }
+    /// The body reading arguments past the slots from the snapshot in local
+    /// `spread`, when given.
+    pub(super) const fn with_spread(spread: Option<u32>) -> Self {
+        Self { spread }
     }
 
-    /// The body under `K = k` of a constructor that reads arguments
-    /// `0..reads` after user code may run (`Get(new.target, "prototype")`),
-    /// with the assignment that must run first: when one is past the `K`
-    /// slots, `$__spread_args` captured into the rooted `Frame::x64(1)`.
-    fn snapshotted(k: u32, reads: u32) -> (Self, Option<IrNode>) {
-        if reads <= k {
-            return (Self::new(k), None);
-        }
-        let local = Frame::new(k).x64(1);
+    /// The body of a constructor that reads arguments past the slots after
+    /// user code may run (`Get(new.target, "prototype")`), with the
+    /// assignment that must run first: `$__spread_args` captured into the
+    /// rooted `Frame::x64(1)`.
+    fn snapshotted() -> (Self, Option<IrNode>) {
+        let local = Frame::new().x64(1);
         let capture = IrNode::Assign {
             local,
             value: Box::new(IrNode::SpreadArgsGlobal),
         };
-        (Self::with_spread(k, Some(local)), Some(capture))
+        (Self::with_spread(Some(local)), Some(capture))
     }
 
     /// The published spread argument array: the snapshot, else the global.
@@ -59,13 +53,13 @@ impl Body {
     /// read it before any user code runs: a nested spread call replaces that
     /// array.
     pub(super) fn arg(&self, i: u32) -> IrNode {
-        if i < self.k {
+        if i < ARG_SLOTS {
             return IrNode::Local(i);
         }
         ternary(
             IrNode::Binary {
                 op: BinOp::Gt,
-                lhs: Box::new(IrNode::ArgCount(self.k + 1)),
+                lhs: Box::new(IrNode::ArgCount(ARGC_LOCAL)),
                 rhs: Box::new(IrNode::Num(f64::from(i))),
             },
             IrNode::Index {
@@ -78,19 +72,19 @@ impl Body {
 
     /// Temp local `n` (`0..4`).
     pub(super) fn temp(&self, n: u32) -> u32 {
-        self.k + 2 + n
+        Frame::new().i64(n)
     }
 
     /// Whether this call is a `new` / `super(..)` (the construct marker).
     fn constructing(&self) -> IrNode {
-        IrNode::IsConstructCall(self.k + 1)
+        IrNode::IsConstructCall(ARGC_LOCAL)
     }
 
     /// Whether the decoded argument count is `n`.
     fn argc_is(&self, n: u32) -> IrNode {
         IrNode::Binary {
             op: BinOp::Eq,
-            lhs: Box::new(IrNode::ArgCount(self.k + 1)),
+            lhs: Box::new(IrNode::ArgCount(ARGC_LOCAL)),
             rhs: Box::new(IrNode::Num(f64::from(n))),
         }
     }
@@ -193,12 +187,12 @@ fn is_nullish(value: IrNode) -> IrNode {
 }
 
 /// The body of `ctor` over the `K = k` argument slots.
-pub(super) fn fragment(ctor: BuiltinCtor, k: u32) -> IrNode {
-    let body = Body::new(k);
+pub(super) fn fragment(ctor: BuiltinCtor) -> IrNode {
+    let body = Body::new();
     match ctor {
         BuiltinCtor::Object => object(&body),
         BuiltinCtor::Function => throw_type_error("the Function constructor is not supported"),
-        BuiltinCtor::Array => array(k),
+        BuiltinCtor::Array => array(),
         BuiltinCtor::String => conversion(
             &body,
             ctor,
@@ -215,7 +209,7 @@ pub(super) fn fragment(ctor: BuiltinCtor, k: u32) -> IrNode {
         BuiltinCtor::Error(ErrorKind::SuppressedError) => suppressed_error(&body),
         // The message is read after `GetPrototypeFromConstructor`.
         BuiltinCtor::Error(kind) => {
-            let (body, capture) = Body::snapshotted(k, 1);
+            let (body, capture) = (Body::new(), None);
             let (proto, options) = (body.temp(1), body.temp(3));
             let error = IrNode::error_from_argument(
                 kind,
@@ -270,7 +264,7 @@ pub(super) fn fragment(ctor: BuiltinCtor, k: u32) -> IrNode {
         // argument array, read after the `new.target.prototype` lookup. A
         // non-callable executor throws before that lookup.
         BuiltinCtor::Promise => {
-            let (body, capture) = Body::snapshotted(k, 1);
+            let (body, capture) = (Body::new(), None);
             let callable = IrNode::Binary {
                 op: BinOp::Eq,
                 lhs: Box::new(IrNode::TypeOf(Box::new(body.arg(0)))),
@@ -288,7 +282,7 @@ pub(super) fn fragment(ctor: BuiltinCtor, k: u32) -> IrNode {
             let steps = IrNode::Seq(vec![check, body.with_proto(ctor, promise)]);
             body.requires_new(ctor, after(capture, steps))
         }
-        BuiltinCtor::Date => date(k),
+        BuiltinCtor::Date => date(),
         // Hand-written bodies (`symbol::emit_ctor`, `bigint::emit_ctor`).
         BuiltinCtor::Symbol | BuiltinCtor::BigInt => IrNode::Undefined,
         // Abstract: only a subclass `new.target` constructs (the allocated
@@ -318,7 +312,7 @@ pub(super) fn fragment(ctor: BuiltinCtor, k: u32) -> IrNode {
 fn aggregate_error(body: &Body) -> IrNode {
     let ctor = BuiltinCtor::Error(ErrorKind::AggregateError);
     let (obj, proto) = (body.temp(0), body.temp(1));
-    let frame = Frame::new(body.k);
+    let frame = Frame::new();
     let (errors, message, options) = (frame.y64(0), frame.y64(1), frame.y64(2));
     let capture = |local: u32, i: u32| IrNode::Assign {
         local,
@@ -360,7 +354,7 @@ fn aggregate_error(body: &Body) -> IrNode {
 fn suppressed_error(body: &Body) -> IrNode {
     let ctor = BuiltinCtor::Error(ErrorKind::SuppressedError);
     let proto = body.temp(1);
-    let frame = Frame::new(body.k);
+    let frame = Frame::new();
     let (error, suppressed, message, msg) =
         (frame.y64(0), frame.y64(1), frame.y64(2), frame.y64(3));
     let capture = |local: u32, i: u32| IrNode::Assign {
@@ -474,8 +468,8 @@ fn object(body: &Body) -> IrNode {
 /// through a spread call, whose published argument array is copied). Every
 /// argument is read after `GetPrototypeFromConstructor`, so the published
 /// array is captured first.
-fn array(k: u32) -> IrNode {
-    let (body, capture) = Body::snapshotted(k, k + 1);
+fn array() -> IrNode {
+    let (body, capture) = Body::snapshotted();
     let body = &body;
     let arr = body.temp(3);
     // The store's base is the assignment of the fresh array, so it carries
@@ -498,7 +492,7 @@ fn array(k: u32) -> IrNode {
     };
     let one = ternary(is_number, with_length, IrNode::Array(vec![body.arg(0)]));
     let spread = IrNode::ArraySpread(vec![SpreadElem::List(body.spread_args())]);
-    let elements = (0..=body.k).rev().fold(spread, |more, n| {
+    let elements = (0..=ARG_SLOTS).rev().fold(spread, |more, n| {
         ternary(
             body.argc_is(n),
             IrNode::Array((0..n).map(|i| body.arg(i)).collect()),
@@ -542,8 +536,8 @@ fn conversion(
 /// `Date()` is the current time as `Date.prototype.toString` renders it. The
 /// arguments (up to seven) are converted before `GetPrototypeFromConstructor`
 /// (snapshotted all the same: a conversion runs user code).
-fn date(k: u32) -> IrNode {
-    let (body, capture) = Body::snapshotted(k, 7);
+fn date() -> IrNode {
+    let (body, capture) = Body::snapshotted();
     let body = &body;
     let alloc = ternary(
         body.argc_is(0),

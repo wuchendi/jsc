@@ -168,8 +168,8 @@ pub(super) fn strings() -> impl Iterator<Item = &'static str> {
 
 /// The IR fragments the bodies emit with `K = k`, for the static-string
 /// scan.
-pub(super) fn fragments(k: u32) -> Vec<IrNode> {
-    let frame = Frame::new(k);
+pub(super) fn fragments() -> Vec<IrNode> {
+    let frame = Frame::new();
     vec![
         construct(frame.i64(0), &[frame.i64(1)], frame),
         construct(frame.i64(0), &[frame.i64(1), frame.i64(2)], frame),
@@ -608,7 +608,7 @@ fn emit_ctor(
         );
         wasm!(function; LocalSet(local));
     }
-    let requires_new = super::ctor::fragment(BuiltinCtor::Typed(kind), frame.k);
+    let requires_new = super::ctor::fragment(BuiltinCtor::Typed(kind));
     emit_drop(function, frame, &requires_new, strings, helpers);
     return_if_pending(function);
     let first = c.args[0];
@@ -924,20 +924,12 @@ fn from_object(function: &mut FnBuilder<'_>, c: Ctor, strings: &StrOffsets, help
 }
 
 /// `Construct(c, args)` for the constructor in i64 `c` and the jsvals in
-/// the i64 locals `args`; with fewer positional slots than arguments (`K <
-/// args.len()`) they all go in a spread argument array.
+/// the i64 locals `args`.
 fn construct(c: u32, args: &[u32], frame: Frame) -> IrNode {
-    let args: Vec<IrNode> = args.iter().map(|&a| IrNode::Local(a)).collect();
-    let (args, spread) = if (frame.k as usize) < args.len() {
-        let spread = IrNode::ArraySpread(args.into_iter().map(SpreadElem::Item).collect());
-        (Vec::new(), Some(Box::new(spread)))
-    } else {
-        (args, None)
-    };
     IrNode::Construct {
         callee: Box::new(IrNode::Local(c)),
-        args,
-        spread,
+        args: args.iter().map(|&a| IrNode::Local(a)).collect(),
+        spread: None,
         callee_local: frame.z64(2),
         this_local: frame.z64(3),
         reserve: 0,

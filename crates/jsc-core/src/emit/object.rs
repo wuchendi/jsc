@@ -1084,7 +1084,7 @@ pub(super) fn emit_date_new_node(
 pub(super) fn emit_date_parse_call(function: &mut impl Sink, string: u32, helpers: Helpers<'_>) {
     function.instruction(&Instruction::LocalGet(string));
     function.instruction(&Instruction::GlobalSet(THIS_GLOBAL));
-    for _ in 0..helpers.max_args {
+    for _ in 0..ARG_SLOTS {
         function.instruction(&Instruction::I64Const(UNDEFINED_BITS));
     }
     function.instruction(&Instruction::I64Const(0));
