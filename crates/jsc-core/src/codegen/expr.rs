@@ -7,15 +7,15 @@ use crate::error::CompileError;
 use crate::ir::KEY_SECOND;
 
 impl LowerCtx<'_> {
-    /// The `await` of the already lowered `arg` in the current body (see
-    /// `Expr::Await` in [`Self::lower_expr`]).
+    /// The `await` of the already lowered `arg` in the current body, a state
+    /// machine: it suspends, and the driver resumes the body with the settled
+    /// value. In an async generator the suspend is marked, so its driver awaits
+    /// the value instead of yielding it.
     pub(super) fn lower_await(&mut self, arg: IrNode) -> IrNode {
         if self.frame().machine == Some(Machine::AsyncGenerator) {
             generator::await_suspend(arg)
-        } else if self.async_body {
-            IrNode::Yield(Box::new(arg))
         } else {
-            IrNode::Await(Box::new(arg))
+            IrNode::Yield(Box::new(arg))
         }
     }
 
@@ -57,13 +57,6 @@ impl LowerCtx<'_> {
             Expr::Assign(assign) => self.lower_assign(assign),
             Expr::Update(update) => self.lower_update(update),
             Expr::Call(call) => self.lower_call(call),
-            // `await p`: at the top level, drive the microtask queue until
-            // `p` settles, then yield its value (or unwind its rejection). Inside
-            // an `async function` body, the body is compiled as a
-            // generator state machine, so `await e` becomes a `yield e` — the host
-            // async engine resumes the machine with the awaited settled value.
-            // In an async generator, an `await` suspend is marked so its driver
-            // awaits the value instead of yielding it.
             Expr::Await(await_expr) => {
                 let arg = self.lower_expr(&await_expr.arg)?;
                 Ok(self.lower_await(arg))

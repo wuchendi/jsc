@@ -25,6 +25,7 @@ pub(super) struct Cx<'a> {
     pub(super) helpers: Helpers<'a>,
     pub(super) leaves: &'a LeafSet,
     pub(super) options: CompileOptions,
+    pub(super) entry: EntryKind,
     pub(super) gc: gc::GcLayout,
 }
 
@@ -150,6 +151,7 @@ impl Group {
             helpers,
             leaves,
             options,
+            entry,
             gc,
         } = *cx;
         match self {
@@ -171,7 +173,7 @@ impl Group {
             Self::Conv => of(&CONV, cx, sink),
             Self::Render => {
                 let mut bodies = render::emit_helpers(strings, helpers, leaves);
-                bodies.push(emit_start(strings, helpers, options, leaves));
+                bodies.push(emit_start(strings, helpers, options, entry, leaves));
                 sink(bodies);
             }
             Self::Unicode => sink(unicode::emit_helpers(helpers, leaves)),

@@ -34,7 +34,8 @@ Both `compile` and `run` are async: the wasm-bindgen glue (wasm-pack
   { files: { '/a.js': 'export const a = 1' } })`. `options.module` forces a module
   (`true`) or a script (`false`).
 - `run(src, options?)` resolves to `{ stdout, stderr, exitCode, completion? }`.
-  `completion` is present only under `printCompletion` on a clean exit.
+  `completion` is present only under `printCompletion` on a clean exit; a
+  module with a top-level `await` completes with `undefined`.
 - An uncaught exception or unhandled rejection does not reject: it is the
   `Uncaught ...` line on `stderr` and `exitCode` 1. `run` rejects on a compile
   error or a guest trap.

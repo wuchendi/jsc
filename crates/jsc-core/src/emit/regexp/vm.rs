@@ -1403,6 +1403,7 @@ mod regexp_vm {
         gc_stress: u32,
     ) -> Outcome {
         let program = IrProgram {
+            entry: crate::ir::EntryKind::Script,
             locals: 0,
             stmts: [
                 pattern.clone(),

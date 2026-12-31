@@ -316,12 +316,6 @@ impl LowerCtx<'_> {
         // argc), so a `fresh` temp never aliases `sent` (local 0) or the env slot.
         self.frame().next = uniform_params;
 
-        // An async body lowers `await e` to a generator `yield e`;
-        // a plain `function*` keeps `await` a parse error, so the flag
-        // stays off. Restored before returning on the success path (a compile
-        // error aborts the whole function, so the leak on the error path is inert).
-        let prev_async = self.async_body;
-        self.async_body = machine.awaits();
         self.frame().machine = Some(machine);
 
         let mut body = Vec::new();
@@ -345,9 +339,9 @@ impl LowerCtx<'_> {
                 let node = self.lower_expr(expr)?;
                 body.push(IrStmt::Return(Some(node)));
             }
+            BodyKind::Module(unit) => self.lower_module_top(unit, &mut body)?,
         }
 
-        self.async_body = prev_async;
         Ok(body)
     }
 }
@@ -1000,8 +994,14 @@ impl CfgBuilder {
     /// suspend earlier in the statement has invalidated: raw locals do not
     /// survive a suspend, so a continuation may only read a local it set itself.
     fn track(&mut self, node: &IrNode) -> anyhow::Result<()> {
-        if let IrNode::Assign { local, .. } = node {
-            self.live.insert(*local);
+        match node {
+            IrNode::Assign { local, .. } | IrNode::DefineProps { local, .. } => {
+                self.live.insert(*local);
+            }
+            IrNode::ClassHeritage { parent, proto, .. } => {
+                self.live.extend([*parent, *proto]);
+            }
+            _ => {}
         }
         let read = match node {
             IrNode::Local(local)
@@ -1023,7 +1023,12 @@ impl CfgBuilder {
         result?;
         // A `super.m(..)` receiver snapshot is set by its callee (a child) and
         // read at the call itself, after the arguments.
-        if let IrNode::ThisCall { this_local, .. } = node {
+        if let IrNode::ThisCall { this_local, .. }
+        | IrNode::CallSpread {
+            target: SpreadCallee::Method { this_local, .. },
+            ..
+        } = node
+        {
             self.check_live(*this_local)?;
         }
         Ok(())
@@ -1395,6 +1400,7 @@ impl CfgBuilder {
     /// suspend is spilled to a frame cell. A lazily evaluated operand of
     /// `?:`/`&&`/`||`/`??` that contains a suspend becomes a CFG branch, so it
     /// only suspends when it runs.
+    #[allow(clippy::too_many_lines)]
     fn linearize(&mut self, node: IrNode) -> anyhow::Result<IrNode> {
         if !node_contains_yield(&node) {
             return Ok(node);
@@ -1466,6 +1472,15 @@ impl CfgBuilder {
             }
             // `o.#m(..)` with a suspend (DESIGN.md §7.6).
             node @ IrNode::ThisCall { .. } => self.linearize_this_call(node),
+            IrNode::CallSpread {
+                target:
+                    SpreadCallee::Method {
+                        callee,
+                        this_local,
+                        not_callable,
+                    },
+                args,
+            } => self.linearize_spread_method_call(*callee, *args, this_local, not_callable),
             IrNode::NamespaceGuard {
                 obj,
                 key,
@@ -1528,6 +1543,56 @@ impl CfgBuilder {
         let callee = self.spill(callee)?;
         let obj = self.spill(IrNode::Local(this_local))?;
         self.linearize_bound_call(obj, callee, args, this_local, not_callable)
+    }
+
+    /// Linearize a spread method call that contains a suspend: the receiver and
+    /// the method are spilled before the arguments run, and the receiver is
+    /// rebound after their suspends.
+    fn linearize_spread_method_call(
+        &mut self,
+        callee: IrNode,
+        args: IrNode,
+        this_local: u32,
+        not_callable: CalleeError,
+    ) -> anyhow::Result<IrNode> {
+        let (obj, callee) = match callee {
+            // The receiver store and the member read, whose key may suspend.
+            IrNode::Seq(mut nodes)
+                if nodes.len() == 2
+                    && matches!(&nodes[0], IrNode::Assign { local, .. } if *local == this_local) =>
+            {
+                let mut read = nodes.pop().unwrap_or(IrNode::Undefined);
+                let Some(IrNode::Assign { value, .. }) = nodes.pop() else {
+                    return Err(self.unsupported("unexpected call shape"));
+                };
+                let obj = self.linearize(*value)?;
+                let slot = self.fresh_slot();
+                self.push(IrStmt::Expr(slot_set(slot, obj)))?;
+                remap_node(&mut read, &HashMap::from([(this_local, slot)]));
+                (slot_get(slot), self.linearize(read)?)
+            }
+            callee => {
+                let callee = self.linearize(callee)?;
+                let callee = self.spill(callee)?;
+                (self.spill(IrNode::Local(this_local))?, callee)
+            }
+        };
+        let callee = self.spill(callee)?;
+        let args = self.linearize(args)?;
+        Ok(IrNode::CallSpread {
+            target: SpreadCallee::Method {
+                callee: Box::new(IrNode::Seq(vec![
+                    IrNode::Assign {
+                        local: this_local,
+                        value: Box::new(obj),
+                    },
+                    callee,
+                ])),
+                this_local,
+                not_callable,
+            },
+            args: Box::new(args),
+        })
     }
 
     /// Linearize a statement block in expression position (a destructuring
@@ -1701,9 +1766,9 @@ fn is_inline(stmt: &IrStmt) -> bool {
 /// two top-level statements around one that is not, gets a fresh frame cell (numbered from `next_slot`), and EVERY read and write of it in the
 /// whole body is rewritten to that cell, so the inline statements that
 /// initialize it write the cell too. Per-node scratch locals (`obj_local`, ...)
-/// are never `Decl`/`Assign` targets and stay raw, as does a `super.m(..)`
-/// receiver snapshot ([`IrNode::ThisCall`]'s `this_local`), assigned and
-/// consumed within the call's callee evaluation.
+/// are never `Decl`/`Assign` targets and stay raw, as does the receiver of an
+/// [`IrNode::ThisCall`] or a spread method call (`this_local`), assigned by the
+/// callee's evaluation and consumed by the call.
 fn promote_raw_locals(stmts: &[IrStmt], next_slot: &mut u32) -> Vec<IrStmt> {
     let mut written = HashSet::new();
     let mut crossing = HashSet::new();
@@ -1816,10 +1881,16 @@ fn collect_node_locals(
     });
 }
 
-/// Record every [`IrNode::ThisCall`] `this_local` in `stmt` (recursively).
+/// Record the `this_local` of every [`IrNode::ThisCall`] and spread method call
+/// in `stmt` (recursively).
 fn collect_this_call_locals(stmt: &IrStmt, pinned: &mut HashSet<u32>) {
     fn walk(node: &IrNode, pinned: &mut HashSet<u32>) {
-        if let IrNode::ThisCall { this_local, .. } = node {
+        if let IrNode::ThisCall { this_local, .. }
+        | IrNode::CallSpread {
+            target: SpreadCallee::Method { this_local, .. },
+            ..
+        } = node
+        {
             pinned.insert(*this_local);
         }
         node.any_child(|child| {

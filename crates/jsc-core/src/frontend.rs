@@ -10,9 +10,9 @@ use swc_common::{
 };
 use swc_ecma_ast::{
     ArrowExpr, AutoAccessor, AwaitExpr, ClassMethod, ClassProp, ForOfStmt, ForStmt, Function,
-    GetterProp, Ident, IdentName, MetaPropExpr, MetaPropKind, MethodProp, Module, ModuleDecl,
-    ModuleExportName, NamedExport, PrivateMethod, PrivateName, PrivateProp, SetterProp, Str,
-    TaggedTpl, Tpl, UsingDecl,
+    GetterProp, Ident, IdentName, MetaPropExpr, MetaPropKind, MethodProp, Module, ModuleExportName,
+    ModuleItem, NamedExport, PrivateMethod, PrivateName, PrivateProp, SetterProp, Str, TaggedTpl,
+    Tpl, UsingDecl,
 };
 use swc_ecma_parser::{
     EsSyntax, Parser, StringInput, Syntax, TsSyntax,
@@ -192,50 +192,66 @@ fn parse_detecting(syntax: Syntax, fm: &SourceFile) -> Result<Program, Error> {
     }
 }
 
-/// Whether `module` has an import / export declaration, `import.meta` or a
-/// top-level `await` (which a `Script` rejects under various messages).
+/// Whether `module` uses syntax only a module has: an import / export
+/// declaration, `import.meta` or a top-level `await`.
 fn uses_module_syntax(module: &Module) -> bool {
-    #[derive(Default)]
-    struct Scan {
-        found: bool,
-        /// Nesting depth of functions (`await` there is not top-level).
-        depth: u32,
+    let declares = |item: &ModuleItem| matches!(item, ModuleItem::ModuleDecl(_));
+    let scan = ModuleScan::of(module);
+    module.body.iter().any(declares) || scan.import_meta || scan.awaits
+}
+
+/// Whether `program` is a module with a top-level `await`, `for await` or
+/// `await using` (`[[HasTLA]]`).
+pub(crate) fn has_top_level_await(program: &Program) -> bool {
+    matches!(program, Program::Module(module) if ModuleScan::of(module).awaits)
+}
+
+/// The module-only syntax inside a module's items.
+#[derive(Default)]
+struct ModuleScan {
+    import_meta: bool,
+    /// A top-level `await`, `for await` or `await using`.
+    awaits: bool,
+    /// Nesting depth of functions (`await` there is not top-level).
+    depth: u32,
+}
+
+impl ModuleScan {
+    fn of(module: &Module) -> Self {
+        let mut scan = Self::default();
+        module.visit_with(&mut scan);
+        scan
     }
-    impl Scan {
-        fn nested<T: VisitWith<Self>>(&mut self, node: &T) {
-            self.depth += 1;
-            node.visit_children_with(self);
-            self.depth -= 1;
-        }
+
+    fn nested<T: VisitWith<Self>>(&mut self, node: &T) {
+        self.depth += 1;
+        node.visit_children_with(self);
+        self.depth -= 1;
     }
-    impl Visit for Scan {
-        fn visit_module_decl(&mut self, _: &ModuleDecl) {
-            self.found = true;
-        }
-        fn visit_meta_prop_expr(&mut self, node: &MetaPropExpr) {
-            self.found |= node.kind == MetaPropKind::ImportMeta;
-        }
-        fn visit_await_expr(&mut self, _: &AwaitExpr) {
-            self.found |= self.depth == 0;
-        }
-        fn visit_for_of_stmt(&mut self, node: &ForOfStmt) {
-            self.found |= node.is_await && self.depth == 0;
-            node.visit_children_with(self);
-        }
-        fn visit_using_decl(&mut self, node: &UsingDecl) {
-            self.found |= node.is_await && self.depth == 0;
-            node.visit_children_with(self);
-        }
-        fn visit_function(&mut self, node: &Function) {
-            self.nested(node);
-        }
-        fn visit_arrow_expr(&mut self, node: &ArrowExpr) {
-            self.nested(node);
-        }
+}
+
+impl Visit for ModuleScan {
+    fn visit_meta_prop_expr(&mut self, node: &MetaPropExpr) {
+        self.import_meta |= node.kind == MetaPropKind::ImportMeta;
     }
-    let mut scan = Scan::default();
-    module.visit_with(&mut scan);
-    scan.found
+    fn visit_await_expr(&mut self, node: &AwaitExpr) {
+        self.awaits |= self.depth == 0;
+        node.visit_children_with(self);
+    }
+    fn visit_for_of_stmt(&mut self, node: &ForOfStmt) {
+        self.awaits |= node.is_await && self.depth == 0;
+        node.visit_children_with(self);
+    }
+    fn visit_using_decl(&mut self, node: &UsingDecl) {
+        self.awaits |= node.is_await && self.depth == 0;
+        node.visit_children_with(self);
+    }
+    fn visit_function(&mut self, node: &Function) {
+        self.nested(node);
+    }
+    fn visit_arrow_expr(&mut self, node: &ArrowExpr) {
+        self.nested(node);
+    }
 }
 
 #[cfg(test)]

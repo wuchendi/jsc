@@ -778,15 +778,6 @@ fn emit_node_inner(
             emit_node(on_finally, function, scratch, strings, helpers);
             function.instruction(&Instruction::Call(helpers.promise_finally()));
         }
-        // Top-level `await v`: `PromiseResolve(%Promise%, v)`, mark it handled,
-        // drain the microtask queue, and yield the fulfillment value; a
-        // rejection (or a throw of `PromiseResolve`) is left in flight, so
-        // unwind if one is pending.
-        IrNode::Await(promise) => {
-            emit_node(promise, function, scratch, strings, helpers);
-            function.instruction(&Instruction::Call(helpers.promise_await()));
-            emit_propagate_if_pending(function, helpers);
-        }
         // `p.then(onF, onR)` / `p.catch(onR)`: register a reaction on `p` and
         // yield the derived promise.
         IrNode::PromiseThen {

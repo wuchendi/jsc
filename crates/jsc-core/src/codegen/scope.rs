@@ -42,7 +42,7 @@ impl<'a> LowerCtx<'a> {
             frames: vec![Frame::new()],
             shared,
             main_ctx: false,
-            async_body: false,
+            module_frame: None,
             current_super: None,
             class_fields: Vec::new(),
             private_scopes: Vec::new(),
@@ -240,10 +240,10 @@ impl<'a> LowerCtx<'a> {
     pub(super) fn declare(&mut self, name: &str, mutable: bool, id: u32) -> u32 {
         let idx = self.fresh();
         let env_backed = self.frame().env_backed;
-        // A module binding (declared in `main`'s outermost scope and referenced by
-        // a top-level function) lives in its module cell, not a local.
-        let module = if self.main_ctx && self.frames.len() == 1 && self.frames[0].scopes.len() == 1
-        {
+        // A module binding (declared in the outermost scope of `main` or a module
+        // body and referenced by a top-level function) lives in its module cell,
+        // not a local.
+        let module = if self.module_frame == Some(self.top()) && self.frame().scopes.len() == 1 {
             self.shared.module_slots.get(name).copied()
         } else {
             None
@@ -258,7 +258,7 @@ impl<'a> LowerCtx<'a> {
                 || self.shared.captured.contains(&id));
         // In an `env_backed` frame the cell lives at a fresh env slot (reached via
         // `EnvLoad`), not in a wasm local; the constructor pre-creates it.
-        let env_slot = if env_backed {
+        let env_slot = if env_backed && module.is_none() {
             let frame = self.frame();
             let slot = u32::try_from(frame.env.len()).unwrap_or(u32::MAX);
             frame.env.push(id);

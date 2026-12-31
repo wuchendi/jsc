@@ -176,26 +176,78 @@ pub(super) fn emit_main(
     finish_builder(function)
 }
 
-/// Emit `_start` (§2.4): run `main`, drain unless it threw, report an uncaught
-/// exception or the first unhandled rejection on fd 2 with `proc_exit(1)`, and
-/// otherwise print the completion value when asked.
+/// What `_start` writes on fd 2 when nothing can settle the promise of the
+/// entry module any more.
+pub(super) const UNSETTLED_AWAIT: &str = "Warning: unsettled top-level await\n";
+
+/// The exit code of a program whose entry module never settles.
+const UNSETTLED_EXIT_CODE: i32 = 13;
+
+/// Emit `_start` (§2.4): run `main`, drain unless a script threw, report an
+/// uncaught exception or the first unhandled rejection on fd 2 with
+/// `proc_exit(1)`, and otherwise print the completion value when asked. For
+/// an [`EntryKind::AsyncModule`] a rejection of the promise `main` returned is
+/// the uncaught exception.
+#[allow(clippy::too_many_lines)]
 pub(super) fn emit_start(
     strings: &StrOffsets,
     helpers: Helpers<'_>,
     options: CompileOptions,
+    entry: EntryKind,
     leaves: &LeafSet,
 ) -> Function {
     use Instruction as I;
     let mut f = FnBuilder::new(leaves);
-    let (value, unhandled) = (f.local(LocalClass::Jsval), f.local(LocalClass::Jsval));
+    let (value, error) = (f.local(LocalClass::Jsval), f.local(LocalClass::Jsval));
     let at = |text| I::I32Const(static_key(strings, text));
-    for op in [
+    let mem = |offset: u32, align| MemArg {
+        offset: u64::from(offset),
+        align,
+        memory_index: 0,
+    };
+    let state = I::I32Load(mem(abi::PROMISE_STATE_OFFSET, 2));
+    let settled = I::I64Load(mem(abi::PROMISE_VALUE_OFFSET, 3));
+    let mut ops = vec![
         I::Call(IMPORT_FUNC_COUNT),
         I::LocalSet(value),
         I::GlobalGet(EXC_PENDING_GLOBAL),
-        I::I32Eqz,
-        I::If(BlockType::Empty),
-        I::Call(helpers.drain()),
+    ];
+    if entry == EntryKind::Script {
+        ops.extend([I::I32Eqz, I::If(BlockType::Empty), I::Call(helpers.drain())]);
+    } else {
+        ops.extend([
+            I::If(BlockType::Empty),
+            I::GlobalGet(EXC_VALUE_GLOBAL),
+            I::LocalSet(error),
+            I::I32Const(0),
+            I::GlobalSet(EXC_PENDING_GLOBAL),
+            I::Call(helpers.drain()),
+            I::LocalGet(error),
+            I::GlobalSet(EXC_VALUE_GLOBAL),
+            I::I32Const(1),
+            I::GlobalSet(EXC_PENDING_GLOBAL),
+            I::Else,
+            I::Call(helpers.drain()),
+        ]);
+    }
+    if entry == EntryKind::AsyncModule {
+        ops.extend([
+            I::LocalGet(value),
+            I::I32WrapI64,
+            state.clone(),
+            I::I32Const(abi::PROMISE_REJECTED),
+            I::I32Eq,
+            I::If(BlockType::Empty),
+            I::LocalGet(value),
+            I::I32WrapI64,
+            settled.clone(),
+            I::GlobalSet(EXC_VALUE_GLOBAL),
+            I::I32Const(1),
+            I::GlobalSet(EXC_PENDING_GLOBAL),
+            I::End,
+        ]);
+    }
+    ops.extend([
         I::End,
         I::GlobalGet(EXC_PENDING_GLOBAL),
         I::If(BlockType::Empty),
@@ -208,37 +260,53 @@ pub(super) fn emit_start(
         I::Unreachable,
         I::End,
         I::Call(helpers.first_unhandled()),
-        I::LocalTee(unhandled),
+        I::LocalTee(error),
         I::I64Eqz,
         I::I32Eqz,
         I::If(BlockType::Empty),
         I::I32Const(2),
         at("Uncaught (in promise) "),
-        I::LocalGet(unhandled),
+        I::LocalGet(error),
         I::I32WrapI64,
-        I::I64Load(MemArg {
-            offset: PROMISE_VALUE_OFFSET,
-            align: 3,
-            memory_index: 0,
-        }),
+        settled.clone(),
         I::Call(helpers.report()),
         I::I32Const(1),
         I::Call(PROC_EXIT_IMPORT),
         I::Unreachable,
         I::End,
-    ] {
-        f.instruction(&op);
+    ]);
+    if entry == EntryKind::AsyncModule {
+        ops.extend([
+            I::LocalGet(value),
+            I::I32WrapI64,
+            state,
+            I::I32Const(abi::PROMISE_PENDING),
+            I::I32Eq,
+            I::If(BlockType::Empty),
+            I::I32Const(1),
+            I::Call(helpers.out_flush()),
+            at(UNSETTLED_AWAIT),
+            I::Call(helpers.out_str()),
+            I::I32Const(2),
+            I::Call(helpers.out_flush()),
+            I::I32Const(UNSETTLED_EXIT_CODE),
+            I::Call(PROC_EXIT_IMPORT),
+            I::Unreachable,
+            I::End,
+        ]);
     }
     if options.print_completion {
-        f.instruction(&I::I32Const(1));
-        f.instruction(&at(""));
-        f.instruction(&I::LocalGet(value));
-        f.instruction(&I::Call(helpers.report()));
+        ops.extend([I::I32Const(1), at(""), I::LocalGet(value)]);
+        if entry == EntryKind::AsyncModule {
+            ops.extend([I::I32WrapI64, settled]);
+        }
+        ops.push(I::Call(helpers.report()));
     }
     // A line left unfinished by a throwing `console.log` argument.
-    f.instruction(&I::I32Const(1));
-    f.instruction(&I::Call(helpers.out_flush()));
-    f.instruction(&I::End);
+    ops.extend([I::I32Const(1), I::Call(helpers.out_flush()), I::End]);
+    for op in &ops {
+        f.instruction(op);
+    }
     finish_builder(f)
 }
 

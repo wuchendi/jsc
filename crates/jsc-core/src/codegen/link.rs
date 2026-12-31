@@ -105,10 +105,10 @@ fn cycle_starts(modules: &[Module]) -> Vec<usize> {
         .iter()
         .map(|module| {
             let mut reached = HashSet::new();
-            let mut pending: Vec<usize> = module.requests.values().copied().collect();
+            let mut pending: Vec<usize> = module.requests.iter().map(|r| r.1).collect();
             while let Some(id) = pending.pop() {
                 if reached.insert(id) {
-                    pending.extend(modules[id].requests.values().copied());
+                    pending.extend(modules[id].requests.iter().map(|r| r.1));
                 }
             }
             reached
@@ -160,10 +160,7 @@ impl Entries {
         };
         let request = |src: &swc_ecma_ast::Str| {
             let specifier = src.value.to_string_lossy().into_owned();
-            (
-                module.requests.get(&specifier).copied().unwrap_or(0),
-                specifier,
-            )
+            (module.request(&specifier).unwrap_or(0), specifier)
         };
         let decls = || {
             program.body.iter().filter_map(|item| match item {

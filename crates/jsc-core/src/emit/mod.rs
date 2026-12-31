@@ -38,9 +38,9 @@ use roots::LeafSet;
 use crate::abi;
 use crate::ir::{
     ArrayHofOp, BinOp, BuiltinCtor, CalleeError, ConvertOp, DateOp, DisposeLookup, ElementKind,
-    ErrorKind, FnKind, GlobalIntrinsic, GlobalRef, InstanceOfKind, IrCase, IrFunction, IrNode,
-    IrProgram, IrStmt, IterRecord, JsStr, LogicalOp, MapOp, MathOp, MethodOp, ObjectBuiltinOp,
-    OpSetKind, PrivateError, PropKey, ProtoKind, SpreadCallee, SpreadElem,
+    EntryKind, ErrorKind, FnKind, GlobalIntrinsic, GlobalRef, InstanceOfKind, IrCase, IrFunction,
+    IrNode, IrProgram, IrStmt, IterRecord, JsStr, LogicalOp, MapOp, MathOp, MethodOp,
+    ObjectBuiltinOp, OpSetKind, PrivateError, PropKey, ProtoKind, SpreadCallee, SpreadElem,
 };
 
 /// The name under which the module's linear memory is exported (see
@@ -408,9 +408,6 @@ const TYPE_SET: i32 = abi::TYPE_SET as i32;
 const MAP_SIZE_OFFSET: u64 = abi::MAP_SIZE_OFFSET as u64;
 const MAP_ENTRIES_OFFSET: u64 = abi::MAP_ENTRIES_OFFSET as u64;
 const MAP_BLOCK_SIZE: i32 = abi::MAP_BLOCK_SIZE.cast_signed();
-
-/// The settled-value offset of a `Promise` block (see [`abi::TYPE_PROMISE`]).
-const PROMISE_VALUE_OFFSET: u64 = abi::PROMISE_VALUE_OFFSET as u64;
 
 /// Type byte, payload offset, and size of a `Date` block. Maps to `typeof`
 /// "object". See [`abi::TYPE_DATE`].
@@ -2253,6 +2250,7 @@ pub fn emit(program: &IrProgram, options: CompileOptions) -> Vec<u8> {
         helpers,
         leaves: &leaves,
         options,
+        entry: program.entry,
         gc: gc_layout,
     };
     registry::bodies(&cx, &mut |unit| {

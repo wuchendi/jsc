@@ -1,13 +1,19 @@
 # Phase 5d design: ECMAScript modules
 
-**Status: approved with the default of every question (§15); stages M0 and
-M1 are implemented (DESIGN §7.11).** M1 differs from this document in:
+**Status: approved with the default of every question (§15); stages M0, M1 and
+M2 are implemented (DESIGN §7.11).** The implementation differs from this
+document in:
 
-- **No guest evaluator** (§3.3, Q5): the order and the error behaviour of a
-  static graph without top-level `await` are known at compile time, so the
-  bodies are lowered into `main` in evaluation order (Q5 b). The evaluator, the
-  module body functions (§3.2) and the module table (§10.3) come with M2, which
-  needs them.
+- **An evaluator only with top-level `await`** (§3.3, Q5): the order and the
+  error behaviour of a static graph without it are known at compile time, so
+  the bodies are lowered into `main` in evaluation order (Q5 b), and only a
+  graph with a top-level `await` has module body functions (§3.2).
+- **The evaluator is JavaScript** (§3.3, §6.2): `codegen/evaluator.js`,
+  compiled into the program, instead of hand-written helpers over a module table
+  (§10.3). The async bodies are plain `async` functions, so neither
+  `__async_spawn` nor the builtins change.
+- **An unhandled rejection is reported before an unsettled entry** (§6.4 swaps
+  them): it is the likely cause.
 - **No `TYPE_NAMESPACE`** (§4.3): a namespace object is a `TYPE_PROXY` block of
   its own class, so every place that hands a proxy to its helpers handles
   namespaces without a second dispatch.

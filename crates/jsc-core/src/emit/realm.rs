@@ -6622,6 +6622,7 @@ mod tests {
     #[test]
     fn emitted_module_is_deterministic() {
         let program = crate::ir::IrProgram {
+            entry: crate::ir::EntryKind::Script,
             locals: 0,
             stmts: Vec::new(),
             functions: Vec::new(),

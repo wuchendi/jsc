@@ -110,7 +110,7 @@ const STATE_SHIFT: i32 = abi::REACTION_KIND_STATE_SHIFT;
 use ValType::{I32, I64};
 
 /// The `(params, results)` of the engine helpers, in function-index order.
-pub(super) const TYPES: [(&[ValType], &[ValType]); 15] = [
+pub(super) const TYPES: [(&[ValType], &[ValType]); 14] = [
     (&[I64], &[I32]),                  // __promise_new(proto) -> base
     (&[I32], &[]),                     // __promise_enqueue(rec)
     (&[I64, I64, I64, I64, I32], &[]), // __promise_react(p, on_f, on_r, result, kind)
@@ -122,7 +122,6 @@ pub(super) const TYPES: [(&[ValType], &[ValType]); 15] = [
     (&[I32], &[]),                     // __run_job(rec)
     (&[], &[]),                        // __drain()
     (&[], &[I64]),                     // __first_unhandled() -> promise or 0
-    (&[I64], &[I64]),                  // __promise_await(v) -> value
     (&[I64], &[I64]),                  // __promise_resolving(p) -> env
     (&[I64], &[I64]),                  // __async_spawn(gen) -> promise
     (&[I64, I64, I64], &[]),           // __async_drive(gen, result, sent)
@@ -180,24 +179,20 @@ impl Helpers<'_> {
     pub(super) fn first_unhandled(self) -> u32 {
         self.engine_base() + 10
     }
-    /// `__promise_await(v) -> i64`: top-level `await`.
-    pub(super) fn promise_await(self) -> u32 {
-        self.engine_base() + 11
-    }
     /// `__promise_resolving(p) -> i64`: the shared `env` of a fresh once-only
     /// resolving-function pair for the promise `p`.
     pub(super) fn promise_resolving(self) -> u32 {
-        self.engine_base() + 12
+        self.engine_base() + 11
     }
     /// `__async_spawn(gen) -> i64`: run an `async` function body (its
     /// generator handle) to its first `await` and return its result promise.
     pub(super) fn async_spawn(self) -> u32 {
-        self.engine_base() + 13
+        self.engine_base() + 12
     }
     /// `__async_drive(gen, result, sent)`: resume an `async` body until it
     /// awaits, returns or throws.
     fn async_drive(self) -> u32 {
-        self.engine_base() + 14
+        self.engine_base() + 13
     }
 }
 
@@ -224,7 +219,6 @@ pub(super) fn emit_helpers(
         emit_run_job(helpers, leaves),
         emit_drain(strings, helpers, leaves),
         emit_first_unhandled(leaves),
-        emit_await(helpers, leaves),
         emit_resolving(helpers, leaves),
         emit_async_spawn(helpers, leaves),
         emit_async_drive(helpers, leaves),
@@ -893,36 +887,6 @@ fn emit_first_unhandled(leaves: &LeafSet) -> Function {
         Else,
         LocalGet(best), I64ExtendI32U, I64Const(HEAP_BITS), I64Or,
         End,
-        End,
-    );
-    finish_builder(f)
-}
-
-/// `__promise_await(v) -> i64`: top-level `await v`. `PromiseResolve(%Promise%,
-/// v)` (a throw is left pending), mark the promise handled, drain the queue
-/// (so `await` yields even on a settled operand), then return the
-/// fulfillment value, or leave the rejection reason in flight
-/// (`$exc_pending`) for the caller to propagate. A promise still pending
-/// after the drain (nothing can settle it any more) yields `undefined`.
-fn emit_await(helpers: Helpers<'_>, leaves: &LeafSet) -> Function {
-    let mut f = helper_builder(leaves, &[ROOT_JS], &[ROOT_JS]);
-    let (v, p) = (0, 1);
-    wasm!(f;
-        LocalGet(v), Call(helpers.promise_resolve()), LocalSet(p),
-        GlobalGet(EXC_PENDING_GLOBAL), If(BlockType::Empty), I64Const(UNDEFINED_BITS), Return, End,
-        LocalGet(p), I32WrapI64, LocalGet(p), I32WrapI64, I32Load8U(m8(FLAGS)),
-        I32Const(HANDLED), I32Or, I32Store8(m8(FLAGS)),
-        Call(helpers.drain()),
-        LocalGet(p), I32WrapI64, I32Load(m32(STATE)), I32Const(FULFILLED), I32Eq,
-        If(BlockType::Empty),
-        LocalGet(p), I32WrapI64, I64Load(m64(VALUE)), Return,
-        End,
-        LocalGet(p), I32WrapI64, I32Load(m32(STATE)), I32Const(REJECTED), I32Eq,
-        If(BlockType::Empty),
-        LocalGet(p), I32WrapI64, I64Load(m64(VALUE)), GlobalSet(EXC_VALUE_GLOBAL),
-        I32Const(1), GlobalSet(EXC_PENDING_GLOBAL),
-        End,
-        I64Const(UNDEFINED_BITS),
         End,
     );
     finish_builder(f)

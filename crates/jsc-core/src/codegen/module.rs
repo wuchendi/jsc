@@ -14,6 +14,7 @@ use swc_ecma_ast::{
 use super::JsStr;
 use super::capture::{lexical_bindings, pat_names};
 use crate::error::CompileError;
+use crate::modules;
 
 /// The hidden binding of an anonymous default export, which no source code
 /// can name (design/modules.md §5).
@@ -95,14 +96,13 @@ fn default_expression(expr: &Expr, export: Span) -> Decl {
     }))
 }
 
-/// Reject the TypeScript-only import / export forms, and a request of a module
-/// that is not among the loaded ones `requests` (a program compiled without
-/// its graph).
-pub(super) fn reject_unsupported(
-    module: &Module,
-    requests: &HashMap<String, usize>,
-) -> anyhow::Result<()> {
-    for item in &module.body {
+/// Reject the TypeScript-only import / export forms in `module`, and a request
+/// of a module that is not loaded (a program compiled without its graph).
+pub(super) fn reject_unsupported(module: &modules::Module) -> anyhow::Result<()> {
+    let Program::Module(program) = &module.program else {
+        return Ok(());
+    };
+    for item in &program.body {
         let ModuleItem::ModuleDecl(decl) = item else {
             continue;
         };
@@ -115,7 +115,7 @@ pub(super) fn reject_unsupported(
         let what = match (decl, src) {
             (_, Some(src)) => {
                 let specifier = src.value.to_string_lossy();
-                if requests.contains_key(specifier.as_ref()) {
+                if module.request(&specifier).is_some() {
                     continue;
                 }
                 &format!("module '{specifier}' is not loaded")
