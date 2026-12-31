@@ -13,10 +13,12 @@ const EVALUATED = 3
 const UNSET = 0
 const DONE = -1
 
-function record(body, awaits) {
+// `namespace` is only given for a module that an `import()` can name.
+function record(body, awaits, namespace) {
   return {
     body,
     awaits,
+    namespace,
     requests: list(),
     status: LINKED,
     index: 0,
@@ -28,6 +30,10 @@ function record(body, awaits) {
     failed: false,
     error: undefined,
     below: null,
+    // [[TopLevelCapability]]
+    promise: null,
+    resolve: null,
+    reject: null,
   }
 }
 
@@ -100,7 +106,7 @@ async function execute(module) {
 function complete(module) {
   module.order = DONE
   module.status = EVALUATED
-  if (module === entry) settle()
+  if (module.promise !== null) module.resolve()
 }
 
 function fulfilled(module) {
@@ -152,9 +158,9 @@ function rejected(module, error) {
   if (module.status === EVALUATED) return
   fail(module, error)
   module.order = DONE
+  if (module.promise !== null) module.reject(error)
   for (let at = module.parents.first; at !== null; at = at.next)
     rejected(at.module, error)
-  if (module === entry) settle()
 }
 
 function fail(module, error) {
@@ -163,27 +169,29 @@ function fail(module, error) {
   module.status = EVALUATED
 }
 
-// Resolves the promise of `evaluate` once `entry` has settled.
-let settle = () => {}
+// The promise of the evaluation of `module`.
+function evaluate(module) {
+  if (module.root !== null) module = module.root
+  if (module.promise === null) {
+    module.promise = new Promise((resolve, reject) => {
+      module.resolve = resolve
+      module.reject = reject
+    })
+    start(module)
+  }
+  return module.promise
+}
 
-// The promise of the evaluation of `entry`.
-async function evaluate() {
+function start(module) {
   try {
-    inner(entry)
+    inner(module)
   } catch (error) {
     for (; stack !== null; stack = stack.below) {
       fail(stack, error)
       stack.root = stack
     }
-    throw error
+    module.reject(error)
+    return
   }
-  if (entry.status !== EVALUATED) {
-    await {
-      then(resolve) {
-        if (entry.status === EVALUATED) resolve()
-        else settle = resolve
-      },
-    }
-  }
-  if (entry.failed) throw entry.error
+  if (module.status === EVALUATED) module.resolve()
 }

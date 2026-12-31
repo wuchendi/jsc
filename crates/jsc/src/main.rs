@@ -285,17 +285,22 @@ fn compile(
     let path = cwd.join(&entry.label);
     let mut sources = Sources::default();
     let mut lower = || {
-        let scripts: Vec<Program> = preloads
+        let scripts = preloads
             .iter()
-            .map(|preload| preload.parse(&mut sources))
-            .collect::<Result<_, _>>()?;
+            .map(|preload| Ok((preload.parse(&mut sources)?, cwd.join(&preload.label))))
+            .collect::<anyhow::Result<_>>()?;
         let program = entry.parse(&mut sources)?;
         anyhow::ensure!(
             !(options.print_completion && program.is_module()),
             "--print needs a script: a module has no completion value"
         );
-        let graph = Graph::load(&mut sources, program, &path, &FsLoader { cwd: cwd.clone() })?;
-        jsc_core::codegen::lower_all(&scripts, &graph)
+        let graph = Graph::load(
+            &mut sources,
+            scripts,
+            (program, path.clone()),
+            &FsLoader { cwd: cwd.clone() },
+        )?;
+        jsc_core::codegen::lower_all(&graph)
     };
     let ir = lower();
     let ir = ir.map_err(|err| Failure::Compile(anyhow::Error::msg(sources.render(&err))))?;

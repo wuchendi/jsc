@@ -1263,12 +1263,12 @@ impl LowerCtx<'_> {
                 args,
             })
         } else if let Some(kind) = ErrorKind::from_name(name)
-            && self.shared.globals.sealed(name)
+            && self.sealed(name)
         {
             // `Error(m)` without `new` constructs too (DESIGN.md §7.7).
             Ok(self.lower_error_construct(kind, args))
         } else if let Some(op) = convert_builtin_op(name)
-            && self.shared.globals.sealed(name)
+            && self.sealed(name)
         {
             // A conversion built-in `String/Number/Boolean/parseInt/parseFloat`.
             // Reached only when the name is NOT a binding or a user
@@ -1527,7 +1527,7 @@ impl LowerCtx<'_> {
             })
         } else if let Some(op) = convert_builtin_op(name)
             && is_parse(op)
-            && self.shared.globals.sealed(name)
+            && self.sealed(name)
         {
             Ok(self.lower_spread_parse(op, args))
         } else {
@@ -2581,10 +2581,7 @@ impl LowerCtx<'_> {
     fn instanceof_kind(&mut self, right: &Expr) -> anyhow::Result<InstanceOfKind> {
         if let Expr::Ident(id) = right {
             let name = id.sym.as_ref();
-            if self.resolve(name).is_none()
-                && self.decl_func(name).is_none()
-                && self.shared.globals.sealed(name)
-            {
+            if self.resolve(name).is_none() && self.decl_func(name).is_none() && self.sealed(name) {
                 if let Some(kind) = ErrorKind::from_name(name) {
                     return Ok(InstanceOfKind::Proto(Box::new(IrNode::ErrorProto(kind))));
                 }
@@ -2607,7 +2604,7 @@ impl LowerCtx<'_> {
         if let Expr::Ident(callee) = new_expr.callee.as_ref()
             && self.resolve(callee.sym.as_ref()).is_none()
             && self.decl_func(callee.sym.as_ref()).is_none()
-            && self.shared.globals.sealed(callee.sym.as_ref())
+            && self.sealed(callee.sym.as_ref())
         {
             let name = callee.sym.as_ref();
             let args = new_expr.args.as_deref().unwrap_or(&[]);
@@ -3293,7 +3290,6 @@ fn simple_target(target: &SimpleAssignTarget, span: Span) -> anyhow::Result<Targ
 /// user-facing diagnostic message. Never renders the raw swc AST.
 fn unsupported_expr_msg(expr: &Expr) -> &'static str {
     match expr {
-        Expr::MetaProp(_) => "`import.meta` is not supported yet",
         Expr::This(_) => "`this` is not supported",
         _ => "this expression is not supported",
     }

@@ -1,14 +1,18 @@
-//! The static module graph of a program (design/modules.md §2.2, §3.1):
+//! The module graph of a program (design/modules.md §2.2, §3.1, §7.2):
 //! resolving specifiers, loading and parsing every module reachable from the
 //! entry, and ordering them for evaluation.
 //!
 //! The file system stays outside this crate, behind [`Loader`].
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
 
 use swc_common::{Span, Spanned};
-use swc_ecma_ast::{ImportPhase, ModuleDecl, ModuleItem, ObjectLit, Str};
+use swc_ecma_ast::{
+    CallExpr, Callee, Expr, ImportPhase, Lit, ModuleDecl, ModuleItem, ObjectLit, Str, TplElement,
+};
+use swc_ecma_visit::{Visit, VisitWith};
 
 use crate::error::CompileError;
 use crate::frontend::{Dialect, Goal, Program, Sources};
@@ -70,14 +74,53 @@ impl Loader for MapLoader {
     }
 }
 
+/// Why an `import()` rejects without evaluating a module.
+#[derive(Debug, Clone)]
+pub(crate) struct Rejection {
+    /// The name of the error's constructor.
+    pub(crate) kind: &'static str,
+    pub(crate) message: String,
+}
+
+impl Rejection {
+    /// The rejection for a module that `error` keeps from being linked.
+    pub(crate) fn syntax(error: &anyhow::Error) -> Self {
+        let message = error.to_string();
+        let message = message.strip_prefix("SyntaxError: ").unwrap_or(&message);
+        Self {
+            kind: "SyntaxError",
+            message: message.to_owned(),
+        }
+    }
+
+    /// The rejection for a module that is not found, as `error` tells.
+    fn missing(error: &anyhow::Error) -> Self {
+        Self {
+            kind: "TypeError",
+            message: error.to_string(),
+        }
+    }
+}
+
 /// One program of a [`Graph`].
 #[derive(Debug)]
 pub struct Module {
-    /// Its source.
+    /// Its source; an empty module when it could not be loaded.
     pub(crate) program: Program,
     /// The specifiers it requests, in source order, each with the index in the
     /// graph of the module it names.
     pub(crate) requests: Vec<(String, usize)>,
+    /// Whether it contains an `import()`.
+    pub(crate) imports: bool,
+    /// The specifiers its `import()`s may be called with, each with the index
+    /// of the module it names.
+    pub(crate) dynamic: Vec<(String, Result<usize, Rejection>)>,
+    /// Why it could not be loaded. Only an `import()` leads to such a module.
+    pub(crate) error: Option<Rejection>,
+    /// Its name in messages.
+    pub(crate) label: String,
+    /// Its `import.meta.url`.
+    pub(crate) url: String,
 }
 
 impl Module {
@@ -88,85 +131,113 @@ impl Module {
     }
 }
 
-/// A program and every module it loads, in evaluation order: the entry is the
-/// last one.
+/// A program and every module it loads: the scripts that run before it, then
+/// the modules it requests in evaluation order and the program itself, then
+/// the modules only an `import()` reaches.
 #[derive(Debug)]
 pub struct Graph {
     pub(crate) modules: Vec<Module>,
+    /// The number of scripts that run before the entry.
+    pub(crate) preloads: usize,
+    /// The index of the entry.
+    pub(crate) entry: usize,
 }
 
 impl Graph {
     /// The graph of `program` alone.
     pub fn single(program: Program) -> Self {
+        let scan = ImportCalls::of(&program);
         Self {
             modules: vec![Module {
                 program,
                 requests: Vec::new(),
+                imports: scan.found,
+                dynamic: Vec::new(),
+                error: None,
+                label: "/main.js".to_owned(),
+                url: "file:///main.js".to_owned(),
             }],
+            preloads: 0,
+            entry: 0,
         }
     }
 
-    /// Load every module `entry`, whose file is `path`, reaches through
-    /// import and re-export declarations. A script reaches none.
+    /// Load every module that `entry`, or one of the scripts `preloads` that
+    /// run before it, reaches. Each program comes with the path of its file.
+    /// A module only an `import()` reaches may fail to load: the `import()`
+    /// rejects then.
     ///
     /// # Errors
     ///
     /// A specifier that names no module, a module that cannot be read or
-    /// parsed, or an import form that is not supported.
+    /// parsed, or an import form that is not supported, among the modules
+    /// `entry` reaches through import and re-export declarations.
     pub fn load(
         sources: &mut Sources,
-        entry: Program,
-        path: &Path,
+        preloads: Vec<(Program, PathBuf)>,
+        entry: (Program, PathBuf),
         loader: &dyn Loader,
     ) -> anyhow::Result<Self> {
-        let path = loader.canonical(path);
-        // The entry need not be among the loader's files.
-        let is_file = |file: &Path| file == path || loader.is_file(file);
-        let mut records = vec![Record::new(entry, path.clone())?];
-        let mut ids = HashMap::from([(records[0].path.clone(), 0)]);
-        let mut next = 0;
-        while let Some(record) = records.get(next) {
-            let mut targets = Vec::with_capacity(record.specifiers.len());
-            let mut added = Vec::new();
-            for (specifier, span) in &record.specifiers {
-                let target =
-                    loader.canonical(&resolve(specifier, *span, &record.path, &is_file, loader)?);
-                let known = records.len() + added.len();
-                let id = *ids.entry(target.clone()).or_insert(known);
-                if id == known {
-                    added.push(read_module(sources, &target, *span, loader)?);
-                }
-                targets.push(id);
-            }
-            records.extend(added);
-            records[next].targets = targets;
+        let scripts = preloads.len();
+        let entry_path = loader.canonical(&entry.1);
+        let mut records = Vec::with_capacity(scripts + 1);
+        for (program, path) in preloads.into_iter().chain([entry]) {
+            records.push(Record::new(program, loader.canonical(&path))?);
+        }
+        let mut loading = Loading {
+            sources,
+            loader,
+            ids: HashMap::from([(entry_path.clone(), scripts)]),
+            entry: entry_path,
+            records,
+        };
+        let mut next = scripts;
+        while next < loading.records.len() {
+            loading.request(next)?;
             next += 1;
         }
-        Ok(Self::ordered(records))
+        let linked = next;
+        next = 0;
+        while next < loading.records.len() {
+            if next >= linked
+                && let Err(error) = loading.request(next)
+            {
+                let record = &mut loading.records[next];
+                record.fail(Rejection::syntax(&error));
+            }
+            loading.request_dynamic(next);
+            next += 1;
+        }
+        Ok(Self::ordered(loading.records, scripts, loader))
     }
 
-    /// `records`, whose first is the entry, in the order `Evaluate` runs them:
-    /// the depth-first post-order over the requests, a module already on the
-    /// path (a cycle) being skipped.
-    fn ordered(records: Vec<Record>) -> Self {
-        let mut position = vec![None; records.len()];
+    /// `records`, of which the one at `entry` follows the preload scripts, in
+    /// the order `Evaluate` runs them: the depth-first post-order over the
+    /// requests, a module already on the path (a cycle) being skipped.
+    fn ordered(records: Vec<Record>, entry: usize, loader: &dyn Loader) -> Self {
+        let mut position = vec![0; records.len()];
         let mut visited = vec![false; records.len()];
         let mut order = Vec::with_capacity(records.len());
-        // The modules on the path, each with its next request.
-        let mut path = vec![(0, 0)];
-        visited[0] = true;
-        while let Some((id, request)) = path.last_mut() {
-            let id = *id;
-            if let Some(&target) = records[id].targets.get(*request) {
-                *request += 1;
-                if !visited[target] {
-                    visited[target] = true;
-                    path.push((target, 0));
+        for root in 0..records.len() {
+            if visited[root] {
+                continue;
+            }
+            visited[root] = true;
+            // The modules on the path, each with its next request.
+            let mut path = vec![(root, 0)];
+            while let Some((id, request)) = path.last_mut() {
+                let id = *id;
+                if let Some(&target) = records[id].targets.get(*request) {
+                    *request += 1;
+                    if !visited[target] {
+                        visited[target] = true;
+                        path.push((target, 0));
+                    }
+                } else {
+                    position[id] = order.len();
+                    order.push(id);
+                    path.pop();
                 }
-            } else {
-                position[id] = Some(order.len());
-                order.push(id);
-                path.pop();
             }
         }
         let mut records: Vec<Option<Record>> = records.into_iter().map(Some).collect();
@@ -174,16 +245,117 @@ impl Graph {
             .into_iter()
             .filter_map(|id| records[id].take())
             .map(|record| Module {
-                program: record.program,
                 requests: record
                     .specifiers
                     .into_iter()
                     .zip(record.targets)
-                    .filter_map(|((specifier, _), target)| Some((specifier, position[target]?)))
+                    .map(|((specifier, _), target)| (specifier, position[target]))
                     .collect(),
+                imports: record.calls.found,
+                dynamic: record
+                    .dynamic
+                    .into_iter()
+                    .map(|(specifier, target)| (specifier, target.map(|id| position[id])))
+                    .collect(),
+                error: record.error,
+                label: loader.label(&record.path),
+                url: file_url(&record.path),
+                program: record.program,
             })
             .collect();
-        Self { modules }
+        Self {
+            modules,
+            preloads: entry,
+            entry: position[entry],
+        }
+    }
+}
+
+/// The state of [`Graph::load`].
+struct Loading<'a> {
+    sources: &'a mut Sources,
+    loader: &'a dyn Loader,
+    /// The path of the entry, which need not be among the loader's files.
+    entry: PathBuf,
+    records: Vec<Record>,
+    /// The index of the record of each module.
+    ids: HashMap<PathBuf, usize>,
+}
+
+impl Loading<'_> {
+    /// The path `specifier`, requested at `span` by the record `referrer`,
+    /// names.
+    fn resolve(&self, referrer: usize, specifier: &str, span: Span) -> anyhow::Result<PathBuf> {
+        let is_file = |file: &Path| file == self.entry || self.loader.is_file(file);
+        let referrer = &self.records[referrer].path;
+        let path = resolve(specifier, span, referrer, &is_file, self.loader)?;
+        Ok(self.loader.canonical(&path))
+    }
+
+    /// Load the modules the record `id` requests.
+    fn request(&mut self, id: usize) -> anyhow::Result<()> {
+        for (specifier, span) in self.records[id].specifiers.clone() {
+            let path = self.resolve(id, &specifier, span)?;
+            let target = if let Some(&known) = self.ids.get(&path) {
+                known
+            } else {
+                let record = read_module(self.sources, &path, span, self.loader)?;
+                self.add(path, record)
+            };
+            self.records[id].targets.push(target);
+        }
+        Ok(())
+    }
+
+    /// Load the modules the `import()`s of the record `id` may name.
+    fn request_dynamic(&mut self, id: usize) {
+        let calls = std::mem::take(&mut self.records[id].calls);
+        let candidates = calls.computed.then_some(&calls.strings);
+        let candidates = candidates.into_iter().flatten().map(|name| (name, false));
+        let requests = calls.literals.iter().map(|name| (name, true));
+        let mut dynamic: Vec<(String, Result<usize, Rejection>)> = Vec::new();
+        for ((specifier, span), literal) in requests.chain(candidates) {
+            if dynamic.iter().any(|(known, _)| known == specifier) {
+                continue;
+            }
+            let target = match self.resolve(id, specifier, *span) {
+                Ok(path) => Ok(self.load_dynamic(path, *span)),
+                Err(error) if literal => Err(Rejection::missing(&error)),
+                Err(_) => continue,
+            };
+            dynamic.push((specifier.clone(), target));
+        }
+        self.records[id].dynamic = dynamic;
+        self.records[id].calls = calls;
+    }
+
+    /// The index of the module at `path`, which an `import()` at `span` may
+    /// name.
+    fn load_dynamic(&mut self, path: PathBuf, span: Span) -> usize {
+        if let Some(&known) = self.ids.get(&path) {
+            return known;
+        }
+        let record = read_module(self.sources, &path, span, self.loader).unwrap_or_else(|error| {
+            let mut record = Record {
+                program: Program::Module(swc_ecma_ast::Module::default()),
+                path: path.clone(),
+                specifiers: Vec::new(),
+                targets: Vec::new(),
+                calls: ImportCalls::default(),
+                dynamic: Vec::new(),
+                error: None,
+            };
+            record.fail(Rejection::syntax(&error));
+            record
+        });
+        self.add(path, record)
+    }
+
+    fn add(&mut self, path: PathBuf, record: Record) -> usize {
+        let id = self.records.len();
+        self.ids.insert(path, id);
+        self.records.push(record);
+        id
     }
 }
 
@@ -195,17 +367,115 @@ struct Record {
     specifiers: Vec<(String, Span)>,
     /// The index of the record each of `specifiers` names.
     targets: Vec<usize>,
+    calls: ImportCalls,
+    /// See [`Module::dynamic`].
+    dynamic: Vec<(String, Result<usize, Rejection>)>,
+    /// See [`Module::error`].
+    error: Option<Rejection>,
 }
 
 impl Record {
     fn new(program: Program, path: PathBuf) -> anyhow::Result<Self> {
         Ok(Self {
             specifiers: requested(&program)?,
+            calls: ImportCalls::of(&program),
             program,
             path,
             targets: Vec::new(),
+            dynamic: Vec::new(),
+            error: None,
         })
     }
+
+    /// Turn it into a module that could not be loaded.
+    fn fail(&mut self, error: Rejection) {
+        self.program = Program::Module(swc_ecma_ast::Module::default());
+        self.specifiers.clear();
+        self.targets.clear();
+        self.calls = ImportCalls::default();
+        self.error = Some(error);
+    }
+}
+
+/// The `import()` calls of a program.
+#[derive(Default)]
+struct ImportCalls {
+    /// Whether there is one.
+    found: bool,
+    /// Their literal specifiers.
+    literals: Vec<(String, Span)>,
+    /// Whether one has a computed specifier.
+    computed: bool,
+    /// The string literals that look like a path, which a computed specifier
+    /// may evaluate to.
+    strings: Vec<(String, Span)>,
+}
+
+impl ImportCalls {
+    fn of(program: &Program) -> Self {
+        let mut calls = Self::default();
+        program.visit_with(&mut calls);
+        calls
+    }
+
+    fn string(&mut self, value: String, span: Span) {
+        if ["./", "../", "/"]
+            .iter()
+            .any(|head| value.starts_with(head))
+        {
+            self.strings.push((value, span));
+        }
+    }
+}
+
+impl Visit for ImportCalls {
+    fn visit_call_expr(&mut self, call: &CallExpr) {
+        if let Callee::Import(import) = &call.callee
+            && import.phase == ImportPhase::Evaluation
+            && let Some(specifier) = call.args.first()
+        {
+            self.found = true;
+            match literal(&specifier.expr) {
+                Some(specifier) => self.literals.push(specifier),
+                None => self.computed = true,
+            }
+        }
+        call.visit_children_with(self);
+    }
+    fn visit_str(&mut self, s: &Str) {
+        self.string(s.value.to_string_lossy().into_owned(), s.span);
+    }
+    fn visit_tpl_element(&mut self, part: &TplElement) {
+        if let Some(text) = &part.cooked {
+            self.string(text.to_string_lossy().into_owned(), part.span);
+        }
+    }
+}
+
+/// The value of `expr` when it is a string or template literal.
+fn literal(expr: &Expr) -> Option<(String, Span)> {
+    match expr {
+        Expr::Paren(paren) => literal(&paren.expr),
+        Expr::Lit(Lit::Str(s)) => Some((s.value.to_string_lossy().into_owned(), s.span)),
+        Expr::Tpl(template) if template.exprs.is_empty() => {
+            let text = template.quasis.first()?.cooked.as_ref()?;
+            Some((text.to_string_lossy().into_owned(), template.span))
+        }
+        _ => None,
+    }
+}
+
+/// The `file:` URL of the absolute `path`.
+fn file_url(path: &Path) -> String {
+    let mut url = String::from("file://");
+    for &byte in path.as_os_str().as_encoded_bytes() {
+        match byte {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' => url.push(char::from(byte)),
+            _ if b"/-_.~!$&'()*+,;=:@[]|".contains(&byte) => url.push(char::from(byte)),
+            _ => _ = write!(url, "%{byte:02X}"),
+        }
+    }
+    url
 }
 
 /// Read and parse the module at `path`, requested at `span`.
@@ -404,7 +674,8 @@ mod tests {
         let entry = sources
             .parse(path, src, dialect, Goal::Module)
             .expect("the entry should parse");
-        Graph::load(&mut sources, entry, Path::new(path), &loader).map_err(|e| e.to_string())
+        let entry = (entry, PathBuf::from(path));
+        Graph::load(&mut sources, Vec::new(), entry, &loader).map_err(|e| e.to_string())
     }
 
     #[test]
@@ -479,5 +750,41 @@ mod tests {
             let err = load(files).expect_err("should not load");
             assert!(err.contains(expected), "{files:?}: {err}");
         }
+    }
+
+    #[test]
+    fn dynamic_modules_follow_the_entry() {
+        let graph = load(&[
+            (
+                "/main.js",
+                "import './a.js'; import('./b.js'); import(`./no.js`)",
+            ),
+            ("/a.js", "const s = './c.js'; import(s + ''); './none.js'"),
+            ("/b.js", "import './a.js'; import './d.js'"),
+            ("/c.js", "let ="),
+            ("/d.js", "import './none.js'"),
+        ])
+        .expect("should load");
+        let labels: Vec<_> = graph.modules.iter().map(|m| m.label.as_str()).collect();
+        assert_eq!(labels, ["/a.js", "/main.js", "/d.js", "/b.js", "/c.js"]);
+        assert_eq!(graph.entry, 1);
+        let dynamic = |id: usize| -> Vec<_> {
+            let requests = graph.modules[id].dynamic.iter();
+            requests
+                .map(|(name, target)| (name.as_str(), target.as_ref().ok().copied()))
+                .collect()
+        };
+        assert_eq!(dynamic(0), [("./c.js", Some(4))]);
+        assert_eq!(dynamic(1), [("./b.js", Some(3)), ("./no.js", None)]);
+        let failed: Vec<_> = graph.modules.iter().map(|m| m.error.is_some()).collect();
+        assert_eq!(failed, [false, false, true, false, true]);
+    }
+
+    #[test]
+    fn urls_are_percent_encoded() {
+        assert_eq!(
+            file_url(Path::new("/a b/é%#?.js")),
+            "file:///a%20b/%C3%A9%25%23%3F.js"
+        );
     }
 }

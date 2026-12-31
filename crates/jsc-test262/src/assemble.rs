@@ -9,6 +9,7 @@
 //! after the directive (and the print prelude). [`Mode::Raw`] programs are
 //! the test source byte-for-byte. For a module test the program is the preload
 //! script: the same text without the test source, which runs from its own file.
+//! So it is for a script test with an `import()`, whose `source` is then empty.
 
 use crate::filter::Mode;
 

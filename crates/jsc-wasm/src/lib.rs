@@ -101,8 +101,8 @@ fn compile_inner(src: &str, input: Input, options: CompileOptions) -> Result<Vec
     let mut sources = Sources::default();
     let mut lower = || {
         let program = sources.parse(label, src, dialect, goal)?;
-        let graph = Graph::load(&mut sources, program, Path::new(path), &loader)?;
-        jsc_core::codegen::lower_all(&[], &graph)
+        let graph = Graph::load(&mut sources, Vec::new(), (program, path.into()), &loader)?;
+        jsc_core::codegen::lower_all(&graph)
     };
     let ir = lower();
     let ir = ir.map_err(|err| sources.render(&err))?;

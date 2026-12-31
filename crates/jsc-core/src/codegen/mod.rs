@@ -20,7 +20,7 @@ use swc_common::Spanned;
 
 use crate::error::CompileError;
 use crate::frontend::has_top_level_await;
-use crate::modules::Graph;
+use crate::modules::{Graph, Rejection};
 
 use swc_ecma_ast::{
     ArrayLit, ArrayPat, ArrowExpr, ArrowFunctionBody, AssignExpr, AssignOp, AssignTarget,
@@ -71,107 +71,96 @@ pub(super) fn prefixed_name(prefix: &str, name: &JsStr) -> JsStr {
 /// subset, references an undeclared variable, or uses an expression construct
 /// outside the supported numeric subset.
 pub fn lower(program: &Program) -> anyhow::Result<IrProgram> {
-    lower_all(&[], &Graph::single(program.clone()))
+    lower_all(&Graph::single(program.clone()))
 }
 
-/// [`lower`] the program of `entry`, run after the modules it imports and the
-/// scripts `preloads`, in order and in the same realm (design/modules.md
-/// §2.5): the scripts' top-level `var`s and functions are global-object
-/// properties, and later programs see their lexical bindings.
+/// [`lower`] the entry of `graph`, run after the modules it imports and the
+/// preload scripts, in order and in the same realm (design/modules.md §2.5):
+/// the scripts' top-level `var`s and functions are global-object properties,
+/// and later programs see their lexical bindings.
 ///
 /// # Errors
 ///
 /// As [`lower`], for the first failing program, or a link error.
-pub fn lower_all(preloads: &[Program], entry: &Graph) -> anyhow::Result<IrProgram> {
-    let modules = &entry.modules;
+pub fn lower_all(graph: &Graph) -> anyhow::Result<IrProgram> {
+    let modules = &graph.modules;
+    let mut errors: Vec<Option<Rejection>> = modules.iter().map(|m| m.error.clone()).collect();
+    let mut bodies: Vec<Vec<Stmt>> = modules
+        .iter()
+        .map(|module| module::statements(&module.program))
+        .collect();
+    for (id, (module, body)) in modules.iter().zip(&bodies).enumerate() {
+        let checked =
+            early::check(&module.program, body).and_then(|()| module::reject_unsupported(module));
+        match checked {
+            Err(error) if id > graph.entry => {
+                errors[id].get_or_insert(Rejection::syntax(&error));
+            }
+            checked => checked?,
+        }
+    }
+    let mut links = link::link(graph, &mut bodies, &mut errors)?;
+
     let awaits: Vec<bool> = modules
         .iter()
         .map(|module| has_top_level_await(&module.program))
         .collect();
-    // With a top-level `await` the module bodies are functions, and one more
-    // program runs them.
-    let (evaluator, evaluator_links) = if awaits.contains(&true) {
-        let (program, links) = evaluator::program(modules, &awaits)?;
-        (Some(program), Some(links))
+    // With a top-level `await` or an `import()` the module bodies are
+    // functions, and one more program runs them.
+    let evaluator = if awaits.contains(&true) || modules.iter().any(|module| module.imports) {
+        let (program, imports) = evaluator::program(graph, &awaits, &errors)?;
+        bodies.push(module::statements(&program));
+        links.push(imports);
+        Some(program)
     } else {
-        (None, None)
+        None
     };
+    for (id, module) in modules.iter().enumerate() {
+        let links = &mut links[id];
+        evaluator::replace_hidden_calls(&mut bodies[id], links, id, modules.len(), &module.url)?;
+    }
+
     let programs = || {
         let modules = modules.iter().map(|module| &module.program);
-        preloads.iter().chain(modules).chain(&evaluator)
+        modules.chain(&evaluator)
     };
-    let mut bodies: Vec<Vec<Stmt>> = programs().map(module::statements).collect();
-    for (program, body) in programs().zip(&bodies) {
-        early::check(program, body)?;
-    }
-    for module in modules {
-        module::reject_unsupported(module)?;
-    }
-    let mut links: Vec<Links> = Vec::new();
-    links.resize_with(preloads.len(), Links::default);
-    let entries = preloads.len()..preloads.len() + modules.len();
-    links.extend(link::link(modules, &mut bodies[entries.clone()])?);
-    links.extend(evaluator_links);
-
     let mut globals = GlobalFacts::scan(programs());
     let units: Vec<Unit<'_>> = programs()
         .zip(&bodies)
         .zip(&links)
         .enumerate()
-        .map(|(index, ((program, body), links))| {
-            let mut unit = Unit::new(
+        .map(|(id, ((program, body), links))| {
+            let form = if id == modules.len() {
+                BodyForm::Evaluator
+            } else if evaluator.is_none() || !program.is_module() || errors[id].is_some() {
+                BodyForm::Inline
+            } else if awaits[id] {
+                BodyForm::AsyncFunction
+            } else {
+                BodyForm::Function
+            };
+            // The modules an `import()` reaches run after the entry.
+            let preload =
+                !program.is_module() && (id < graph.preloads || graph.entry + 1 < modules.len());
+            Unit::new(
                 body,
                 links,
+                form,
                 program.is_module(),
-                index < preloads.len(),
+                preload,
                 &mut globals,
-            );
-            if evaluator.is_some() && entries.contains(&index) {
-                unit.form = if awaits[index - entries.start] {
-                    BodyForm::AsyncFunction
-                } else {
-                    BodyForm::Function
-                };
-            }
-            unit
+            )
         })
         .collect();
 
-    // The fixed positional-argument arity `K` of the uniform ABI: the
-    // widest source arity across *every* function — top-level declarations AND
-    // any nested arrow function, which lift to Table-registered functions
-    // sharing the same signature. Scanning the whole program up front fixes `K`
-    // before any body is lowered, so a single `call_indirect` type serves them
-    // all and no arrow's params can overflow the fixed argument slots.
-    // A generator's — and an `async` function's or arrow's — state machine is
-    // driven with two positional arguments (`sent`, the handle), so `K` must be at
-    // least 2 for the second slot to exist, regardless of the widest
-    // source arity.
-    let has_state_machine = evaluator.is_some() || programs().any(has_state_machine);
-    // A builtin reached through its function value reads its arguments from
-    // the same `K` slots, so `K` then also covers the widest call.
-    let max_arity = bodies
-        .iter()
-        .flatten()
-        .map(scan_stmt_arity)
-        .max()
-        .unwrap_or(0)
-        .max(if has_state_machine { 2 } else { 0 })
-        // The `%AsyncFromSyncIteratorPrototype%` builtin bodies a `for await`
-        // reaches need a positional slot, also for a top-level loop in `main`.
-        .max(usize::from(programs().any(has_for_await)))
-        .max(if globals.reaches_builtins() {
-            globals.call_arity()
-        } else {
-            0
-        });
-
-    let layout = Layout::new(&units, preloads.len())?;
+    let programs: Vec<&Program> = programs().collect();
+    let max_arity = max_arity(&programs, &bodies, &globals, evaluator.is_some());
+    let layout = Layout::new(&units)?;
     let mut ir = IrProgram {
-        entry: match (&evaluator, modules.last()) {
-            (Some(_), _) => EntryKind::AsyncModule,
-            (None, Some(module)) if module.program.is_module() => EntryKind::Module,
-            _ => EntryKind::Script,
+        entry: match (modules[graph.entry].program.is_module(), &evaluator) {
+            (true, Some(_)) => EntryKind::AsyncModule,
+            (true, None) => EntryKind::Module,
+            (false, _) => EntryKind::Script,
         },
         locals: 0,
         stmts: Vec::new(),
@@ -182,7 +171,7 @@ pub fn lower_all(preloads: &[Program], entry: &Graph) -> anyhow::Result<IrProgra
     let mut lifted = Vec::new();
     let mut earlier = HashMap::new();
     for (index, unit) in units.iter().enumerate() {
-        if index == preloads.len() {
+        if index == graph.preloads {
             layout.instantiate(&units, &mut ir);
         }
         let place = &layout.places[index];
@@ -199,6 +188,46 @@ pub fn lower_all(preloads: &[Program], entry: &Graph) -> anyhow::Result<IrProgra
     // The functions lifted out of every unit follow the declarations.
     ir.functions.append(&mut lifted);
     Ok(ir)
+}
+
+/// The fixed positional-argument arity `K` of the uniform ABI: the
+/// widest source arity across *every* function — top-level declarations AND
+/// any nested arrow function, which lift to Table-registered functions
+/// sharing the same signature. Scanning the whole program up front fixes `K`
+/// before any body is lowered, so a single `call_indirect` type serves them
+/// all and no arrow's params can overflow the fixed argument slots.
+/// A generator's — and an `async` function's or arrow's — state machine is
+/// driven with two positional arguments (`sent`, the handle), so `K` must be at
+/// least 2 for the second slot to exist, regardless of the widest
+/// source arity.
+/// `evaluated` tells whether `programs`, with the statements `bodies`, include the
+/// evaluator.
+fn max_arity(
+    programs: &[&Program],
+    bodies: &[Vec<Stmt>],
+    globals: &GlobalFacts,
+    evaluated: bool,
+) -> usize {
+    let has_state_machine = evaluated || programs.iter().any(|program| has_state_machine(program));
+    // A builtin reached through its function value reads its arguments from
+    // the same `K` slots, so `K` then also covers the widest call.
+    bodies
+        .iter()
+        .flatten()
+        .map(scan_stmt_arity)
+        .max()
+        .unwrap_or(0)
+        .max(if has_state_machine { 2 } else { 0 })
+        // The `%AsyncFromSyncIteratorPrototype%` builtin bodies a `for await`
+        // reaches need a positional slot, also for a top-level loop in `main`.
+        .max(usize::from(
+            programs.iter().any(|program| has_for_await(program)),
+        ))
+        .max(if globals.reaches_builtins() {
+            globals.call_arity()
+        } else {
+            0
+        })
 }
 
 /// Where the top-level bindings of every unit live, fixed before any of them
@@ -227,8 +256,8 @@ struct Place {
 }
 
 impl Layout {
-    /// The layout of `units`, the first `preloads` of which are scripts.
-    fn new(units: &[Unit<'_>], preloads: usize) -> anyhow::Result<Self> {
+    /// The layout of `units`.
+    fn new(units: &[Unit<'_>]) -> anyhow::Result<Self> {
         let mut layout = Self {
             places: Vec::with_capacity(units.len()),
             cells: 0,
@@ -241,24 +270,23 @@ impl Layout {
         for place in &mut layout.places {
             place.declared = layout.functions;
         }
-        // A module on a cycle can run while a module the cycle waits for is
-        // suspended.
-        let suspends = units
-            .iter()
-            .any(|unit| unit.form == BodyForm::AsyncFunction);
-        for (index, unit) in units.iter().enumerate().skip(preloads) {
+        // Under the evaluator, a module on a cycle can run while a module the
+        // cycle waits for is suspended or before a module that only an
+        // `import()` reaches.
+        let suspends = units.iter().any(|unit| unit.form == BodyForm::Evaluator);
+        for (index, unit) in units.iter().enumerate() {
             for (name, target) in &unit.links.imports {
                 let guard = |module: usize| suspends || module >= unit.links.cycle_start;
                 let import = match target {
                     Target::Namespace(module) => {
-                        let slot = layout.places[preloads + module].namespace;
+                        let slot = layout.places[*module].namespace;
                         slot.map(|slot| ImportCell { slot, guard: false })
                     }
                     Target::Binding {
                         module,
                         name: binding,
                     } => {
-                        let exporter = &layout.places[preloads + module];
+                        let exporter = &layout.places[*module];
                         if let Some(sig) = exporter.funcs.get(binding).copied() {
                             let sig = FnSig {
                                 imported: true,
@@ -267,7 +295,7 @@ impl Layout {
                             layout.places[index].funcs.insert(name.clone(), sig);
                             continue;
                         }
-                        let mut vars = units[preloads + module].top_vars.iter();
+                        let mut vars = units[*module].top_vars.iter();
                         let initialized =
                             binding == BODY_BINDING || vars.any(|(var, _)| var == binding);
                         let slot = exporter.module_slots.get(binding);
@@ -328,7 +356,7 @@ impl Layout {
             self.cells = slot.saturating_add(1);
             slot
         };
-        let body = (unit.form != BodyForm::Inline).then(|| BODY_BINDING.to_owned());
+        let body = unit.form.is_function().then(|| BODY_BINDING.to_owned());
         let module_slots = analysis
             .module_names
             .iter()
@@ -381,14 +409,13 @@ impl Layout {
                 }
             }
         }
-        let modules = &self.places[units.iter().filter(|u| u.preload).count()..];
         for (unit, place) in units.iter().zip(&self.places) {
             let (Some(exports), Some(slot)) = (&unit.links.namespace, place.namespace) else {
                 continue;
             };
             let entries = exports
                 .iter()
-                .map(|(name, target)| (name.clone(), Self::cell(modules, target)));
+                .map(|(name, target)| (name.clone(), Self::cell(&self.places, target)));
             set(slot, namespace_object(entries));
         }
     }
@@ -447,12 +474,21 @@ enum BodyForm {
     Function,
     /// Into such a function that is async: it has a top-level `await`.
     AsyncFunction,
+    /// Into `main`: they are those of [`evaluator::program`].
+    Evaluator,
+}
+
+impl BodyForm {
+    fn is_function(self) -> bool {
+        matches!(self, Self::Function | Self::AsyncFunction)
+    }
 }
 
 impl<'a> Unit<'a> {
     fn new(
         body: &'a [Stmt],
         links: &'a Links,
+        form: BodyForm,
         module: bool,
         preload: bool,
         globals: &mut GlobalFacts,
@@ -511,7 +547,7 @@ impl<'a> Unit<'a> {
             module,
             preload,
             global_decls,
-            form: BodyForm::Inline,
+            form,
         }
     }
 }
@@ -579,6 +615,7 @@ fn lower_unit(
         globals,
         global_decls,
         module: unit.module,
+        pristine: unit.form == BodyForm::Evaluator,
     };
 
     // The top-level statements join `main`'s body, lowered in a single
@@ -620,7 +657,7 @@ fn lower_unit(
             }
         }
     }
-    if unit.form != BodyForm::Inline {
+    if unit.form.is_function() {
         let value = ctx.lower_module_body(unit)?;
         let cell = place.module_slots.get(BODY_BINDING).copied();
         stmts.push(IrStmt::Decl {
@@ -744,6 +781,9 @@ struct Shared<'a> {
     global_decls: bool,
     /// Whether the program is a module: top-level `this` is `undefined`.
     module: bool,
+    /// Whether global names stand for the intrinsics whatever the other
+    /// programs assign to them.
+    pristine: bool,
 }
 
 /// The lowered shape of a `class` declaration: the instance field names the

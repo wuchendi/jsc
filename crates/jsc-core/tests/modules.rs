@@ -2,8 +2,6 @@
 //! detection, module body semantics, module early errors and preload scripts.
 #![allow(clippy::expect_used, clippy::panic)]
 
-use std::path::Path;
-
 use jsc_core::codegen::{lower, lower_all};
 use jsc_core::emit::{CompileOptions, StackGuard, emit};
 use jsc_core::frontend::{Dialect, Goal, Program, Sources, parse};
@@ -17,21 +15,29 @@ fn parse_js(src: &str, goal: Goal) -> Program {
     parse(src, Dialect::Js, goal).unwrap_or_else(|e| panic!("`{src}` should parse: {e}"))
 }
 
-/// Link and lower the module `entry`, at `/main.js`, after the scripts
+/// Link and lower the program `entry`, parsed with `goal`, at `/main.js`, after the scripts
 /// `preloads`; it can import `files`, pairs of a path and a source. An error
 /// is its rendered diagnostic.
-fn link(preloads: &[&str], entry: &str, files: &[(&str, &str)]) -> Result<IrProgram, String> {
+fn link(
+    goal: Goal,
+    preloads: &[&str],
+    entry: &str,
+    files: &[(&str, &str)],
+) -> Result<IrProgram, String> {
     let mut sources = Sources::default();
     let owned = |&(path, src): &(&str, &str)| (path.to_owned(), src.to_owned());
     let loader = MapLoader::new(files.iter().map(owned));
     let mut lower = || {
         let scripts = preloads
             .iter()
-            .map(|src| sources.parse("<preload>", src, Dialect::Js, Goal::Script))
-            .collect::<Result<Vec<_>, _>>()?;
-        let program = sources.parse("/main.js", entry, Dialect::Js, Goal::Module)?;
-        let graph = Graph::load(&mut sources, program, Path::new("/main.js"), &loader)?;
-        lower_all(&scripts, &graph)
+            .map(|src| {
+                let script = sources.parse("<preload>", src, Dialect::Js, Goal::Script)?;
+                Ok((script, "/preload.js".into()))
+            })
+            .collect::<anyhow::Result<_>>()?;
+        let program = sources.parse("/main.js", entry, Dialect::Js, goal)?;
+        let graph = Graph::load(&mut sources, scripts, (program, "/main.js".into()), &loader)?;
+        lower_all(&graph)
     };
     let ir = lower();
     ir.map_err(|error| sources.render(&error))
@@ -40,8 +46,18 @@ fn link(preloads: &[&str], entry: &str, files: &[(&str, &str)]) -> Result<IrProg
 /// Run `module` as a module after the scripts `preloads`; its exit code,
 /// stdout and stderr.
 fn execute(preloads: &[&str], module: &str, files: &[(&str, &str)]) -> (i32, String, String) {
-    let ir =
-        link(preloads, module, files).unwrap_or_else(|e| panic!("`{module}` should lower: {e}"));
+    execute_goal(Goal::Module, preloads, module, files)
+}
+
+/// [`execute`] a program parsed with `goal`.
+fn execute_goal(
+    goal: Goal,
+    preloads: &[&str],
+    module: &str,
+    files: &[(&str, &str)],
+) -> (i32, String, String) {
+    let ir = link(goal, preloads, module, files)
+        .unwrap_or_else(|e| panic!("`{module}` should lower: {e}"));
     let wasm = emit(
         &ir,
         CompileOptions {
@@ -85,7 +101,7 @@ fn prints_with(module: &str, files: &[(&str, &str)], expected: &str) {
 
 /// The diagnostic linking `module`, which can import `files`, gives.
 fn link_error(module: &str, files: &[(&str, &str)]) -> String {
-    link(&[], module, files)
+    link(Goal::Module, &[], module, files)
         .err()
         .unwrap_or_else(|| panic!("`{module}` should not link"))
 }
@@ -265,6 +281,10 @@ fn early_error_corpus() {
         "class C { m() { this.#x } }",
         "with (a) ;",
         "010",
+        "import.m\\u0065ta",
+        "new import('./a.js')",
+        "() => new import('./a.js').then",
+        "import(...['./a.js'])",
         "export { a as b } let a, b; export { b }",
     ] {
         let error = compile_error(src).unwrap_or_else(|| panic!("`{src}` should be rejected"));
@@ -274,8 +294,6 @@ fn early_error_corpus() {
 
 #[test]
 fn later_stages_are_rejected() {
-    let error = compile_error("import.meta").expect("should be rejected");
-    assert!(error.contains("not supported yet"), "{error}");
     let error = link_error("import a from './a.json' with { type: 'json' }", &[]);
     assert!(error.contains("not supported yet"), "{error}");
 }
@@ -323,7 +341,11 @@ fn preloads_run_first_in_the_same_realm() {
 
 #[test]
 fn preload_errors_name_their_program() {
-    let error = |preloads: &[&str]| link(preloads, "1", &[]).err().unwrap_or_default();
+    let error = |preloads: &[&str]| {
+        link(Goal::Module, preloads, "1", &[])
+            .err()
+            .unwrap_or_default()
+    };
     assert!(error(&["1", "let a; let a"]).contains("<preload>:1:12"));
     assert!(error(&["let a", "var a"]).contains("<preload>:1:5"));
 }
@@ -549,6 +571,7 @@ fn a_namespace_survives_collection() {
 #[test]
 fn a_program_that_only_reads_members_has_no_namespace() {
     let ir = link(
+        Goal::Module,
         &[],
         "import * as ns from './a.js'; console.log(ns.b, (0, ns.Z)(), ns.default)",
         NAMESPACE,
@@ -831,4 +854,189 @@ fn evaluation_ignores_patched_builtins() {
         &files,
     );
     assert_eq!((code, stdout.as_str()), (0, "a\nb\nmain\n"), "{stderr}");
+}
+
+/// Run the script `src` and compare its stdout.
+fn assert_script(preloads: &[&str], src: &str, files: &[(&str, &str)], expected: &str) {
+    let (code, stdout, stderr) = execute_goal(Goal::Script, preloads, src, files);
+    assert_eq!((code, stdout.as_str()), (0, expected), "`{src}`: {stderr}");
+}
+
+#[test]
+fn import_calls_evaluate_the_module_once() {
+    let files = &[
+        (
+            "/a.js",
+            "console.log('a'); export let n = 1; export const f = () => n++;",
+        ),
+        (
+            "/b.js",
+            "import { n } from './a.js'; console.log('b', n); await 0; export default n;",
+        ),
+    ];
+    assert_script(
+        &[],
+        "console.log('start');
+         import('./b.js').then((b) => {
+           console.log(b.default);
+           return Promise.all([import('./a.js'), import(`./a.js`), import('./x/../a.js')]);
+         }).then(([a, b, c]) => { a.f(); console.log(a === b, b === c, a.n); });
+         console.log('end');",
+        files,
+        "start\nend\na\nb 1\n1\ntrue true 2\n",
+    );
+    // The namespace object is the one an import declaration gives.
+    let (code, stdout, stderr) = execute(
+        &[],
+        "import * as a from './a.js'; console.log((await import('./a.js')) === a);
+         import('./main.js').then((main) => console.log(main.last));
+         export const last = 'last';",
+        files,
+    );
+    assert_eq!((code, stdout.as_str()), (0, "a\ntrue\nlast\n"), "{stderr}");
+}
+
+#[test]
+fn import_calls_take_ticks() {
+    assert_script(
+        &[],
+        "let ticks = Promise.resolve();
+         for (let i = 1; i < 5; i++) ticks = ticks.then(() => console.log(i));
+         import('./a.js').then(() => console.log('imported'));",
+        &[("/a.js", "console.log('a')")],
+        "1\na\n2\n3\nimported\n4\n",
+    );
+}
+
+#[test]
+fn computed_specifiers_name_the_candidates() {
+    assert_script(
+        &["globalThis.load = (s) => import(s).catch((e) => e.message); './a.js';"],
+        "const names = { a: './a.js' };
+         (async () => {
+           console.log((await import(names.a)).default);
+           console.log((await import({ toString: () => './' + 'a.js' })).default);
+           console.log(await load('./a' + '.js') === await import(names.a));
+           console.log((await import(((s) => s[0])`./t.js`)).default);
+           try { await import('./' + 'b.js') }
+           catch (e) { console.log(e instanceof TypeError, e.message) }
+           console.log(await load('./c.js'));
+         })();",
+        &[
+            ("/a.js", "export default 'A'"),
+            ("/b.js", ""),
+            ("/t.js", "export default 'T'"),
+        ],
+        "A\nA\ntrue\nT\ntrue Cannot find module './b.js' imported from '/main.js'\n\
+         Cannot find module './c.js' imported from '/preload.js'\n",
+    );
+}
+
+#[test]
+fn import_calls_reject() {
+    let files = &[
+        ("/syntax.js", "let = 1"),
+        ("/early.js", "let a; let a;"),
+        ("/link.js", "import { x } from './empty.js'"),
+        (
+            "/parent.js",
+            "import './link.js'; console.log('not evaluated')",
+        ),
+        ("/lost.js", "import './none.js'"),
+        ("/empty.js", ""),
+        ("/throws.js", "console.log('once'); throw 'thrown'"),
+        ("/late.js", "await 0; throw 'late'"),
+        (
+            "/importer.js",
+            "import './late.js'; console.log('not evaluated')",
+        ),
+    ];
+    assert_script(
+        &[],
+        "const name = (e) => typeof e === 'string' ? e : e.name;
+         (async () => {
+           for (const load of [
+             () => import('./syntax.js'), () => import('./early.js'), () => import('./link.js'),
+             () => import('./parent.js'), () => import('./lost.js'), () => import('./none.js'),
+             () => import('bare'), () => import('./throws.js'), () => import('./throws.js'),
+             () => import('./importer.js'), () => import('./late.js'),
+             () => import({ toString() { throw 'string' } }), () => import(Symbol()),
+             () => import('./empty.js', 1), () => import('./empty.js', { with: 1 }),
+             () => import('./empty.js', { with: { a: 1 } }),
+             () => import('./empty.js', { with: { a: 'b' } }),
+           ]) console.log(await load().then(() => 'loaded', name));
+           console.log(typeof await import('./empty.js', { with: {} }));
+           console.log((await import('./link.js').catch((e) => e)).message);
+         })();",
+        files,
+        "SyntaxError\nSyntaxError\nSyntaxError\nSyntaxError\nSyntaxError\nTypeError\n\
+         TypeError\nonce\nthrown\nthrown\nlate\nlate\nstring\nTypeError\nTypeError\n\
+         TypeError\nTypeError\nSyntaxError\nobject\n\
+         The requested module './empty.js' does not provide an export named 'x'\n",
+    );
+    // An operand that throws does so before there is a promise.
+    assert_script(
+        &[],
+        "try { import((() => { throw 1 })()) } catch (e) { console.log('sync', e) }",
+        &[],
+        "sync 1\n",
+    );
+    let (code, _, stderr) = execute_goal(Goal::Script, &[], "import('./none.js')", &[]);
+    assert_eq!(code, 1);
+    assert!(
+        stderr.contains("Uncaught (in promise) TypeError"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn imported_modules_see_the_script_scope() {
+    assert_script(
+        &["let p = 'p'; var q = 'q';"],
+        "let s = 's'; var t = 't'; function u() { return 'u' }
+         import('./a.js').then((a) => { s = 'S'; console.log(a.read()) });",
+        &[("/a.js", "export const read = () => p + q + s + t + u();")],
+        "pqStu\n",
+    );
+}
+
+#[test]
+fn import_calls_do_not_depend_on_patched_globals() {
+    assert_script(
+        &["class SyntaxError {}"],
+        "const { log } = console;
+         globalThis.Promise = globalThis.TypeError = undefined;
+         import('./a.js').then((a) => log(a.default));
+         import('./none.js').catch((e) => log(e.name));",
+        &[("/a.js", "export default 'a'")],
+        "TypeError\na\n",
+    );
+}
+
+#[test]
+fn import_meta_is_an_object_per_module() {
+    let (code, stdout, stderr) = execute(
+        &[],
+        "import { meta, early } from './d/b c.js';
+         console.log(import.meta === import.meta, import.meta === meta);
+         console.log(import.meta.url, meta.url, early);
+         console.log(Object.getPrototypeOf(import.meta), Object.keys(import.meta));
+         import.meta.x = 1;
+         console.log((() => import.meta.x)(), delete import.meta.url, 'url' in import.meta);
+         export function url() { return import.meta.url }",
+        &[(
+            "/d/b c.js",
+            "import { url } from '../main.js'; export const early = url();
+             export const { meta } = { meta: import.meta };",
+        )],
+    );
+    assert_eq!(
+        (code, stdout.as_str()),
+        (
+            0,
+            "true false\nfile:///main.js file:///d/b%20c.js file:///main.js\n\
+             null [ url ]\n1 true false\n"
+        ),
+        "{stderr}"
+    );
 }

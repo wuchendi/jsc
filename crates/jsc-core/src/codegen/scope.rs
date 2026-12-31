@@ -517,7 +517,7 @@ impl<'a> LowerCtx<'a> {
     /// script, unless a top-level function of this program shadows it. Its
     /// script completed, so it is initialized.
     fn resolve_earlier(&self, name: &str) -> Option<Resolved> {
-        if self.shared.funcs.contains_key(name) {
+        if self.shared.pristine || self.shared.funcs.contains_key(name) {
             return None;
         }
         let &(slot, mutable) = self.shared.earlier.get(name)?;
@@ -559,7 +559,7 @@ impl<'a> LowerCtx<'a> {
         self.shared
             .funcs
             .get(name)
-            .filter(|_| !self.shared.global_decls || self.shared.globals.sealed(name))
+            .filter(|sig| sig.imported || !self.shared.global_decls || self.sealed(name))
     }
 
     /// Mark the current frame `env_backed`: every binding it declares becomes an
@@ -781,12 +781,17 @@ impl<'a> LowerCtx<'a> {
         })
     }
 
+    /// Whether the unshadowed global `name` holds its initial value.
+    pub(super) fn sealed(&self, name: &str) -> bool {
+        self.shared.pristine || self.shared.globals.sealed(name)
+    }
+
     /// The read of `name` when it resolves to no binding nor declaration: the
     /// intrinsic's constant address when `sealed(name)` holds for a known
     /// global, else a global-object lookup that throws on a miss.
     pub(super) fn global_read(&self, name: &str) -> IrNode {
         match GlobalIntrinsic::from_name(name) {
-            Some(global) if self.shared.globals.sealed(name) => IrNode::Intrinsic(global),
+            Some(global) if self.sealed(name) => IrNode::Intrinsic(global),
             _ => Self::read_of(AccessKind::Global(GlobalRef::new(name))),
         }
     }

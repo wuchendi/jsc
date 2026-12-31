@@ -70,15 +70,17 @@ fn measure(src: &str) -> Row {
 }
 
 /// [`measure`] the program in the file `path`, which can import the modules
-/// beside it.
+/// beside it. The program sees them at the root directory: it may contain its
+/// own path.
 fn measure_file(path: &Path) -> Row {
     let read = |path: &Path| std::fs::read_to_string(path).expect("read program");
+    let at_root = |path: &Path| Path::new("/").join(path.file_name().expect("a file"));
     let files = std::fs::read_dir(path.parent().expect("a directory"))
         .expect("program dir")
         .map(|entry| entry.expect("dir entry").path())
         .filter(|path| path.extension().is_some_and(|e| e == "mjs"))
-        .map(|path| (path.display().to_string(), read(&path)));
-    measure_with(&read(path), path, &MapLoader::new(files))
+        .map(|path| (at_root(&path).display().to_string(), read(&path)));
+    measure_with(&read(path), &at_root(path), &MapLoader::new(files))
 }
 
 fn measure_with(src: &str, path: &Path, loader: &MapLoader) -> Row {
@@ -86,8 +88,9 @@ fn measure_with(src: &str, path: &Path, loader: &MapLoader) -> Row {
     let program = sources
         .parse("main", src, Dialect::Js, Goal::Detect)
         .expect("parse");
-    let graph = Graph::load(&mut sources, program, path, loader).expect("load");
-    let ir = jsc_core::codegen::lower_all(&[], &graph).expect("lower");
+    let graph =
+        Graph::load(&mut sources, Vec::new(), (program, path.to_owned()), loader).expect("load");
+    let ir = jsc_core::codegen::lower_all(&graph).expect("lower");
     let user_bodies = ir.functions.len() + 1;
     let wasm = jsc_core::emit::emit(&ir, jsc_core::emit::CompileOptions::default());
 
