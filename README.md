@@ -81,7 +81,7 @@ test262 is the primary metric. `crates/jsc-test262` runs the official suite at a
 - `tests/test262/unsupported-features.txt` lists the feature tags that make a test ineligible (regexp-legacy-features, SharedArrayBuffer, Atomics, Intl, Temporal, …). Tests flagged `noStrict` and `raw` tests flagged `async` are ineligible as well; `module` tests run with `--module` after the harness as a `--preload` script; other `async` tests run with the official `doneprintHandle.js` and pass on `Test262:AsyncTestComplete`.
 - `tests/test262/baseline.txt` is the set of passing tests; `tests/test262/history.tsv` records `pass` / `eligible` / `total` per commit from a full run (`--history`).
 
-Current result (last row of `tests/test262/history.tsv`): **37844 pass / 39267 eligible (96.4%)**.
+Current result (last row of `tests/test262/history.tsv`): **38343 pass / 39804 eligible (96.3%)**.
 
 ```bash
 bash scripts/test262-fetch.sh
