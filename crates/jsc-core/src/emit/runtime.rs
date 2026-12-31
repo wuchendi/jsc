@@ -65,11 +65,11 @@ pub(super) fn emit_alloc(
         &mut function,
         helpers,
         stress,
-        |f| wasm!(f; LocalGet(ENV_LOCAL), I32Const(16), I32Shl),
+        |f| wasm!(f; LocalGet(k), I32Const(16), I32Shl),
     );
     wasm!(function;
         Loop(BlockType::Empty),
-        LocalGet(ENV_LOCAL), Call(helpers.gc_take_pages()), LocalTee(page), I32Eqz,
+        LocalGet(k), Call(helpers.gc_take_pages()), LocalTee(page), I32Eqz,
         If(BlockType::Empty),
     );
     gc::emit_collect_retry(&mut function, helpers, tried, 1);
@@ -82,7 +82,7 @@ pub(super) fn emit_alloc(
         End,
         LocalGet(page), I32Const(16), I32ShrU, I32Const(i32::from(abi::GC_PAGE_LARGE_HEAD)),
         I32Store8(mem8(u64::from(abi::GC_PAGE_TABLE))),
-        LocalGet(page), LocalGet(ENV_LOCAL), I32Store(mem32(u64::from(abi::GC_LARGE_PAGES_OFFSET))),
+        LocalGet(page), LocalGet(k), I32Store(mem32(u64::from(abi::GC_LARGE_PAGES_OFFSET))),
         LocalGet(page), GlobalGet(GC_LARGE_GLOBAL),
         I32Store(mem32(u64::from(abi::GC_LARGE_NEXT_OFFSET))),
         LocalGet(page), GlobalSet(GC_LARGE_GLOBAL),
@@ -543,7 +543,8 @@ pub(super) fn emit_invoke1(helpers: Helpers<'_>, leaves: &LeafSet) -> Function {
 /// (local `K`) holds the pair's shared `TYPE_ENV` block from
 /// `__promise_resolving`: `[promise, alreadyResolved]`. Once `alreadyResolved`
 /// is set it does nothing; else it sets it and calls
-/// `__promise_settle(promise, state, a0)` , which resolves per the spec. It returns `undefined`.
+/// `__promise_settle(promise, state, a0)`, which resolves per the spec. It
+/// returns `undefined`.
 pub(super) fn emit_settler(state: i32, helpers: Helpers<'_>, leaves: &LeafSet) -> Function {
     let mut function = FnBuilder::new(leaves);
     for _ in 0..=ARG_SLOTS {
@@ -1147,7 +1148,7 @@ pub(super) fn emit_array_concat(
     function.instruction(&Instruction::If(BlockType::Empty));
     function.instruction(&Instruction::LocalGet(dst));
     function.instruction(&Instruction::LocalGet(dlen));
-    function.instruction(&Instruction::LocalGet(ENV_LOCAL));
+    function.instruction(&Instruction::LocalGet(k));
     function.instruction(&Instruction::I32Add);
     function.instruction(&Instruction::I32Store(mem32(ARRAY_LEN_OFFSET)));
     function.instruction(&Instruction::Br(2));
@@ -1163,7 +1164,7 @@ pub(super) fn emit_array_concat(
     function.instruction(&Instruction::I32Const(8));
     function.instruction(&Instruction::I32Add);
     function.instruction(&Instruction::LocalSet(from));
-    function.instruction(&Instruction::LocalGet(ENV_LOCAL));
+    function.instruction(&Instruction::LocalGet(k));
     function.instruction(&Instruction::I32Const(1));
     function.instruction(&Instruction::I32Add);
     function.instruction(&Instruction::LocalTee(k));
@@ -1199,18 +1200,18 @@ fn emit_concat_by_index(
     // By index: for (; k < slen; k++) __array_push(dst, Get(src, k)).
     function.instruction(&Instruction::Block(BlockType::Empty));
     function.instruction(&Instruction::Loop(BlockType::Empty));
-    function.instruction(&Instruction::LocalGet(ENV_LOCAL));
+    function.instruction(&Instruction::LocalGet(k));
     function.instruction(&Instruction::LocalGet(slen));
     function.instruction(&Instruction::I32GeU);
     function.instruction(&Instruction::BrIf(1));
     // An index past a length a getter shrank is absent from `src` itself.
-    function.instruction(&Instruction::LocalGet(ENV_LOCAL));
+    function.instruction(&Instruction::LocalGet(k));
     function.instruction(&Instruction::LocalGet(src));
     function.instruction(&Instruction::I32Load(mem32(ARRAY_LEN_OFFSET)));
     function.instruction(&Instruction::I32LtU);
     function.instruction(&Instruction::If(BlockType::Result(ValType::I64)));
     function.instruction(&Instruction::LocalGet(src));
-    function.instruction(&Instruction::LocalGet(ENV_LOCAL));
+    function.instruction(&Instruction::LocalGet(k));
     function.instruction(&Instruction::Call(sparse_get));
     function.instruction(&Instruction::Else);
     function.instruction(&Instruction::I64Const(HOLE_BITS));
@@ -1220,7 +1221,7 @@ fn emit_concat_by_index(
     function.instruction(&Instruction::I64Eq);
     function.instruction(&Instruction::If(BlockType::Empty));
     function.instruction(&Instruction::LocalGet(src));
-    function.instruction(&Instruction::LocalGet(ENV_LOCAL));
+    function.instruction(&Instruction::LocalGet(k));
     function.instruction(&Instruction::Call(proto_elem));
     function.instruction(&Instruction::LocalSet(elem));
     function.instruction(&Instruction::GlobalGet(EXC_PENDING_GLOBAL));
@@ -1233,7 +1234,7 @@ fn emit_concat_by_index(
     emit_elem_read(function, elem);
     function.instruction(&Instruction::Call(array_push));
     function.instruction(&Instruction::Drop);
-    function.instruction(&Instruction::LocalGet(ENV_LOCAL));
+    function.instruction(&Instruction::LocalGet(k));
     function.instruction(&Instruction::I32Const(1));
     function.instruction(&Instruction::I32Add);
     function.instruction(&Instruction::LocalSet(k));
@@ -1744,14 +1745,14 @@ pub(super) fn emit_str_to_array(
         LocalGet(i), I32Const(1), I32Add, LocalSet(i),
         End,
         // store[k] = box(dst); k += 1.
-        LocalGet(store), LocalGet(ENV_LOCAL), I32Const(3), I32Shl, I32Add,
+        LocalGet(store), LocalGet(k), I32Const(3), I32Shl, I32Add,
         LocalGet(dst), I64ExtendI32U, I64Const(HEAP_BITS), I64Or,
         I64Store(mem64(ELEMS_DATA_OFFSET)),
-        LocalGet(ENV_LOCAL), I32Const(1), I32Add, LocalSet(k),
+        LocalGet(k), I32Const(1), I32Add, LocalSet(k),
         Br(0),
         End, End,
         // The array holds `k` code points (a pair is one element).
-        LocalGet(arr), LocalGet(ENV_LOCAL), I32Store(mem32(ARRAY_LEN_OFFSET)),
+        LocalGet(arr), LocalGet(k), I32Store(mem32(ARRAY_LEN_OFFSET)),
         // Rebox the array handle base as a heap jsval.
         LocalGet(arr), I64ExtendI32U, I64Const(HEAP_BITS), I64Or,
         End,
