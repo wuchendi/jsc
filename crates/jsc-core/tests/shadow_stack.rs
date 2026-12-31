@@ -29,6 +29,15 @@ fn bodies(src: &str) -> Vec<Vec<Operator<'static>>> {
     out
 }
 
+/// [`bodies`] of a program whose `count` functions all have a direct entry
+/// (DESIGN.md §4.2), without their uniform entries: index `i + 1` is the body
+/// of user function `i`.
+fn direct_bodies(src: &str, count: usize) -> Vec<Vec<Operator<'static>>> {
+    let mut bodies = bodies(src);
+    bodies.drain(1..=count);
+    bodies
+}
+
 /// The slot count of a body's prologue, or `None` for a frame-free body.
 fn frame_slots(ops: &[Operator<'_>]) -> Option<u32> {
     match ops {
@@ -104,7 +113,7 @@ fn shadow_sp_restored_after_caught_throw() {
 
 #[test]
 fn leaf_function_has_no_frame() {
-    let bodies = bodies("function leaf(a) { return a; } leaf(1)");
+    let bodies = direct_bodies("function leaf(a) { return a; } leaf(1)", 1);
     assert_eq!(frame_slots(&bodies[1]), None);
 }
 
@@ -122,7 +131,7 @@ fn noroot_loop_counter_not_spilled() {
              }}
              f()"
         );
-        frame_slots(&bodies(&program)[2]).unwrap_or(0)
+        frame_slots(&direct_bodies(&program, 2)[2]).unwrap_or(0)
     };
     assert_eq!(framed("g()"), framed("0") + 1);
 }
@@ -131,7 +140,7 @@ fn noroot_loop_counter_not_spilled() {
 /// holding a safepoint, the two stashes follow each other with no slot write.
 #[test]
 fn numeric_scratch_not_written_through() {
-    let bodies = bodies(
+    let bodies = direct_bodies(
         "function g() { return 0; }
          function f(a, b) {
            var s = 0;
@@ -139,6 +148,7 @@ fn numeric_scratch_not_written_through() {
            return s;
          }
          f(2, 3)",
+        2,
     );
     assert!(bodies[2].windows(3).any(|w| matches!(
         w,
@@ -156,7 +166,7 @@ fn numeric_scratch_not_written_through() {
 fn numeric_coerce_roots_pending_operand() {
     let framed = |rhs: &str| {
         let program = format!("function f(a, b) {{ return a * {rhs}; }} f(2, 3)");
-        frame_slots(&bodies(&program)[1])
+        frame_slots(&direct_bodies(&program, 1)[1])
     };
     assert_eq!(framed("b"), Some(1));
     assert_eq!(framed("2"), None);
@@ -170,7 +180,7 @@ fn min_max_roots_stashed_arguments() {
         let program = format!(
             "function g(x) {{ return x; }} function f() {{ return Math.min({args}); }} f()"
         );
-        frame_slots(&bodies(&program)[2]).unwrap_or(0)
+        frame_slots(&direct_bodies(&program, 2)[2]).unwrap_or(0)
     };
     assert_eq!(framed("g(1), g(2)"), framed("g(1) * 1, g(2) * 1") + 2);
 }
@@ -179,10 +189,11 @@ fn min_max_roots_stashed_arguments() {
 /// tee is followed directly by the header load, with no write-through.
 #[test]
 fn proto_kind_test_tmp_is_raw() {
-    let bodies = bodies(
+    let bodies = direct_bodies(
         "function g() { return 0; }
          function f(a) { for (var i = 0; i < 2; i = i + 1) { a.push(i); g(); } return a; }
          f([])",
+        2,
     );
     assert!(bodies[2].windows(3).any(|w| matches!(
         w,
@@ -197,10 +208,11 @@ fn proto_kind_test_tmp_is_raw() {
 #[test]
 fn frame_slots_cleared_on_entry() {
     // Few slots: one `i64.store` of zero per slot right after the prologue.
-    let small = bodies(
+    let small = direct_bodies(
         "function g(x) { return x; }
          function f(a) { var y = g(a); g(y); return a + y; }
          f(1)",
+        2,
     );
     let n = frame_slots(&small[2]).expect("framed") as usize;
     assert!(n <= 4, "expected a small frame, got {n}");
@@ -457,7 +469,10 @@ fn raw_ref_zero_reads_zero_when_stack_nearly_full() {
 
 #[test]
 fn first_push_past_floor_traps() {
-    assert_eq!(frame_slots(&bodies(ONE_SLOT_RECURSION)[1]), Some(1));
+    assert_eq!(
+        frame_slots(&direct_bodies(ONE_SLOT_RECURSION, 1)[1]),
+        Some(1)
+    );
     let (trap, memory) = exhaust(ONE_SLOT_RECURSION);
     assert_eq!(trap, Trap::MemoryOutOfBounds);
     // `$fp = 0` wrote slot 0 at address 8, so the trap was the very next push.
