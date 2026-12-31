@@ -142,14 +142,14 @@ pub fn lower_all(graph: &Graph) -> anyhow::Result<IrProgram> {
             // The modules an `import()` reaches run after the entry.
             let preload =
                 !program.is_module() && (id < graph.preloads || graph.entry + 1 < modules.len());
-            Unit::new(
-                body,
-                links,
-                form,
-                program.is_module(),
-                preload,
-                &mut globals,
-            )
+            let kind = if modules.get(id).is_some_and(|module| module.json) {
+                UnitKind::Json
+            } else if program.is_module() {
+                UnitKind::Module
+            } else {
+                UnitKind::Script
+            };
+            Unit::new(body, links, form, kind, preload, &mut globals)
         })
         .collect();
 
@@ -402,7 +402,11 @@ impl Layout {
             });
             ir.locals += 1;
         };
-        for (unit, place) in units.iter().zip(&self.places).filter(|(u, _)| u.module) {
+        for (unit, place) in units
+            .iter()
+            .zip(&self.places)
+            .filter(|(u, _)| u.kind.is_module())
+        {
             for (name, _) in &unit.top_vars {
                 if let Some(&slot) = place.module_slots.get(name) {
                     set(slot, IrNode::Undefined);
@@ -455,14 +459,28 @@ struct Unit<'a> {
     top_stmts: Vec<&'a Stmt>,
     /// Its hoisted `var`s (DESIGN.md §7.1).
     top_vars: Vec<(String, u32)>,
-    /// See [`Shared::module`].
-    module: bool,
+    kind: UnitKind,
     /// Whether it is a preload script: later programs see its top level.
     preload: bool,
     /// See [`Shared::global_decls`].
     global_decls: bool,
     /// Where its statements go.
     form: BodyForm,
+}
+
+/// What a [`Unit`] was made from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnitKind {
+    Script,
+    Module,
+    /// A JSON module.
+    Json,
+}
+
+impl UnitKind {
+    fn is_module(self) -> bool {
+        self != Self::Script
+    }
 }
 
 /// Where the statements of a [`Unit`] go.
@@ -489,7 +507,7 @@ impl<'a> Unit<'a> {
         body: &'a [Stmt],
         links: &'a Links,
         form: BodyForm,
-        module: bool,
+        kind: UnitKind,
         preload: bool,
         globals: &mut GlobalFacts,
     ) -> Self {
@@ -513,7 +531,7 @@ impl<'a> Unit<'a> {
         // to the global object, as an unresolved name does. Otherwise, and
         // always in a module, they are ordinary `main` bindings.
         let top_vars = hoisted_vars(top_stmts.iter().copied());
-        let global_decls = !module
+        let global_decls = !kind.is_module()
             && (preload
                 || globals.observes_global()
                 || top_vars.iter().any(|(name, _)| {
@@ -544,7 +562,7 @@ impl<'a> Unit<'a> {
             fn_decls,
             top_stmts,
             top_vars,
-            module,
+            kind,
             preload,
             global_decls,
             form,
@@ -614,8 +632,8 @@ fn lower_unit(
         completion: Cell::new(None),
         globals,
         global_decls,
-        module: unit.module,
-        pristine: unit.form == BodyForm::Evaluator,
+        module: unit.kind.is_module(),
+        pristine: unit.form == BodyForm::Evaluator || unit.kind == UnitKind::Json,
     };
 
     // The top-level statements join `main`'s body, lowered in a single
@@ -667,7 +685,7 @@ fn lower_unit(
                 value: Box::new(value),
             },
         });
-    } else if unit.module {
+    } else if unit.kind.is_module() {
         ctx.lower_module_top(unit, stmts)?;
     } else {
         if !global_decls {

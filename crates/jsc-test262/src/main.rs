@@ -283,8 +283,12 @@ fn run_test(env: &Env, index: usize, path: &str) -> Result<Record, String> {
             .collect(),
     };
     let detach = meta.includes.iter().any(|i| i == assemble::DETACH_INCLUDE);
-    // An `import()` resolves its specifier from the test's own file.
-    let script_importing = mode.is_script() && meta.features.iter().any(|f| f == "dynamic-import");
+    // An `import()` resolves its specifier from the test's own file. A negative
+    // test does not get that far, but may need the strict mode of the assembled
+    // program.
+    let script_importing = mode.is_script()
+        && meta.negative.is_none()
+        && meta.features.iter().any(|f| f == "dynamic-import");
     let source = if script_importing { "" } else { &source };
     let program = assemble::program(mode, source, &env.sta, &env.assert, &includes, detach);
     let name = format!("{}-{index}", std::process::id());

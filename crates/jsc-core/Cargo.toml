@@ -16,6 +16,8 @@ native-run = ["dep:wasmtime"]
 
 [dependencies]
 anyhow                         = "1.0.104"
+serde                          = "1.0"
+serde_json                     = "1.0.157"
 swc_common                     = "26"
 swc_ecma_ast                   = "29"
 swc_ecma_parser                = "46"

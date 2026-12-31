@@ -8,14 +8,16 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
 
+use serde::de::IgnoredAny;
 use swc_common::{Span, Spanned};
 use swc_ecma_ast::{
-    CallExpr, Callee, Expr, ImportPhase, Lit, ModuleDecl, ModuleItem, ObjectLit, Str, TplElement,
+    CallExpr, Callee, Expr, ImportPhase, KeyValueProp, Lit, ModuleDecl, ModuleItem, ObjectLit,
+    Prop, PropName, PropOrSpread, Str, TplElement,
 };
 use swc_ecma_visit::{Visit, VisitWith};
 
 use crate::error::CompileError;
-use crate::frontend::{Dialect, Goal, Program, Sources};
+use crate::frontend::{Dialect, Goal, Program, Sources, parse};
 
 /// Where modules are read from.
 pub trait Loader {
@@ -110,6 +112,8 @@ pub struct Module {
     /// The specifiers it requests, in source order, each with the index in the
     /// graph of the module it names.
     pub(crate) requests: Vec<(String, usize)>,
+    /// Whether it is a JSON module.
+    pub(crate) json: bool,
     /// Whether it contains an `import()`.
     pub(crate) imports: bool,
     /// The specifiers its `import()`s may be called with, each with the index
@@ -151,6 +155,7 @@ impl Graph {
             modules: vec![Module {
                 program,
                 requests: Vec::new(),
+                json: false,
                 imports: scan.found,
                 dynamic: Vec::new(),
                 error: None,
@@ -246,11 +251,12 @@ impl Graph {
             .filter_map(|id| records[id].take())
             .map(|record| Module {
                 requests: record
-                    .specifiers
+                    .requests
                     .into_iter()
                     .zip(record.targets)
-                    .map(|((specifier, _), target)| (specifier, position[target]))
+                    .map(|(request, target)| (request.specifier, position[target]))
                     .collect(),
+                json: is_json(&record.path),
                 imports: record.calls.found,
                 dynamic: record
                     .dynamic
@@ -294,8 +300,24 @@ impl Loading<'_> {
 
     /// Load the modules the record `id` requests.
     fn request(&mut self, id: usize) -> anyhow::Result<()> {
-        for (specifier, span) in self.records[id].specifiers.clone() {
+        for request in self.records[id].requests.clone() {
+            let Request {
+                specifier,
+                span,
+                json,
+            } = request;
             let path = self.resolve(id, &specifier, span)?;
+            if json != is_json(&path) {
+                let msg = if json {
+                    format!("SyntaxError: '{specifier}' is not a JSON module")
+                } else {
+                    format!(
+                        "SyntaxError: '{specifier}' is a JSON module; \
+                         import it with {{ type: \"json\" }}"
+                    )
+                };
+                return Err(CompileError::spanned(span, msg).into());
+            }
             let target = if let Some(&known) = self.ids.get(&path) {
                 known
             } else {
@@ -339,7 +361,7 @@ impl Loading<'_> {
             let mut record = Record {
                 program: Program::Module(swc_ecma_ast::Module::default()),
                 path: path.clone(),
-                specifiers: Vec::new(),
+                requests: Vec::new(),
                 targets: Vec::new(),
                 calls: ImportCalls::default(),
                 dynamic: Vec::new(),
@@ -359,13 +381,23 @@ impl Loading<'_> {
     }
 }
 
+/// What an import or re-export declaration requests.
+#[derive(Clone)]
+struct Request {
+    specifier: String,
+    /// The position of the specifier.
+    span: Span,
+    /// Whether it has the attribute `type: "json"`.
+    json: bool,
+}
+
 /// A module being loaded.
 struct Record {
     program: Program,
     path: PathBuf,
-    /// The specifiers it requests, in source order, without repeats.
-    specifiers: Vec<(String, Span)>,
-    /// The index of the record each of `specifiers` names.
+    /// What it requests, in source order, without repeats.
+    requests: Vec<Request>,
+    /// The index of the record each of `requests` names.
     targets: Vec<usize>,
     calls: ImportCalls,
     /// See [`Module::dynamic`].
@@ -377,7 +409,7 @@ struct Record {
 impl Record {
     fn new(program: Program, path: PathBuf) -> anyhow::Result<Self> {
         Ok(Self {
-            specifiers: requested(&program)?,
+            requests: requested(&program)?,
             calls: ImportCalls::of(&program),
             program,
             path,
@@ -390,7 +422,7 @@ impl Record {
     /// Turn it into a module that could not be loaded.
     fn fail(&mut self, error: Rejection) {
         self.program = Program::Module(swc_ecma_ast::Module::default());
-        self.specifiers.clear();
+        self.requests.clear();
         self.targets.clear();
         self.calls = ImportCalls::default();
         self.error = Some(error);
@@ -491,23 +523,56 @@ fn read_module(
         Some("tsx" | "jsx") => {
             return Err(fail(format!("{}: JSX/TSX is not supported", loader.label(path))).into());
         }
-        Some("json") => return Err(fail("JSON modules are not supported yet".to_owned()).into()),
         _ => Dialect::Js,
     };
     let label = loader.label(path);
     let src = loader
         .read(path)
         .map_err(|e| fail(format!("cannot read {label}: {e}")))?;
-    let program = sources.parse(&label, &src, dialect, Goal::Module)?;
+    let program = if is_json(path) {
+        json_program(&src)
+            .map_err(|e| fail(format!("SyntaxError: {label} is not valid JSON: {e}")))?
+    } else {
+        sources.parse(&label, &src, dialect, Goal::Module)?
+    };
     Record::new(program, path.to_owned())
 }
 
-/// The specifiers `program` requests, in source order, without repeats.
-fn requested(program: &Program) -> anyhow::Result<Vec<(String, Span)>> {
+/// Whether the file at `path` is a JSON module.
+fn is_json(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension == "json")
+}
+
+/// The program of the JSON module `src` (`ParseJSONModule`), in which `JSON`
+/// is the intrinsic.
+fn json_program(src: &str) -> anyhow::Result<Program> {
+    let src = src.strip_prefix('\u{feff}').unwrap_or(src);
+    serde_json::from_str::<IgnoredAny>(src)?;
+    let program = format!("export default JSON.parse({});", string_literal(src));
+    parse(&program, Dialect::Js, Goal::Module)
+}
+
+/// The JavaScript string literal of `text`.
+pub(crate) fn string_literal(text: &str) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        if c.is_control() || matches!(c, '"' | '\\' | '\u{2028}' | '\u{2029}') {
+            _ = write!(out, "\\u{{{:x}}}", u32::from(c));
+        } else {
+            out.push(c);
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// What `program` requests, in source order, without repeats.
+fn requested(program: &Program) -> anyhow::Result<Vec<Request>> {
     let Program::Module(module) = program else {
         return Ok(Vec::new());
     };
-    let mut specifiers: Vec<(String, Span)> = Vec::new();
+    let mut requests: Vec<Request> = Vec::new();
     for item in &module.body {
         let ModuleItem::ModuleDecl(decl) = item else {
             continue;
@@ -531,19 +596,56 @@ fn requested(program: &Program) -> anyhow::Result<Vec<(String, Span)>> {
             },
             _ => continue,
         };
-        if with.is_some_and(|attributes| !attributes.props.is_empty()) {
-            return Err(CompileError::spanned(
-                decl.span(),
-                "import attributes are not supported yet",
-            )
-            .into());
-        }
+        let json = with.map_or(Ok(false), attributes)?;
         let specifier = src.value.to_string_lossy().into_owned();
-        if !specifiers.iter().any(|(known, _)| *known == specifier) {
-            specifiers.push((specifier, src.span));
+        let known = |r: &Request| r.specifier == specifier && r.json == json;
+        if !requests.iter().any(known) {
+            requests.push(Request {
+                specifier,
+                span: src.span,
+                json,
+            });
         }
     }
-    Ok(specifiers)
+    Ok(requests)
+}
+
+/// Whether the attributes `with` of a declaration are `type: "json"`, the only
+/// ones supported, rather than none.
+fn attributes(with: &ObjectLit) -> anyhow::Result<bool> {
+    let mut entries: Vec<(String, String, Span)> = Vec::new();
+    for prop in &with.props {
+        let entry = match prop {
+            PropOrSpread::Prop(prop) => match &**prop {
+                Prop::KeyValue(KeyValueProp { key, value }) => match (key, &**value) {
+                    (PropName::Ident(key), Expr::Lit(Lit::Str(value))) => {
+                        Some((key.sym.to_string(), value))
+                    }
+                    (PropName::Str(key), Expr::Lit(Lit::Str(value))) => {
+                        Some((key.value.to_string_lossy().into_owned(), value))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            },
+            PropOrSpread::Spread(_) => None,
+        };
+        let Some((key, value)) = entry else {
+            let msg = "SyntaxError: an import attribute must be a name and a string";
+            return Err(CompileError::spanned(prop.span(), msg).into());
+        };
+        if entries.iter().any(|(known, ..)| *known == key) {
+            let msg = format!("SyntaxError: duplicate import attribute '{key}'");
+            return Err(CompileError::spanned(prop.span(), msg).into());
+        }
+        entries.push((key, value.value.to_string_lossy().into_owned(), prop.span()));
+    }
+    let mut entries = entries.iter();
+    if let Some((key, value, span)) = entries.find(|(k, v, _)| k != "type" || v != "json") {
+        let msg = format!("SyntaxError: Import attribute '{key}: \"{value}\"' is not supported");
+        return Err(CompileError::spanned(*span, msg).into());
+    }
+    Ok(!with.props.is_empty())
 }
 
 /// The path `specifier`, requested at `span` by the module at `referrer`,
@@ -743,8 +845,8 @@ mod tests {
                 "cannot find module './x.js'",
             ),
             (
-                &[("/main.js", "import a from './x.json' with { type: 'json' }")],
-                "import attributes are not supported yet",
+                &[("/main.js", "import a from './x'"), ("/x.json", "1")],
+                "'./x' is a JSON module; import it with { type: \"json\" }",
             ),
         ] {
             let err = load(files).expect_err("should not load");

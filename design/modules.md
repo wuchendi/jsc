@@ -1,7 +1,7 @@
 # Phase 5d design: ECMAScript modules
 
-**Status: approved with the default of every question (§15); stages M0 to M3
-are implemented (DESIGN §7.11).** The implementation differs from this
+**Status: approved with the default of every question (§15); every stage
+is implemented (DESIGN §7.11).** The implementation differs from this
 document in:
 
 - **An evaluator only with top-level `await` or `import()`** (§3.3, Q5): the order and the
@@ -24,6 +24,8 @@ document in:
 - **`ns.x` is resolved at compile time** (§10.2) where `ns` cannot be shadowed;
   most programs then create no namespace object.
 - **Files**: `modules.rs` and `codegen/link.rs` instead of `modules/`.
+- **The JSON grammar check** (§8.2) is `serde_json`'s, not a validator of our
+  own.
 - **`file://` specifiers** (§2.2 rule 1) are not accepted.
 
 Design for the "ES modules" item of DESIGN §14 phase 5 (ECMA-262 §16.2

@@ -1356,7 +1356,7 @@ impl LowerCtx<'_> {
     ) -> anyhow::Result<IrNode> {
         // `Promise.resolve` / `reject` construct from `this`: only the
         // inline (never written) `Promise` keeps their `%Promise%` code.
-        let inline = self.shared.globals.inline(namespace);
+        let inline = self.inline_global(namespace);
         if !inline_member(namespace, key)
             || (namespace == "JSON" && args.len() > 1)
             || (namespace == "Promise" && !inline)
@@ -1469,7 +1469,7 @@ impl LowerCtx<'_> {
 
         if let Expr::Member(member) = callee_expr
             && let Some((namespace, key)) = self.namespace_member(member)
-            && self.shared.globals.inline(namespace)
+            && self.inline_global(namespace)
         {
             match (namespace, key) {
                 ("Math", "max") => {

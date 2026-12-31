@@ -5220,10 +5220,7 @@ it, §13: about 8 rows, e.g. `using-for-statement.js`,
 
 ### 7.11 Modules (phase 5d)
 
-Design: design/modules.md. Stages M0 (the module goal), M1 (the static graph,
-linking and namespace objects), M2 (top-level `await`) and M3 (`import()` and
-`import.meta`) are implemented. Import attributes are a spanned "not supported
-yet" error in a declaration and a rejection in `import()`.
+Design: design/modules.md, all of whose stages are implemented.
 
 - **Goal** (`frontend::Goal`). `Detect` parses as a Script; if that fails on an
   import / export declaration or `import.meta`, or the source is a valid
@@ -5290,6 +5287,14 @@ yet" error in a declaration and a rejection in `import()`.
   (none is a `TypeError`), awaits `evaluate(record)` and returns the namespace
   object. A script entry is lowered like a preload when there are such modules:
   they see its top level.
+- **JSON modules and import attributes** (`modules.rs`). The file `x.json` is a
+  JSON module; an import must give it the attribute `type: "json"`, and may give
+  that attribute to nothing else. No other attribute is supported. A violation
+  is a `SyntaxError`: a compile error for a declaration, a rejection for an
+  `import()` (`typed` and `hasJsonType` in `import.js`). The text is checked
+  against the JSON grammar when it is loaded, and the module is the program
+  `export default JSON.parse("…")`, in which `JSON` is the intrinsic
+  (`UnitKind::Json`, `Shared::pristine`).
 - **`import.meta`** is a call of a function added to the module, which creates
   the null-prototype object the first time. `url` is the `file:` URL of the
   canonical path, or of the path in `files`.
@@ -5688,7 +5693,9 @@ Each item below is current behaviour of this tree.
 **Input & semantics model**
 
 - TypeScript is type-stripped, never type-checked; `.tsx`/JSX is rejected.
-- Import attributes and JSON modules are not supported (§7.11).
+- Modules (§7.11): a specifier is a relative or absolute path, never a package
+  name; the only import attribute is `type: "json"`; `import defer`, source
+  phase imports and text or bytes modules are not supported.
 - `import()` finds only modules bundled at compile time (§7.11): a computed
   specifier that no literal of the importing file spells rejects, even if the
   file exists.
@@ -5974,9 +5981,8 @@ steps.
   `super` property assignment (phase 5a, done).
 - Early errors (phase 5c, done for strict scripts; the `eval` /
   `Function` / sloppy ones stay open, §13).
-- ES modules: `import`/`export` across files, bundled at compile time into one
-  module.
-- ES modules: see design/modules.md (stages M0-M2 done, §7.11; M3 and M4 open).
+- ES modules, bundled at compile time into one wasm module (phase 5d, done:
+  design/modules.md, §7.11).
 - `RegExp` (phase 5b, done: design/regexp.md, §6.2, §7.9); `BigInt`
   (phase 5b, done: §6.10).
 - Binary data: `ArrayBuffer`, typed arrays (incl. `Float16Array` and the

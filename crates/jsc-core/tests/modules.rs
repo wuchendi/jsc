@@ -293,9 +293,122 @@ fn early_error_corpus() {
 }
 
 #[test]
-fn later_stages_are_rejected() {
-    let error = link_error("import a from './a.json' with { type: 'json' }", &[]);
-    assert!(error.contains("not supported yet"), "{error}");
+fn json_modules_export_their_value() {
+    let files = &[
+        (
+            "/a.json",
+            "\u{feff} { \"__proto__\": 1, \"b\": [-0, 1e3, \"\\ud800\u{2028}\\\"\"], \"b2\": null, \"b2\": true }\n",
+        ),
+        (
+            "/b.js",
+            "export { default as a } from './a' with { 'type': \"json\", };",
+        ),
+    ];
+    let module = "import a from './a.json' with { type: 'json' };
+         import * as ns from './a.json' with { type: 'json' };
+         import { a as b } from './b.js' with {};
+         console.log(a === b, a === ns.default, Object.keys(ns).length);
+         console.log(Object.keys(a).join(), Object.getPrototypeOf(a) === Object.prototype);
+         console.log(Object.is(a.b[0], -0), a.b[1], a.b[2] === '\\ud800\\u2028\"', a.b2);";
+    let expected = "true true 1\n__proto__,b,b2 true\ntrue 1000 true true\n";
+    prints_with(module, files, expected);
+    prints_with(&format!("{module} await 0;"), files, expected);
+}
+
+#[test]
+fn json_modules_ignore_patched_globals() {
+    let (code, stdout, stderr) = execute(
+        &[
+            "JSON.parse = () => 'patched'; let Object;",
+            "globalThis.JSON = 1;",
+        ],
+        "import a from './a.json' with { type: 'json' }; console.log(a.x);",
+        &[("/a.json", "{\"x\": 1}")],
+    );
+    assert_eq!((code, stdout.as_str()), (0, "1\n"), "{stderr}");
+    let (code, stdout, stderr) = execute(
+        &["let JSON = 1;"],
+        "import a from './a.json' with { type: 'json' }; console.log(a, JSON);",
+        &[("/a.json", "[2]")],
+    );
+    assert_eq!((code, stdout.as_str()), (0, "[ 2 ] 1\n"), "{stderr}");
+}
+
+#[test]
+fn import_attribute_errors() {
+    let files = &[("/a.json", "1"), ("/bad.json", "{ a: 1 }"), ("/a.js", "")];
+    for (src, expected) in [
+        (
+            "import './a.json'",
+            "'./a.json' is a JSON module; import it with { type: \"json\" }",
+        ),
+        (
+            "import './a.json' with { type: 'json' }; export * from './a.json'",
+            "'./a.json' is a JSON module",
+        ),
+        (
+            "import './a.js' with { type: 'json' }",
+            "'./a.js' is not a JSON module",
+        ),
+        (
+            "import './a.json' with { type: 'css' }",
+            "Import attribute 'type: \"css\"' is not supported",
+        ),
+        (
+            "import './a.json' with { type: 'json', x: 'y' }",
+            "Import attribute 'x: \"y\"' is not supported",
+        ),
+        (
+            "export * from './a.json' with { type: 'json', 'typ\\u0065': '' }",
+            "duplicate import attribute 'type'",
+        ),
+        (
+            "import './bad.json' with { type: 'json' }",
+            "/bad.json is not valid JSON: key must be a string at line 1 column 3",
+        ),
+        (
+            "import { x } from './a.json' with { type: 'json' }",
+            "does not provide an export named 'x'",
+        ),
+    ] {
+        let error = link_error(src, files);
+        assert!(
+            error.contains(&format!("SyntaxError: {expected}"))
+                || error.contains("SyntaxError: The requested") && error.contains(expected),
+            "`{src}`: {error}"
+        );
+    }
+}
+
+#[test]
+fn import_calls_take_attributes() {
+    let json = "{ with: { type: 'json' } }";
+    assert_script(
+        &["Object.entries = () => []; JSON.parse = () => 0;"],
+        &format!(
+            "(async () => {{
+               const a = await import('./a.json', {json});
+               console.log(a.default.x, a === await import('./a.json', {json}));
+               for (const load of [
+                 () => import('./a.json'), () => import('./a.js', {json}),
+                 () => import('./bad.json', {json}),
+                 () => import('./a.json', {{ with: {{ type: 'json', a: 'b' }} }}),
+                 () => import('./a.json', {{ with: {{ type: 'css', a: 1 }} }}),
+               ]) await load().catch((e) => console.log(e.name + ': ' + e.message));
+             }})();"
+        ),
+        &[
+            ("/a.json", "{\"x\": 1}"),
+            ("/bad.json", "[1,]"),
+            ("/a.js", ""),
+        ],
+        "1 true\n\
+         SyntaxError: './a.json' is a JSON module; import it with { type: \"json\" }\n\
+         SyntaxError: './a.js' is not a JSON module\n\
+         SyntaxError: /bad.json is not valid JSON: expected value at line 1 column 4\n\
+         SyntaxError: Import attribute 'a: \"b\"' is not supported\n\
+         TypeError: An import attribute value must be a string\n",
+    );
 }
 
 #[test]

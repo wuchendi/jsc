@@ -37,8 +37,6 @@ tail-call-optimization
 decorators
 
 # Module loading extensions
-import-attributes
-json-modules
 source-phase-imports*
 import-defer
 export-defer
