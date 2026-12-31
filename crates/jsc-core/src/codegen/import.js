@@ -6,9 +6,9 @@
 // `import(specifier, options)` in the program `referrer`.
 async function load(referrer, specifier, options) {
   const name = `${specifier}`
-  if (options !== undefined) check(options)
+  const json = options !== undefined && hasJsonType(options)
   await undefined
-  const module = find(referrer, name)
+  const module = find(referrer, name, json)
   await evaluate(module)
   return module.namespace
 }
@@ -19,13 +19,25 @@ function isObject(value) {
   )
 }
 
-// No import attribute is supported.
-function check(options) {
+// `module`, which is a JSON module when `isJson`, if it is imported as one
+// exactly then.
+function typed(module, isJson, name, json) {
+  if (isJson === json) return module
+  throw new SyntaxError(
+    isJson
+      ? `'${name}' is a JSON module; import it with { type: "json" }`
+      : `'${name}' is not a JSON module`,
+  )
+}
+
+// Whether `options` holds the attribute `type: "json"`, the only one
+// supported.
+function hasJsonType(options) {
   if (!isObject(options)) {
     throw new TypeError('The second argument of import() must be an object')
   }
   const attributes = options.with
-  if (attributes === undefined) return
+  if (attributes === undefined) return false
   if (!isObject(attributes)) {
     throw new TypeError("The 'with' option of import() must be an object")
   }
@@ -35,9 +47,14 @@ function check(options) {
       throw new TypeError('An import attribute value must be a string')
     }
   }
-  if (entries.length > 0) {
-    throw new SyntaxError(
-      `Import attribute '${entries[0][0]}' is not supported`,
-    )
+  for (let i = 0; i < entries.length; i++) {
+    const key = entries[i][0]
+    const value = entries[i][1]
+    if (key !== 'type' || value !== 'json') {
+      throw new SyntaxError(
+        `Import attribute '${key}: "${value}"' is not supported`,
+      )
+    }
   }
+  return entries.length > 0
 }

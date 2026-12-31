@@ -799,9 +799,12 @@ impl<'a> LowerCtx<'a> {
     /// Whether `name.m(..)` / `name.k` keep the inline namespace code: `name`
     /// is the unshadowed global, sealed and never escaping.
     pub(super) fn inline_namespace(&mut self, name: &str) -> bool {
-        self.resolve(name).is_none()
-            && self.decl_func(name).is_none()
-            && self.shared.globals.inline(name)
+        self.resolve(name).is_none() && self.decl_func(name).is_none() && self.inline_global(name)
+    }
+
+    /// [`Self::inline_namespace`] for a `name` that no binding shadows.
+    pub(super) fn inline_global(&self, name: &str) -> bool {
+        self.shared.pristine || self.shared.globals.inline(name)
     }
 
     /// The read expression for a resolved access.

@@ -11,7 +11,7 @@ use swc_ecma_visit::{VisitMut, VisitMutWith};
 
 use super::link::{Links, Target};
 use crate::frontend::{Dialect, Goal, Program, parse};
-use crate::modules::{Graph, Module, Rejection};
+use crate::modules::{Graph, Module, Rejection, string_literal};
 
 /// The hidden binding of a module holding its body function, which no source
 /// code can name.
@@ -88,41 +88,31 @@ pub(super) fn program(
 }
 
 /// Write the function returning the record of the module that `import(name)`
-/// in the program `referrer` names.
+/// in the program `referrer` names, `json` telling whether it has the attribute
+/// `type: "json"`.
 fn write_find(text: &mut String, modules: &[Module], errors: &[Option<Rejection>]) {
-    text.push_str("function find(referrer, name) {\nlet from;\n");
+    text.push_str("function find(referrer, name, json) {\nlet from;\n");
     for (id, module) in modules.iter().enumerate().filter(|(_, m)| m.imports) {
         _ = writeln!(text, "if (referrer === {id}) {{");
         for (specifier, target) in &module.dynamic {
             let target = target.as_ref().map_err(Clone::clone);
             let target = target.and_then(|&id| errors[id].clone().map_or(Ok(id), Err));
-            _ = write!(text, "if (name === {}) ", literal(specifier));
+            _ = write!(text, "if (name === {}) ", string_literal(specifier));
             _ = match target {
-                Ok(target) => writeln!(text, "return m{target};"),
+                Ok(target) => {
+                    let is_json = modules[target].json;
+                    writeln!(text, "return typed(m{target}, {is_json}, name, json);")
+                }
                 Err(Rejection { kind, message }) => {
-                    writeln!(text, "throw new {kind}({});", literal(&message))
+                    writeln!(text, "throw new {kind}({});", string_literal(&message))
                 }
             };
         }
-        _ = writeln!(text, "from = {};\n}}", literal(&module.label));
+        _ = writeln!(text, "from = {};\n}}", string_literal(&module.label));
     }
     text.push_str(
         "throw new TypeError(`Cannot find module '${name}' imported from '${from}'`);\n}\n",
     );
-}
-
-/// The string literal of `text`.
-fn literal(text: &str) -> String {
-    let mut out = String::from("\"");
-    for c in text.chars() {
-        if c.is_control() || matches!(c, '"' | '\\' | '\u{2028}' | '\u{2029}') {
-            _ = write!(out, "\\u{{{:x}}}", u32::from(c));
-        } else {
-            out.push(c);
-        }
-    }
-    out.push('"');
-    out
 }
 
 /// The modules an `import()` can name.
@@ -161,7 +151,7 @@ pub(super) fn replace_hidden_calls(
     if calls.meta {
         let text = format!(
             "var value; function meta() {{ return value ??= {{ __proto__: null, url: {} }}; }}",
-            literal(url)
+            string_literal(url)
         );
         let mut added = super::module::statements(&parse(&text, Dialect::Js, Goal::Script)?);
         added.visit_mut_with(&mut MetaNames);

@@ -134,11 +134,11 @@ Details are in [DESIGN.md](DESIGN.md).
 - **Strict-mode semantics only.** Sloppy-mode constructs such as `with` or assigning an undeclared variable are compile errors.
 - **Memory.** A precise mark-sweep collector frees unreachable blocks; the heap is capped at 512 MiB, and exhausting it throws a catchable `RangeError: out of memory`.
 - **`RegExp` without Annex B.** `RegExp` is complete for ES2026 (every flag including `v`, `\p{…}` over Unicode 17.0.0, lookbehind, named groups, modifiers, `RegExp.escape`), but has no Annex B pattern grammar (`/]/`, `\a` or octal escapes are `SyntaxError`s), no `RegExp.prototype.compile` and no legacy statics such as `RegExp.$1`; a match that needs more than 4 Mi backtrack entries throws `RangeError`.
-- **Missing built-ins.** No `SharedArrayBuffer` / `Atomics`, `Intl`, `eval` or the `Function` constructor. No JSON modules or bare specifiers (`import 'lodash'`) yet. `import()` only finds modules bundled at compile time: those named by a string literal of the importing file.
+- **Missing built-ins.** No `SharedArrayBuffer` / `Atomics`, `Intl`, `eval` or the `Function` constructor. No bare specifiers (`import 'lodash'`) yet. `import()` only finds modules bundled at compile time: those named by a string literal of the importing file.
 
 ## Roadmap
 
-The remaining language features (ES modules, …), performance work, and productization; see [DESIGN.md](DESIGN.md#14-roadmap).
+Performance work and productization; see [DESIGN.md](DESIGN.md#14-roadmap).
 
 ## License
 

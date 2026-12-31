@@ -202,7 +202,7 @@ impl LowerCtx<'_> {
         for (name, id) in &unit.top_vars {
             let local = self.declare(name, true, *id);
             self.frame().var_ids.insert(*id);
-            if !unit.module || self.module_slot_for_local(local).is_none() {
+            if !unit.kind.is_module() || self.module_slot_for_local(local).is_none() {
                 self.push_binding(local, IrNode::Undefined, out);
             }
         }
