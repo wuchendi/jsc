@@ -240,8 +240,13 @@ pub(crate) const OBJ_PROTO_OFFSET: u32 = 8;
 /// `proto` — so every kind payload begins 8-byte aligned here.
 pub(crate) const OBJ_PREFIX_SIZE: u32 = 16;
 
+/// The number `K` of positional argument slots of the uniform ABI. The
+/// arguments of a call that passes more travel in `$__spread_args` (DESIGN.md
+/// §4.3).
+pub(crate) const ARG_SLOTS: u32 = 4;
+
 /// The number of trailing (non-positional) parameters every user function carries
-/// under the uniform ABI, appended after the `K = max_arity` positional argument
+/// under the uniform ABI, appended after the [`ARG_SLOTS`] positional argument
 /// slots: the closure **environment** slot, then the **argument count**.
 /// The shared wasm signature is therefore `(a0..a_{K-1}, env, argc) -> i64`
 /// (all `i64`), so a single `call_indirect` type still serves every function. The

@@ -1416,7 +1416,6 @@ mod regexp_vm {
             .collect(),
             functions: Vec::new(),
             module_cells: 0,
-            arity: 0,
         };
         // Lay out under the disposal scope `emit` enters, held until after
         // `emit` returns, so the baked addresses match the module.

@@ -6627,7 +6627,6 @@ mod tests {
             stmts: Vec::new(),
             functions: Vec::new(),
             module_cells: 0,
-            arity: 2,
         };
         let options = super::super::CompileOptions::default();
         assert_eq!(

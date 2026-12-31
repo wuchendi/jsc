@@ -851,11 +851,10 @@ fn lowers_function_declaration_and_call() {
     // remains at the top level.
     assert_eq!(program.functions.len(), 1);
     let func = &program.functions[0];
-    // Uniform ABI (env-last): `max_arity` (= 2) argument slots (locals 0, 1),
-    // then the env slot (local 2) and the argument-count slot (local 3),
-    // so `a`/`b` are locals 0/1 and `params` is 4.
-    assert_eq!(func.params, 4);
-    assert_eq!(func.locals, 4);
+    // Uniform ABI (env-last): four argument slots (locals 0 to 3), then the
+    // env slot and the argument-count slot, so `a`/`b` are locals 0/1.
+    assert_eq!(func.params, 6);
+    assert_eq!(func.locals, 6);
     assert_eq!(
         func.body,
         vec![IrStmt::Return(Some(IrNode::Binary {
@@ -1027,12 +1026,12 @@ fn arrow_single_and_parenthesized_params_bind_identically() {
 }
 
 #[test]
-fn arrow_arity_widens_the_uniform_abi() {
-    // A three-parameter arrow widens `K` to 3, so every lifted function has
-    // `params = 3 args + env + argc = 5`, shared across mixed-arity arrows.
-    let program = lower_src("let f=(a,b,c)=>a+b+c; let g=x=>x").expect("lower");
+fn every_function_has_the_uniform_abi() {
+    // However many parameters it declares, a function has four argument slots,
+    // env and argc.
+    let program = lower_src("let f=(a,b,c,d,e)=>a+e; let g=x=>x").expect("lower");
     assert_eq!(program.functions.len(), 2);
-    assert!(program.functions.iter().all(|f| f.params == 5));
+    assert!(program.functions.iter().all(|f| f.params == 6));
 }
 
 #[test]

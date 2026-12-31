@@ -40,7 +40,7 @@ pub(super) fn build_type_and_function_sections<'a>(
     // every function's `params` is the K argument slots plus the
     // ABI_TRAILING_PARAMS (env, argc) slots.
     let fn_type: u32 = 1;
-    let max_args = program.arity;
+    let max_args = abi::ARG_SLOTS;
     let leading = max_args + ABI_TRAILING_PARAMS; // K args + env + argc
     types
         .ty()
@@ -511,8 +511,8 @@ pub(super) fn collect_strings(program: &IrProgram) -> (StrOffsets, i32) {
         .into_iter()
         .filter(|b| binary || !b.is_binary())
         .filter(|b| disposal || !b.is_disposal())
-        .filter_map(|b| builtins::fragment(b, program.arity))
-        .chain(builtins::fragments(program.arity, binary, gates))
+        .filter_map(|b| builtins::fragment(b, abi::ARG_SLOTS))
+        .chain(builtins::fragments(abi::ARG_SLOTS, binary, gates))
         .collect();
     // `"length"` is always interned: the property helpers compare a key against
     // it to resolve a string's or array's exotic `length`.

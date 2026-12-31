@@ -2744,9 +2744,6 @@ pub struct IrProgram {
     pub functions: Vec<IrFunction>,
     /// The number of module cells ([`IrNode::ModuleCell`] slots `0..module_cells`).
     pub module_cells: u32,
-    /// The fixed positional-argument arity `K` of the uniform function ABI
-    /// (every function's `params` is `K` plus the trailing env and argc).
-    pub arity: u32,
 }
 
 /// The goal of the program `main` runs last.

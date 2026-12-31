@@ -11,12 +11,11 @@ use std::collections::HashSet;
 use swc_ecma_ast::{
     AssignExpr, AssignTarget, BinExpr, BinaryOp, CallExpr, Callee, Class, Constructor, Expr,
     ForHead, Function, GetterProp, Ident, IdentName, MemberExpr, MemberProp, NewExpr, Program,
-    SetterProp, SimpleAssignTarget, Str, TaggedTpl, UnaryExpr, UnaryOp, UpdateExpr,
+    SetterProp, SimpleAssignTarget, Str, UnaryExpr, UnaryOp, UpdateExpr,
 };
 use swc_ecma_visit::{Visit, VisitWith};
 
-use super::op::inline_member;
-use crate::ir::{BuiltinCtor, ErrorKind};
+use crate::ir::ErrorKind;
 
 /// The global objects whose members have inline fast paths.
 pub(super) const NAMESPACES: [&str; 6] = ["Math", "JSON", "console", "Object", "Promise", "Date"];
@@ -78,10 +77,6 @@ pub(super) struct GlobalFacts {
     escaped: HashSet<String>,
     /// Names read in any form.
     referenced: HashSet<String>,
-    /// Some namespace member is read as a value rather than called.
-    member_value: bool,
-    /// The widest argument list of any call or `new`.
-    max_call_args: usize,
     /// Some [`PROTOTYPE_REACHING`] name occurs.
     reaches_prototypes: bool,
 }
@@ -131,26 +126,6 @@ impl GlobalFacts {
     /// no builtin prototype can be reached and mutated.
     pub(super) fn intrinsics_sealed(&self) -> bool {
         !self.reaches_prototypes
-    }
-
-    /// Whether a builtin namespace method or constructor can be called
-    /// through its value. The builtins see their arguments in the `K`
-    /// positional slots, so `K` must then cover the widest call
-    /// ([`Self::call_arity`]).
-    pub(super) fn reaches_builtins(&self) -> bool {
-        self.global == GlobalUse::Open
-            || self.member_value
-            || NAMESPACES
-                .iter()
-                .any(|n| self.referenced.contains(*n) && !self.inline(n))
-            || BuiltinCtor::ALL
-                .iter()
-                .any(|c| self.escaped.contains(c.name()))
-    }
-
-    /// The widest argument list of any call or `new`.
-    pub(super) fn call_arity(&self) -> usize {
-        self.max_call_args
     }
 }
 
@@ -223,9 +198,6 @@ impl Visit for Scan {
             Expr::Member(member) => match Self::static_member_obj(member) {
                 Some(name) if self.target => self.read(name, true),
                 Some(name) => {
-                    if NAMESPACES.contains(&name) {
-                        self.facts.member_value = true;
-                    }
                     self.read(name, false);
                     member.prop.visit_with(self);
                 }
@@ -236,7 +208,6 @@ impl Visit for Scan {
     }
 
     fn visit_call_expr(&mut self, call: &CallExpr) {
-        self.facts.max_call_args = self.facts.max_call_args.max(call.args.len());
         let Callee::Expr(callee) = &call.callee else {
             call.visit_children_with(self);
             return;
@@ -250,14 +221,6 @@ impl Visit for Scan {
             self.read(name, false);
             if let Expr::Member(member) = callee.as_ref() {
                 member.prop.visit_with(self);
-                // A namespace member without inline code is called through
-                // its value.
-                if let MemberProp::Ident(key) = &member.prop
-                    && NAMESPACES.contains(&name)
-                    && !inline_member(name, key.sym.as_ref())
-                {
-                    self.facts.member_value = true;
-                }
             }
             call.args.visit_with(self);
         } else {
@@ -265,15 +228,8 @@ impl Visit for Scan {
         }
     }
 
-    fn visit_tagged_tpl(&mut self, tagged: &TaggedTpl) {
-        // The template object plus one argument per substitution.
-        self.facts.max_call_args = self.facts.max_call_args.max(tagged.tpl.exprs.len() + 1);
-        tagged.visit_children_with(self);
-    }
-
     fn visit_new_expr(&mut self, new: &NewExpr) {
         let args = new.args.as_ref().map_or(0, Vec::len);
-        self.facts.max_call_args = self.facts.max_call_args.max(args);
         if let Expr::Ident(id) = new.callee.as_ref()
             && syntactic_new(id.sym.as_ref(), args)
         {

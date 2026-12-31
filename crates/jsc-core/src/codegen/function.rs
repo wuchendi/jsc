@@ -8,7 +8,7 @@ use crate::error::CompileError;
 /// Lower a single top-level function declaration into an [`IrFunction`].
 ///
 /// The locals are laid out for the uniform ABI: locals `0..K` are the fixed
-/// positional-argument slots (`K = max_arity`; the source parameters bind to
+/// positional-argument slots ([`ARG_SLOTS`]; the source parameters bind to
 /// the first of them, surplus slots stay unused), local `K` is the **env slot**
 /// (`undefined` for a non-capturing function), and body-declared locals follow.
 /// Every function therefore shares the one wasm signature
@@ -203,9 +203,10 @@ impl LowerCtx<'_> {
     }
 
     /// Declare the parameters `param_pats` in the current frame and lay out
-    /// its uniform-ABI slots: parameters bind to locals `0..`, padded to
-    /// `K = max_arity`, then the env slot (local `K`) and the argument-count
-    /// slot (local `K + 1`). The names a destructuring or rest parameter
+    /// its uniform-ABI slots: the first `K` = [`ARG_SLOTS`] parameters bind to
+    /// locals `0..K`, then the env slot (local `K`) and the argument-count
+    /// slot (local `K + 1`). A later parameter is an ordinary local, which the
+    /// prologue loads from the spread argument array. The names a destructuring or rest parameter
     /// binds are declared too, so a default resolves every parameter (DESIGN.md
     /// §7.4). Returns the [`Params`] still to bind (see [`Self::bind_params`])
     /// and the prologue moving each captured parameter's incoming value into a
@@ -225,6 +226,10 @@ impl LowerCtx<'_> {
         };
         let mut boxed_params = Vec::new();
         for (i, pat) in param_pats.iter().enumerate() {
+            if self.frame().next == ARG_SLOTS {
+                self.fresh();
+                self.fresh();
+            }
             let (ident, default) = match pat {
                 Pat::Ident(ident) => (ident, None),
                 Pat::Assign(assign) => match assign.left.as_ref() {
@@ -302,18 +307,16 @@ impl LowerCtx<'_> {
                 arg: None,
             });
         }
-        let k = u32::try_from(self.shared.max_arity).unwrap_or(u32::MAX);
-        while self.frame().next < k {
+        let positional = self.frame().next;
+        while self.frame().next < ARG_SLOTS + ABI_TRAILING_PARAMS {
             self.fresh();
         }
-        self.fresh();
-        self.fresh();
 
         // Mark this frame as a function scope so a body `this` binds here;
         // the `this` slot itself is allocated lazily, only if the body reads it.
         self.frame().allows_this = true;
 
-        let mut prologue = Vec::new();
+        let mut prologue = self.load_overflow_params(positional);
         for bind in &mut params.binds {
             if let ParamBind::Ident { local, arg, .. } = bind
                 && boxed_params.contains(local)
@@ -376,6 +379,40 @@ impl LowerCtx<'_> {
         Ok((params, prologue))
     }
 
+    /// The prologue loading the parameters past the argument slots, the locals
+    /// after the uniform ABI's up to `end`, from the spread argument array.
+    fn load_overflow_params(&mut self, end: u32) -> Vec<IrStmt> {
+        let first = ARG_SLOTS + ABI_TRAILING_PARAMS;
+        if end <= first {
+            return Vec::new();
+        }
+        let n = self.fresh();
+        let spread = self.spread_args_local();
+        let mut out = vec![IrStmt::Decl {
+            local: n,
+            init: IrNode::ArgCount(ARG_SLOTS + 1),
+        }];
+        for local in first..end {
+            let index = IrNode::Num(f64::from(local - ABI_TRAILING_PARAMS));
+            out.push(IrStmt::Decl {
+                local,
+                init: IrNode::Ternary {
+                    cond: Box::new(IrNode::Binary {
+                        op: BinOp::Lt,
+                        lhs: Box::new(index.clone()),
+                        rhs: Box::new(IrNode::Local(n)),
+                    }),
+                    then_branch: Box::new(IrNode::Index {
+                        obj: Box::new(IrNode::Local(spread)),
+                        index: Box::new(index),
+                    }),
+                    else_branch: Box::new(IrNode::Undefined),
+                },
+            });
+        }
+        out
+    }
+
     /// Bind the declared parameters `params` into `body`, left to right
     /// (after capture-boxing, so a defaulted cell param reads/writes its boxed
     /// cell): each identifier's default guard, the trailing rest array, each
@@ -387,7 +424,6 @@ impl LowerCtx<'_> {
         params: Params<'_>,
         body: &mut Vec<IrStmt>,
     ) -> anyhow::Result<()> {
-        let k = u32::try_from(self.shared.max_arity).unwrap_or(u32::MAX);
         let pending = if params.tdz {
             params.ids.iter().copied().collect()
         } else {
@@ -397,7 +433,7 @@ impl LowerCtx<'_> {
             tdz: params.tdz,
             pending,
         });
-        let result = self.bind_params_in_order(params.binds, k, body);
+        let result = self.bind_params_in_order(params.binds, body);
         self.frame().binding = None;
         result
     }
@@ -405,7 +441,6 @@ impl LowerCtx<'_> {
     fn bind_params_in_order(
         &mut self,
         binds: Vec<ParamBind<'_>>,
-        k: u32,
         body: &mut Vec<IrStmt>,
     ) -> anyhow::Result<()> {
         for bind in binds {
@@ -436,7 +471,7 @@ impl LowerCtx<'_> {
                 // Trailing rest parameter: gather the surplus arguments into a
                 // real array bound to the rest name (or destructured by its
                 // pattern).
-                ParamBind::Rest(rest_pat, p) => self.lower_rest_param(rest_pat, p, k, body)?,
+                ParamBind::Rest(rest_pat, p) => self.lower_rest_param(rest_pat, p, body)?,
                 // Destructuring parameters: each temp slot holds the incoming
                 // argument; apply an optional parameter-level default, then
                 // destructure it into the named locals by reusing the
@@ -523,7 +558,7 @@ impl LowerCtx<'_> {
     /// `arguments`, `__spread_args`) and return the [`IrFunction`] with this
     /// frame's environment layout.
     pub(super) fn finish_function(&mut self, mut body: Vec<IrStmt>) -> (IrFunction, Vec<u32>) {
-        let k = u32::try_from(self.shared.max_arity).unwrap_or(u32::MAX);
+        let k = ARG_SLOTS;
         let derived = self.frame().derived();
         // If the body read `this`, prepend the prologue snapshot as the VERY FIRST
         // statement: `this_slot = __this`, so a nested `this.other()` that
@@ -565,7 +600,7 @@ impl LowerCtx<'_> {
         // body): built from the incoming slots before any parameter is boxed,
         // defaulted or assigned (unmapped semantics).
         if let Some(local) = self.frame().arguments_local {
-            let init = self.lower_arguments_object(local, k);
+            let init = self.lower_arguments_object(local);
             body.splice(0..0, init);
         }
         // A function gathering its arguments snapshots `__spread_args` first,
@@ -583,7 +618,7 @@ impl LowerCtx<'_> {
         let env_layout = self.frame().env.clone();
         (
             IrFunction {
-                params: k + 2,
+                params: k + ABI_TRAILING_PARAMS,
                 locals: self.frame().next,
                 body,
                 machine: None,
@@ -657,9 +692,9 @@ impl LowerCtx<'_> {
         &mut self,
         rest_pat: &Pat,
         p: u32,
-        k: u32,
         body: &mut Vec<IrStmt>,
     ) -> anyhow::Result<()> {
+        let k = ARG_SLOTS;
         let n = self.fresh();
         body.push(IrStmt::Decl {
             local: n,
@@ -687,7 +722,7 @@ impl LowerCtx<'_> {
         }
         // Arguments beyond the `K` slots come from the spread argument array.
         let spread = self.spread_args_local();
-        let overflow = self.overflow_loop(n, k, spread, |_, value| IrNode::ArrayPush {
+        let overflow = self.overflow_loop(n, k.max(p), spread, |_, value| IrNode::ArrayPush {
             local: tmp,
             value: Box::new(value),
         });
@@ -707,7 +742,8 @@ impl LowerCtx<'_> {
     /// `%Array.prototype.values%`, and the own
     /// properties `"0".."n-1"` holding every actual argument (slots `0..k`, then
     /// the spread overflow). Unmapped: the values are copied, never aliased.
-    fn lower_arguments_object(&mut self, local: u32, k: u32) -> Vec<IrStmt> {
+    fn lower_arguments_object(&mut self, local: u32) -> Vec<IrStmt> {
+        let k = ARG_SLOTS;
         let n = self.fresh();
         let mut out = vec![
             IrStmt::Decl {
@@ -755,8 +791,8 @@ impl LowerCtx<'_> {
     }
 
     /// `if (k < n) for (let i = k; i < n; i++) store(i, spread[i])`: hand each
-    /// argument beyond the `K` slots — only a spread call passes more than `K`
-    /// — from the spread argument array snapshot in `spread` to `store`. `n` is
+    /// argument from `k`, which is not below the number of slots, on
+    /// from the spread argument array snapshot in `spread` to `store`. `n` is
     /// the local holding the decoded argument count.
     fn overflow_loop(
         &mut self,
