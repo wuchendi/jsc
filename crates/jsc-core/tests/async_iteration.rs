@@ -330,9 +330,9 @@ fn from_async_awaits_a_sync_iterable_of_promises() {
     );
 }
 
-/// `Array.fromAsync` reached by a computed key with no wider call (`K = 0`):
-/// its reactions and the async-from-sync wrapper read the settled value
-/// from the spread argument array, fulfilled and rejected alike.
+/// `Array.fromAsync` reached by a computed key: its reactions and the
+/// async-from-sync wrapper read the settled value, fulfilled and rejected
+/// alike.
 #[test]
 fn from_async_through_a_computed_key_without_argument_slots() {
     assert_output(

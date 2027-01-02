@@ -1201,8 +1201,7 @@ fn escape_all_rules() {
 /// `AdvanceStringIndex`, and `RegExpBuiltinExec` at `lastIndex > length`
 /// returns `null` — through `RegExpCreate(undefined, "g")`, a `/(?:)/g`
 /// literal and `new RegExp("", "g")`. The bare-expression forms (no call
-/// with an argument, so `K = 0` and every argument of the Symbol methods
-/// goes through the spread argument array) are the ones the string suite
+/// with an argument) are the ones the string suite
 /// evaluates.
 #[test]
 fn empty_pattern_global_iteration_terminates() {
@@ -1249,10 +1248,8 @@ fn empty_pattern_global_iteration_terminates() {
     );
 }
 
-/// The `String` and `RegExp` methods called with no argument, each in a
-/// program whose argument-slot count `K` is `0` (no call passes an
-/// argument) or `1`: a builtin constructor run by `new` with arguments past
-/// `K` (the `@@matchAll` matcher `new C(R, flags)`, the `@@split` splitter
+/// The `String` and `RegExp` methods called with no argument: a
+/// builtin constructor run by `new` with a spread argument array (the `@@matchAll` matcher `new C(R, flags)`, the `@@split` splitter
 /// `new C(rx, flags + "y")`) reads them through the decoded construct
 /// marker, so the matcher keeps `g` (else `[..."ab".matchAll()]` never
 /// ended) and the splitter `y`.
@@ -1285,7 +1282,7 @@ fn zero_argument_string_regexp_methods() {
     assert_string("/e/[Symbol.replace]()", "undundefinedfined");
     assert_number("/a/[Symbol.split]().length", 1.0);
     assert_number("/e/[Symbol.split]().length", 3.0);
-    // K = 1: the splitter's flags (with `y`) are the construct's second
+    // The splitter's flags (with `y`) are the construct's second
     // argument.
     assert_string(r#""a,b,c".split(/,/).join("|")"#, "a|b|c");
     assert_number(r#""ab".replace(/(?:)/g).length"#, 29.0);

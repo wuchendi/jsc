@@ -440,7 +440,7 @@ fn keys_iterator(
     strings: &StrOffsets,
     helpers: Helpers<'_>,
 ) {
-    call_method(function, frame, l.keys, l.other, l.it, helpers);
+    call_method(function, l.keys, l.other, l.it, helpers);
     emit_is_object(function, l.it);
     wasm!(function; I32Eqz, If(BlockType::Empty));
     throw_type_error(function, frame, KEYS_NOT_OBJECT, strings, helpers);

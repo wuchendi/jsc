@@ -129,7 +129,6 @@ fn expr_program(node: IrNode) -> IrProgram {
         stmts: vec![IrStmt::Expr(node)],
         functions: Vec::new(),
         module_cells: 0,
-        arity: 0,
     }
 }
 
@@ -317,7 +316,6 @@ fn array_element_assignment_writes_slot_and_yields_value() {
         ],
         functions: Vec::new(),
         module_cells: 0,
-        arity: 0,
     };
     let bytes = emit(&program);
     validate(&bytes);
@@ -394,7 +392,6 @@ fn object_property_assignment_via_indexset_ir_updates_slot() {
         ],
         functions: Vec::new(),
         module_cells: 0,
-        arity: 0,
     };
     let bytes = emit(&program);
     validate(&bytes);
@@ -430,7 +427,6 @@ fn object_property_assignment_via_indexset_ir_missing_key_adds() {
         ],
         functions: Vec::new(),
         module_cells: 0,
-        arity: 0,
     };
     let bytes = emit(&program);
     validate(&bytes);
@@ -495,7 +491,6 @@ fn strings_laid_out_under_the_emit_scope_match_the_module() {
             .collect(),
         functions: Vec::new(),
         module_cells: 0,
-        arity: 0,
     };
     assert!(!super::program_has_disposal(&program), "the gate is closed");
     let _disposal = realm::DisposalScope::of(&program);
@@ -682,7 +677,6 @@ fn emits_valid_module_with_locals() {
         ],
         functions: Vec::new(),
         module_cells: 0,
-        arity: 0,
     };
     validate(&emit(&program));
 }
@@ -719,7 +713,6 @@ fn emits_valid_module_with_while_loop() {
         ],
         functions: Vec::new(),
         module_cells: 0,
-        arity: 0,
     };
     validate(&emit(&program));
 }
@@ -769,7 +762,6 @@ fn emits_valid_module_with_switch() {
         ],
         functions: Vec::new(),
         module_cells: 0,
-        arity: 0,
     };
     validate(&emit(&program));
 }
@@ -788,7 +780,6 @@ fn emits_valid_module_with_boxed_condition() {
         }],
         functions: Vec::new(),
         module_cells: 0,
-        arity: 0,
     };
     validate(&emit(&program));
 }
@@ -860,20 +851,19 @@ fn heap_blocks_write_the_type_byte_header() {
 #[test]
 fn emits_valid_module_with_function_and_call() {
     // `function add(a, b) { return a + b } add(40, 2)` under the uniform ABI
-    // (env-last): locals 0/1 are the argument slots, local 2 is the env slot,
-    // local 3 is the argument-count slot.
+    // (env-last): locals 0 to 3 are the argument slots, then env and argc.
     let program = IrProgram {
         entry: crate::ir::EntryKind::Script,
         locals: 0,
         module_cells: 0,
-        arity: 2,
         stmts: vec![IrStmt::Expr(IrNode::Call {
             func: 1,
             args: vec![IrNode::Num(40.0), IrNode::Num(2.0)],
         })],
         functions: vec![IrFunction {
-            params: 4,
-            locals: 4,
+            params: 6,
+            arity: 2,
+            locals: 6,
             body: vec![IrStmt::Return(Some(IrNode::Binary {
                 op: BinOp::Add,
                 lhs: Box::new(IrNode::Local(0)),
@@ -887,17 +877,54 @@ fn emits_valid_module_with_function_and_call() {
 }
 
 #[test]
+fn a_named_function_gets_a_direct_entry() {
+    let call = |args| IrStmt::Expr(IrNode::Call { func: 1, args });
+    let function = |body| IrFunction {
+        params: 6,
+        arity: 2,
+        locals: 6,
+        body: vec![IrStmt::Return(Some(body))],
+        machine: None,
+        info: crate::ir::FnInfo::default(),
+    };
+    let program = |body, args| IrProgram {
+        entry: crate::ir::EntryKind::Script,
+        locals: 0,
+        module_cells: 0,
+        stmts: vec![call(args)],
+        functions: vec![function(body)],
+    };
+
+    let (split, boxed) = super::direct::split(&program(IrNode::Local(0), vec![IrNode::Num(1.0)]));
+    assert_eq!(boxed, 1);
+    let params: Vec<u32> = split.functions.iter().map(|f| f.params).collect();
+    assert_eq!(params, [6, 2]);
+    assert_eq!(
+        split.stmts,
+        vec![IrStmt::Expr(IrNode::Call {
+            func: 2,
+            args: vec![IrNode::Num(1.0), IrNode::Undefined],
+        })]
+    );
+
+    // A receiver, or more arguments than parameters, takes the boxed entry.
+    for whole in [
+        program(IrNode::ThisGlobal, Vec::new()),
+        program(IrNode::Local(0), vec![IrNode::Undefined; 3]),
+    ] {
+        assert_eq!(super::direct::split(&whole), (whole, 1));
+    }
+}
+
+#[test]
 fn emits_valid_module_with_function_value_and_indirect_call() {
     // `function id(x){ return x } let f = id; f(42)` — a function value plus a
     // `call_indirect` through the funcref table. `id` is wasm function 1, so
-    // its table index is 0. Under the uniform ABI (env-last) its arity is 1
-    // (params = 1 arg slot + env + argc = 3; `x` is local 0, env is local 1,
-    // argc is local 2).
+    // its table index is 0. Under the uniform ABI (env-last) `x` is local 0.
     let program = IrProgram {
         entry: crate::ir::EntryKind::Script,
         locals: 1,
         module_cells: 0,
-        arity: 1,
         stmts: vec![
             IrStmt::Decl {
                 local: 0,
@@ -914,8 +941,9 @@ fn emits_valid_module_with_function_value_and_indirect_call() {
             }),
         ],
         functions: vec![IrFunction {
-            params: 3,
-            locals: 3,
+            params: 6,
+            arity: 2,
+            locals: 6,
             body: vec![IrStmt::Return(Some(IrNode::Local(0)))],
             machine: None,
             info: crate::ir::FnInfo::default(),
@@ -1592,9 +1620,8 @@ fn typed_array_bodies_validate() {
 
 #[test]
 fn typed_array_method_bodies_validate() {
-    // The `%TypedArray.prototype%` methods of stage T3b (DESIGN.md §7.9),
-    // under a small and a large arity `K` (arguments past `K` take the
-    // spread path); every body must stay valid wasm.
+    // The `%TypedArray.prototype%` methods of stage T3b (DESIGN.md §7.9):
+    // every body must stay valid wasm.
     let methods = "const t = new Int16Array([3, 1, 2]), u = new Float64Array(4);
         const cb = (v, i) => v > i;
         console.log(t.at(-1), t.copyWithin(0, 1), t.every(cb), t.fill(1, 1), t.filter(cb),
@@ -1605,9 +1632,6 @@ fn typed_array_method_bodies_validate() {
             t.subarray(1, 2), t.toLocaleString(), t.toReversed(), t.toSorted(), t.with(0, 9),
             t.toString === Array.prototype.toString, String(t));";
     validate(&compile(methods));
-    validate(&compile(&format!(
-        "function wide(a, b, c, d, e, f) {{ return a; }}\nwide();\n{methods}"
-    )));
 }
 
 #[test]
@@ -1730,8 +1754,9 @@ fn empty_program_helpers<R>(check: impl FnOnce(super::Helpers<'_>, &[u8]) -> R) 
         unicode: strings_end,
     };
     let unwind = std::cell::RefCell::new(super::Unwind::default());
+    let (split, boxed) = super::direct::split(&program);
     let (.., helpers, _) =
-        super::sections::build_type_and_function_sections(&program, &unwind, layout);
+        super::sections::build_type_and_function_sections(&split, boxed, &unwind, layout);
     check(helpers, &emit(&program))
 }
 
@@ -1867,8 +1892,9 @@ fn leaf_declarations_match_bodies() {
         unicode: strings_end,
     };
     let unwind = std::cell::RefCell::new(super::Unwind::default());
+    let (split, boxed) = super::direct::split(&program);
     let (.., helpers, _) =
-        super::sections::build_type_and_function_sections(&program, &unwind, layout);
+        super::sections::build_type_and_function_sections(&split, boxed, &unwind, layout);
     let bytes = emit(&program);
     let mut calls: Vec<Vec<u32>> = Vec::new();
     for payload in Parser::new(0).parse_all(&bytes) {
@@ -1908,8 +1934,9 @@ fn unicode_and_libm_leaves() {
         unicode: strings_end,
     };
     let unwind = std::cell::RefCell::new(super::Unwind::default());
+    let (split, boxed) = super::direct::split(&program);
     let (.., helpers, _) =
-        super::sections::build_type_and_function_sections(&program, &unwind, layout);
+        super::sections::build_type_and_function_sections(&split, boxed, &unwind, layout);
     let leaves = super::roots::leaf_set(helpers);
     let lookups = super::unicode::helper_graph(helpers);
     let math = super::libm::helper_graph(helpers);
@@ -1936,8 +1963,9 @@ fn number_conversion_leaves() {
         unicode: strings_end,
     };
     let unwind = std::cell::RefCell::new(super::Unwind::default());
+    let (split, boxed) = super::direct::split(&program);
     let (.., helpers, _) =
-        super::sections::build_type_and_function_sections(&program, &unwind, layout);
+        super::sections::build_type_and_function_sections(&split, boxed, &unwind, layout);
     let leaves = super::roots::leaf_set(helpers);
     for helper in [
         helpers.umul128(),
@@ -1980,8 +2008,9 @@ fn gc_page_helpers_are_leaves() {
         unicode: strings_end,
     };
     let unwind = std::cell::RefCell::new(super::Unwind::default());
+    let (split, boxed) = super::direct::split(&program);
     let (.., helpers, _) =
-        super::sections::build_type_and_function_sections(&program, &unwind, layout);
+        super::sections::build_type_and_function_sections(&split, boxed, &unwind, layout);
     let leaves = super::roots::leaf_set(helpers);
     for helper in [
         helpers.gc_take_pages(),
@@ -2089,16 +2118,14 @@ fn widen_stmts(stmts: &mut [IrStmt], pick: NodePick<'_>, extra: &[IrNode]) -> bo
     })
 }
 
-/// Lower `src` (whose widest call passes one argument, so `K = 1`), append
-/// the arguments `2, 3` to the first one-argument call node `pick` accepts
+/// Lower `src`, append the arguments `2` to `5` to the first one-argument call node `pick` accepts
 /// — the shape of an IR fragment a builtin builds — and run it. The callee
-/// gathers `...r` and completes with `r.length * 10 + r[2]`, so `33` proves
+/// gathers `...r` and completes with `r.length * 10 + r[4]`, so `55` proves
 /// every argument and the real `argc` reached it instead of the surplus
 /// being dropped.
 fn run_widened(src: &str, pick: NodePick<'_>) -> String {
     let mut program = lower_js(src);
-    assert_eq!(program.arity, 1, "the source fixes K = 1");
-    let extra = [IrNode::Num(2.0), IrNode::Num(3.0)];
+    let extra = [2.0, 3.0, 4.0, 5.0].map(IrNode::Num);
     let found = widen_stmts(&mut program.stmts, pick, &extra)
         || program
             .functions
@@ -2114,7 +2141,7 @@ fn run_widened(src: &str, pick: NodePick<'_>) -> String {
 /// every call node kind: direct, indirect, method, `super.m(..)` and `new`.
 #[test]
 fn ir_calls_past_k_pass_every_argument() {
-    let body = "return r.length * 10 + r[2];";
+    let body = "return r.length * 10 + r[4];";
     let cases: [(String, NodePick<'_>); 5] = [
         (format!("function f(...r) {{ {body} }} f(1)"), &|n| {
             matches!(n, IrNode::Call { .. })
@@ -2135,13 +2162,13 @@ fn ir_calls_past_k_pass_every_argument() {
             &|n| matches!(n, IrNode::ThisCall { .. }),
         ),
         (
-            "class C { constructor(...r) { this.v = r.length * 10 + r[2]; } } new C(1).v"
+            "class C { constructor(...r) { this.v = r.length * 10 + r[4]; } } new C(1).v"
                 .to_owned(),
             &|n| matches!(n, IrNode::Construct { spread: None, .. }),
         ),
     ];
     for (src, pick) in cases {
-        assert_eq!(run_widened(&src, pick), "33", "{src}");
+        assert_eq!(run_widened(&src, pick), "55", "{src}");
     }
 }
 
@@ -2159,8 +2186,9 @@ fn shaken_stubs<R>(src: &str, check: impl FnOnce(bool, super::Helpers<'_>, &[boo
         unicode: strings_end,
     };
     let unwind = std::cell::RefCell::new(super::Unwind::default());
+    let (split, boxed) = super::direct::split(&program);
     let (.., helpers, _) =
-        super::sections::build_type_and_function_sections(&program, &unwind, layout);
+        super::sections::build_type_and_function_sections(&split, boxed, &unwind, layout);
     let bytes = super::emit(
         &program,
         CompileOptions {

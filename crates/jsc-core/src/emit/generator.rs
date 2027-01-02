@@ -289,16 +289,9 @@ pub(super) fn emit_gen_drive<S: Sink>(
     set_running(function, true);
 
     // 3. Drive the state machine: SM(sent, gen, …, env = gen.env, argc = 2).
-    let k = helpers.max_args as usize;
     emit_node(sent, function, scratch, strings, helpers);
-    if k < 1 {
-        function.instruction(&Instruction::Drop);
-    }
     function.instruction(&Instruction::LocalGet(handle_slot));
-    if k < 2 {
-        function.instruction(&Instruction::Drop);
-    }
-    for _ in 2..k {
+    for _ in 2..ARG_SLOTS {
         function.instruction(&Instruction::I64Const(UNDEFINED_BITS));
     }
     // Trailing env argument: the generator's frame (its `env` field).
@@ -687,13 +680,12 @@ pub(super) fn emit_gen_to_array(helpers: Helpers<'_>, leaves: &LeafSet) -> Funct
     function.instruction(&Instruction::Call(helpers.new_array()));
     function.instruction(&Instruction::LocalSet(arr));
 
-    let k = helpers.max_args as usize;
     function.instruction(&Instruction::Block(BlockType::Empty)); // $exit (depth 1)
     function.instruction(&Instruction::Loop(BlockType::Empty)); // $L (depth 2)
     // val = SM(undefined, gen, …, env = gen.env, argc = 2).
     function.instruction(&Instruction::I64Const(UNDEFINED_BITS)); // a0 = sent
     function.instruction(&Instruction::LocalGet(gen_p)); // a1 = gen
-    for _ in 2..k {
+    for _ in 2..ARG_SLOTS {
         function.instruction(&Instruction::I64Const(UNDEFINED_BITS));
     }
     function.instruction(&Instruction::LocalGet(gen_p));
@@ -764,18 +756,10 @@ pub(super) fn emit_async_step(helpers: Helpers<'_>, leaves: &LeafSet) -> Functio
     let sent_p = 1;
 
     // Drive the state machine: SM(sent, gen, …, env = gen.env, argc = 2). Mirrors
-    // `emit_gen_resume` step 3 (an async generator forces K >= 2, so the drop
-    // guards never fire at runtime; they only keep the stub-arity cases valid).
-    let k = helpers.max_args as usize;
+    // `emit_gen_resume` step 3.
     function.instruction(&Instruction::LocalGet(sent_p));
-    if k < 1 {
-        function.instruction(&Instruction::Drop);
-    }
     function.instruction(&Instruction::LocalGet(gen_p));
-    if k < 2 {
-        function.instruction(&Instruction::Drop);
-    }
-    for _ in 2..k {
+    for _ in 2..ARG_SLOTS {
         function.instruction(&Instruction::I64Const(UNDEFINED_BITS));
     }
     // Trailing env argument: the generator's frame (its `env` field).

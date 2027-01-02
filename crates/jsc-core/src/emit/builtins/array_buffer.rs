@@ -155,10 +155,10 @@ pub(super) fn strings() -> impl Iterator<Item = &'static str> {
         .chain(crate::emit::binary::STRINGS)
 }
 
-/// The IR fragments the bodies emit with `K = k`, for the static-string
+/// The IR fragments the bodies emit, for the static-string
 /// scan.
-pub(super) fn fragments(k: u32) -> Vec<IrNode> {
-    let frame = Frame::new(k);
+pub(super) fn fragments() -> Vec<IrNode> {
+    let frame = Frame::new();
     vec![construct(frame, frame.y64(3), frame.y64(4))]
 }
 
@@ -343,20 +343,12 @@ fn new_buffer(function: &mut FnBuilder<'_>, frame: Frame, flags: u32, proto: u32
 }
 
 /// `Construct(c, [len])` for the constructor in i64 `c` and the length
-/// number in i64 `len`; with no positional slot (`K = 0`) the length goes in
-/// a spread argument array.
+/// number in i64 `len`.
 fn construct(frame: Frame, c: u32, len: u32) -> IrNode {
-    let len = IrNode::Local(len);
-    let (args, spread) = if frame.k == 0 {
-        let spread = IrNode::ArraySpread(vec![SpreadElem::Item(len)]);
-        (Vec::new(), Some(Box::new(spread)))
-    } else {
-        (vec![len], None)
-    };
     IrNode::Construct {
         callee: Box::new(IrNode::Local(c)),
-        args,
-        spread,
+        args: vec![IrNode::Local(len)],
+        spread: None,
         callee_local: frame.z64(2),
         this_local: frame.z64(3),
         reserve: 0,
@@ -413,8 +405,7 @@ fn emit_ctor(
     let (resizable, flags, data) = (frame.w32(0), frame.w32(1), frame.w32(2));
     wasm!(function; GlobalGet(NEW_TARGET_GLOBAL), LocalSet(nt));
     // The IR reader decodes the construct marker in `argc` for an argument
-    // past the `K` slots (a spread construct, or a species construct under
-    // `K = 0`).
+    // past the `K` slots (a spread construct).
     for (i, local) in [(0, len_v), (1, options)] {
         emit_node(
             &frame.body().arg(i),
@@ -425,7 +416,7 @@ fn emit_ctor(
         );
         wasm!(function; LocalSet(local));
     }
-    let requires_new = super::ctor::fragment(BuiltinCtor::ArrayBuffer, frame.k);
+    let requires_new = super::ctor::fragment(BuiltinCtor::ArrayBuffer);
     emit_drop(function, frame, &requires_new, strings, helpers);
     return_if_pending(function);
     to_index(

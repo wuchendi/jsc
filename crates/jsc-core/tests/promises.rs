@@ -1117,13 +1117,11 @@ fn thenable_assimilated_per_spec() {
 }
 
 /// A Promise subclass with the implicit `constructor(...args) { super(...args) }`
-/// works in a program with no positional argument slot (`K = 0`: no function
-/// declares a parameter, no call passes an argument). Its executor reaches the
-/// `Promise` constructor in the spread argument array: from
+/// works in a program where no function declares a parameter and no call passes
+/// an argument. Its executor reaches the `Promise` constructor from
 /// `NewPromiseCapability(C)` in `P.resolve()` / `P.reject()`, from the species
 /// construct of `then`, and from the subclass's `super(...args)`. Every value
-/// observed is `undefined` because passing any other value needs an argument,
-/// which widens `K`; an `await` consumes each promise, the rejection
+/// observed is `undefined`; an `await` consumes each promise, the rejection
 /// included, and the report rides an uncaught throw.
 #[test]
 fn subclass_capability_without_argument_slots() {
@@ -1146,8 +1144,7 @@ fn subclass_capability_without_argument_slots() {
     );
 }
 
-/// The same subclass with one argument slot (`K = 1`, below the two
-/// settlers): values flow through `then`, a subclass executor, and a
+/// The same subclass where calls pass one argument: values flow through `then`, a subclass executor, and a
 /// rejection.
 #[test]
 fn subclass_values_with_one_argument_slot() {

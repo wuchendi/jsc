@@ -1030,7 +1030,7 @@ pub(super) fn emit_group_by(
         emit_iterator_value(&rec, function, scratch, strings, helpers);
         wasm!(function; LocalSet(value));
         let args = [CallArg::Val(value), CallArg::Index(k)];
-        call_spilling(function, frame.k, spread, callback, None, &args, helpers);
+        call_spilling(function, spread, callback, None, &args, helpers);
         wasm!(function; LocalSet(key));
         emit_propagate_if_pending(function, helpers);
         add_to_group(function, map, [result, key, prop, group, value], helpers);

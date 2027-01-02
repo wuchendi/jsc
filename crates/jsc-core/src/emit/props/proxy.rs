@@ -178,7 +178,7 @@ fn if_no_trap(f: &mut FnBuilder<'_>, l: L, forward: impl FnOnce(&mut FnBuilder<'
 /// Call the trap with `this = handler` over `args` (every one passed, the
 /// surplus past `K` in a spread argument array) into `l.r`.
 fn call_trap(f: &mut FnBuilder<'_>, l: L, args: &[CallArg], ret: Ret, helpers: Helpers<'_>) {
-    call_spilling(f, helpers.max_args, l.spill, l.tr, Some(l.h), args, helpers);
+    call_spilling(f, l.spill, l.tr, Some(l.h), args, helpers);
     wasm!(f; LocalSet(l.r));
     check(f, ret);
 }

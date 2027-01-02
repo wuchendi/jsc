@@ -126,10 +126,10 @@ pub(in crate::emit) fn emit_promise_self_error(
     finish_builder(function)
 }
 
-/// The IR fragments the bodies emit, over the locals of `K = k`, for the
+/// The IR fragments the bodies emit, for the
 /// static-string scan.
-pub(super) fn fragments(k: u32) -> Vec<IrNode> {
-    let frame = Frame::new(k);
+pub(super) fn fragments() -> Vec<IrNode> {
+    let frame = Frame::new();
     let local = IrNode::Local(frame.i64(0));
     vec![
         catch_call(frame),
@@ -188,55 +188,24 @@ fn has_builtin_then(function: &mut FnBuilder<'_>, local: u32, helpers: Helpers<'
 /// `this.then(undefined, onRejected)` over the frame's locals.
 fn catch_call(frame: Frame) -> IrNode {
     let args = vec![IrNode::Undefined, IrNode::Local(frame.i64(1))];
-    method_then(frame, frame.i64(0), args, [frame.i64(3), frame.x64(0)])
+    method_then(frame.i64(0), args, [frame.i64(3), frame.x64(0)])
 }
 
 /// `this.then(...args)` (`Invoke`) over the frame's locals.
 fn invoke_then(frame: Frame, this: u32, args: Vec<IrNode>) -> IrNode {
-    method_then(frame, this, args, [frame.y64(2), frame.y64(3)])
+    method_then(this, args, [frame.y64(2), frame.y64(3)])
 }
 
 /// `Invoke(this, "then", args)` with the receiver kept in `obj_local` (and
-/// the method in `callee_local`). More arguments than the `K` slots (a
-/// two-handler `then` in a program whose widest call takes one) take the
-/// spread call, which passes the full `argc` and publishes the arguments past
-/// `K` for a builtin `then` reached through a subclass.
-fn method_then(
-    frame: Frame,
-    this: u32,
-    args: Vec<IrNode>,
-    [obj_local, callee_local]: [u32; 2],
-) -> IrNode {
-    let not_callable = CalleeError::not_a_function("then");
-    if args.len() <= frame.k as usize {
-        return IrNode::MethodCallUser {
-            obj: Box::new(IrNode::Local(this)),
-            key: Box::new(IrNode::Str("then".into())),
-            args,
-            obj_local,
-            callee_local,
-            not_callable,
-        };
-    }
-    let callee = IrNode::Seq(vec![
-        IrNode::Assign {
-            local: obj_local,
-            value: Box::new(IrNode::Local(this)),
-        },
-        IrNode::Index {
-            obj: Box::new(IrNode::Local(obj_local)),
-            index: Box::new(IrNode::Str("then".into())),
-        },
-    ]);
-    IrNode::CallSpread {
-        target: SpreadCallee::Method {
-            callee: Box::new(callee),
-            this_local: obj_local,
-            not_callable,
-        },
-        args: Box::new(IrNode::ArraySpread(
-            args.into_iter().map(SpreadElem::Item).collect(),
-        )),
+/// the method in `callee_local`).
+fn method_then(this: u32, args: Vec<IrNode>, [obj_local, callee_local]: [u32; 2]) -> IrNode {
+    IrNode::MethodCallUser {
+        obj: Box::new(IrNode::Local(this)),
+        key: Box::new(IrNode::Str("then".into())),
+        args,
+        obj_local,
+        callee_local,
+        not_callable: CalleeError::not_a_function("then"),
     }
 }
 
@@ -255,20 +224,12 @@ fn call(
     push_call(function, frame, f, undef, &args, helpers);
 }
 
-/// `Construct(c, [executor])` for the constructor in i64 `c`; with no
-/// positional slot (`K = 0`) the executor goes in a spread argument array.
+/// `Construct(c, [executor])` for the constructor in i64 `c`.
 fn construct(frame: Frame, c: u32, executor: u32) -> IrNode {
-    let executor = IrNode::Local(executor);
-    let (args, spread) = if frame.k == 0 {
-        let spread = IrNode::ArraySpread(vec![SpreadElem::Item(executor)]);
-        (Vec::new(), Some(Box::new(spread)))
-    } else {
-        (vec![executor], None)
-    };
     IrNode::Construct {
         callee: Box::new(IrNode::Local(c)),
-        args,
-        spread,
+        args: vec![IrNode::Local(executor)],
+        spread: None,
         callee_local: frame.y64(2),
         this_local: frame.y64(3),
         reserve: 0,
@@ -724,8 +685,8 @@ fn emit_try(
         Call(helpers.new_array()), LocalSet(args),
     );
     return_if_pending(function);
-    wasm!(function; LocalGet(count), I32Const(frame.k.cast_signed()), I32LeU, If(BlockType::Empty));
-    for slot in 1..frame.k {
+    wasm!(function; LocalGet(count), I32Const(ARG_SLOTS.cast_signed()), I32LeU, If(BlockType::Empty));
+    for slot in 1..ARG_SLOTS {
         wasm!(function; LocalGet(count), I32Const(slot.cast_signed()), I32GtU, If(BlockType::Empty), LocalGet(args));
         emit_array_elems(function);
         wasm!(function; LocalGet(slot), I64Store(elem_slot(u64::from(slot - 1))), End);
@@ -1324,7 +1285,7 @@ pub(super) fn emit_species(
     strings: &StrOffsets,
     helpers: Helpers<'_>,
 ) {
-    let env = frame.k;
+    let env = frame.env();
     let (a0, a1, v, undef) = (frame.i64(0), frame.i64(1), frame.i64(2), frame.i64(3));
     if let SpeciesOp::Getter(_) = op {
         wasm!(function; GlobalGet(THIS_GLOBAL));
@@ -1430,7 +1391,7 @@ fn emit_element(
     strings: &StrOffsets,
     helpers: Helpers<'_>,
 ) {
-    let env = frame.k;
+    let env = frame.env();
     let (a0, v, undef) = (frame.i64(0), frame.i64(2), frame.i64(3));
     let (state, values, settle, tmp) = (frame.x64(0), frame.y64(0), frame.y64(1), frame.y64(2));
     let keys = frame.y64(3);

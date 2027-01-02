@@ -384,7 +384,7 @@ New `crates/jsc-core/src/modules/` (`mod.rs`, `resolve.rs`, `link.rs`):
 
 - **Whole-graph facts.** `GlobalFacts::scan` runs over every module and
   preload script (the realm is shared: a write to `Array.prototype` in any
-  module unseals it for all). `arity.rs` scans every body for `K`.
+  module unseals it for all).
 - **Per-module scopes.** `Shared::funcs` and the capture analysis become
   per module (a function `f` in `a.js` and one in `b.js` are distinct);
   function indices stay program-wide. The `main_ctx` special cases of

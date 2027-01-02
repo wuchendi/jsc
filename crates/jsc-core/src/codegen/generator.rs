@@ -109,11 +109,8 @@ impl LowerCtx<'_> {
         span: swc_common::Span,
         callee: Option<IrNode>,
     ) -> anyhow::Result<(IrFunction, Vec<u32>)> {
-        // The uniform ABI arity `K`: forced to >= 2 when generators exist (see
-        // `has_state_machine`), so `(sent, gen)` fit the first two positional
-        // slots. `K + 2` = the full uniform param count (`K` args + env + argc).
-        let k = u32::try_from(self.shared.max_arity).unwrap_or(u32::MAX);
-        let uniform_params = k + 2;
+        // `(sent, gen)` take the first two positional slots.
+        let uniform_params = ARG_SLOTS + ABI_TRAILING_PARAMS;
 
         // The parameters bind in the constructor, when the function is called:
         // every parameter binding is a cell the body shares by reference.
@@ -131,6 +128,7 @@ impl LowerCtx<'_> {
             let pos = arrows.len();
             arrows.push(IrFunction {
                 params: 0,
+                arity: 0,
                 locals: 0,
                 body: Vec::new(),
                 machine: None,
@@ -177,6 +175,7 @@ impl LowerCtx<'_> {
             .any(|segment| matches!(segment.term, GenTerm::Yield { raw: true, .. }));
         self.shared.arrows.borrow_mut()[sm_pos] = IrFunction {
             params: uniform_params,
+            arity: 0,
             locals: sm_locals,
             body: Vec::new(),
             machine: Some(segments),

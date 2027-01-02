@@ -103,11 +103,10 @@ pub(super) fn strings() -> impl Iterator<Item = &'static str> {
         .chain(more_strings())
 }
 
-/// The IR fragments the bodies emit, over the argument slots of `K = k`, for
-/// the static-string scan.
-pub(super) fn fragments(k: u32) -> Vec<IrNode> {
-    let o = Frame::new(k).i64(0);
-    let body = Body::new(k);
+/// The IR fragments the bodies emit, for the static-string scan.
+pub(super) fn fragments() -> Vec<IrNode> {
+    let o = Frame::new().i64(0);
+    let body = Body::new();
     let mut nodes: Vec<IrNode> = [
         ArrayHofOp::Map,
         ArrayHofOp::Filter,
@@ -123,7 +122,7 @@ pub(super) fn fragments(k: u32) -> Vec<IrNode> {
         delete(o, o),
         strict_eq(o, o),
     ]);
-    nodes.extend(more_fragments(k));
+    nodes.extend(more_fragments());
     nodes
 }
 
@@ -1134,7 +1133,7 @@ pub(super) fn emit_to_string(
     wasm!(function; If(BlockType::Result(ValType::I64)));
     emit_accessor_call(function, join, this, None, base, helpers);
     wasm!(function; Else);
-    for _ in 0..frame.k {
+    for _ in 0..ARG_SLOTS {
         wasm!(function; I64Const(UNDEFINED_BITS));
     }
     wasm!(function;
@@ -1230,10 +1229,10 @@ fn more_strings() -> impl Iterator<Item = &'static str> {
         .chain(mutating_strings())
 }
 
-/// The IR fragments of the statics and the non-mutating methods, over the
-/// locals of `K = k`, for the static-string scan.
-fn more_fragments(k: u32) -> Vec<IrNode> {
-    let frame = Frame::new(k);
+/// The IR fragments of the statics and the non-mutating methods, for the
+/// static-string scan.
+fn more_fragments() -> Vec<IrNode> {
+    let frame = Frame::new();
     let o = frame.i64(0);
     vec![
         construct(frame, o, Some(o), SPECIES_NOT_CTOR),
@@ -1278,19 +1277,17 @@ pub(super) fn push_call(
     helpers: Helpers<'_>,
 ) {
     let spread = frame.scratch() + 38;
-    call_spilling(function, frame.k, spread, callee, Some(this), args, helpers);
+    call_spilling(function, spread, callee, Some(this), args, helpers);
 }
 
 /// Call the function in i64 `callee` with `this` = i64 `this` (`undefined`
-/// when `None`) over `args` under the arity `k`, leaving its result (or a
-/// pending throw). With more than `k` arguments, all of them go in a fresh
+/// when `None`) over `args`, leaving its result (or a pending throw). With more
+/// arguments than slots, all of them go in a fresh
 /// spread argument array (built in the rooted i64 local `spread`) published
 /// for the callee; when that allocation runs out of memory the callee is
-/// not called and `undefined` is left with the `RangeError` pending. With at
-/// most `k`, only the positional slots are pushed.
+/// not called and `undefined` is left with the `RangeError` pending.
 pub(in crate::emit) fn call_spilling(
     function: &mut FnBuilder<'_>,
-    k: u32,
     spread: u32,
     callee: u32,
     this: Option<u32>,
@@ -1302,7 +1299,7 @@ pub(in crate::emit) fn call_spilling(
         Some(CallArg::Index(local)) => index_value(function, *local),
         None => wasm!(function; I64Const(UNDEFINED_BITS)),
     };
-    let spill = args.len() > k as usize;
+    let spill = args.len() > ARG_SLOTS as usize;
     if spill {
         let n = i32::try_from(args.len()).unwrap_or(i32::MAX);
         wasm!(function;
@@ -1319,7 +1316,7 @@ pub(in crate::emit) fn call_spilling(
         }
         wasm!(function; LocalGet(spread), GlobalSet(SPREAD_ARGS_GLOBAL));
     }
-    for slot in 0..k {
+    for slot in 0..ARG_SLOTS {
         push(function, args.get(slot as usize));
     }
     if let Some(this) = this {
@@ -1865,12 +1862,11 @@ pub(super) fn emit_from_async(
         FromAsyncOp::Entry => from_async_entry(function, frame, helpers),
         FromAsyncOp::Run => from_async_run(function, frame, strings, helpers),
         FromAsyncOp::Resume | FromAsyncOp::Reject => {
-            // The settled value is argument 0: slot 0, or under `K = 0` the
-            // spread argument array `__invoke1` publishes.
+            // The settled value is argument 0.
             frame.arg(function, 0);
             wasm!(function;
                 LocalSet(reason),
-                LocalGet(frame.k), LocalTee(st64), I32WrapI64, LocalSet(st),
+                LocalGet(frame.env()), LocalTee(st64), I32WrapI64, LocalSet(st),
             );
             if op == FromAsyncOp::Resume {
                 wasm!(function; LocalGet(st), LocalGet(reason), I64Store(fa_slot(FA_VALUE)));
@@ -1885,7 +1881,7 @@ pub(super) fn emit_from_async(
         }
         FromAsyncOp::Rethrow => {
             wasm!(function;
-                LocalGet(frame.k), I32WrapI64, LocalSet(st),
+                LocalGet(frame.env()), I32WrapI64, LocalSet(st),
                 LocalGet(st), I64Load(fa_slot(FA_PROMISE)),
                 I32Const(abi::PROMISE_REJECTED),
                 LocalGet(st), I64Load(fa_slot(FA_VALUE)),
@@ -2032,7 +2028,7 @@ fn from_async_await(
     function.root_temp(TempClass::Jsval);
     emit_settler_value(
         slot(FromAsyncOp::Resume),
-        frame.k,
+        frame.env(),
         function,
         scratch,
         helpers,
@@ -2040,7 +2036,7 @@ fn from_async_await(
     function.root_temp(TempClass::Jsval);
     emit_settler_value(
         slot(FromAsyncOp::Reject),
-        frame.k,
+        frame.env(),
         function,
         scratch,
         helpers,
@@ -2308,7 +2304,7 @@ impl<'a> Run<'a> {
             helpers,
         );
         self.store(function, FA_TARGET, self.target);
-        iter::call_method(function, frame, method, self.source, result, helpers);
+        iter::call_method(function, method, self.source, result, helpers);
         emit_is_object(function, result);
         wasm!(function; I32Eqz, If(BlockType::Empty), LocalGet(self.is_async), If(BlockType::Empty));
         self.throw(function, async_iter::ASYNC_ITERATOR_NOT_OBJECT);
@@ -2398,7 +2394,7 @@ fn from_async_run(
     helpers: Helpers<'_>,
 ) {
     let run = Run::new(frame, strings, helpers);
-    wasm!(function; LocalGet(frame.k), I32WrapI64, LocalSet(run.st));
+    wasm!(function; LocalGet(frame.env()), I32WrapI64, LocalSet(run.st));
     run.load(function, FA_TARGET, run.target);
     run.load(function, FA_SOURCE, run.source);
     run.load(function, FA_NEXT, run.next);

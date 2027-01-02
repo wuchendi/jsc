@@ -493,9 +493,7 @@ pub(super) fn emit_new_array(helpers: Helpers<'_>, proto: i64, leaves: &LeafSet)
 /// [`super::emit_call_indirect`]'s env-last ABI: push the
 /// single real argument into slot `a0` (padding the remaining `K-1` positional
 /// slots with `undefined`), reset `this`, push the callee's own environment, the
-/// argument count (`1`), and the funcref-table index, then `call_indirect`
-/// (with `K = 0` the argument rides a one-element spread argument array
-/// instead). The
+/// argument count (`1`), and the funcref-table index, then `call_indirect`. The
 /// callback's result is left on the stack; a throw inside it sets `$exc_pending`
 /// (which the caller checks after the call), so no propagation is emitted here.
 /// The two `i64` params occupy locals 0/1; one extra `i32` local holds the
@@ -503,32 +501,13 @@ pub(super) fn emit_new_array(helpers: Helpers<'_>, proto: i64, leaves: &LeafSet)
 pub(super) fn emit_invoke1(helpers: Helpers<'_>, leaves: &LeafSet) -> Function {
     let mut function = helper_builder(leaves, &[ROOT_JS, ROOT_JS], &[RAW_I32]);
     let (callee, arg, base) = (0, 1, 2);
-    let k = helpers.max_args;
-    // With `K = 0` the argument has no positional slot: it goes in a fresh
-    // one-element spread argument array (built in `base` before `base` takes
-    // the callee), published for the callee like any call passing more than
-    // `K` arguments. When that allocation runs out of memory the callee is not
-    // called: `undefined` is returned with the `RangeError` pending.
-    if k == 0 {
-        wasm!(function;
-            I32Const(1), Call(helpers.new_array()), LocalSet(base),
-            GlobalGet(EXC_PENDING_GLOBAL),
-            If(BlockType::Empty), I64Const(UNDEFINED_BITS), Return, End,
-            LocalGet(base),
-        );
-        emit_array_elems(&mut function);
-        wasm!(function; LocalGet(arg), I64Store(elem_slot(0)));
-        emit_publish_spread_args(base, &mut function);
-    }
     // base = i32.wrap(callee).
     function.instruction(&Instruction::LocalGet(callee));
     function.instruction(&Instruction::I32WrapI64);
     function.instruction(&Instruction::LocalSet(base));
-    // K padded positional slots: `arg` fills `a0`, the rest are `undefined`.
-    if k >= 1 {
-        function.instruction(&Instruction::LocalGet(arg));
-    }
-    for _ in 1..k {
+    // The positional slots: `arg` fills `a0`, the rest are `undefined`.
+    function.instruction(&Instruction::LocalGet(arg));
+    for _ in 1..ARG_SLOTS {
         function.instruction(&Instruction::I64Const(UNDEFINED_BITS));
     }
     // A callback runs as a plain call: bind `this = undefined`.
@@ -564,13 +543,11 @@ pub(super) fn emit_invoke1(helpers: Helpers<'_>, leaves: &LeafSet) -> Function {
 /// (local `K`) holds the pair's shared `TYPE_ENV` block from
 /// `__promise_resolving`: `[promise, alreadyResolved]`. Once `alreadyResolved`
 /// is set it does nothing; else it sets it and calls
-/// `__promise_settle(promise, state, a0)` (`a0` is `undefined` when the ABI has
-/// no positional slot), which resolves per the spec. It returns `undefined`.
-/// `K = helpers.max_args`; no extra locals are declared.
+/// `__promise_settle(promise, state, a0)`, which resolves per the spec. It
+/// returns `undefined`.
 pub(super) fn emit_settler(state: i32, helpers: Helpers<'_>, leaves: &LeafSet) -> Function {
-    let k = helpers.max_args;
     let mut function = FnBuilder::new(leaves);
-    for _ in 0..=k {
+    for _ in 0..=ARG_SLOTS {
         function.param(ROOT_JS); // a0..a_{K-1}, env
     }
     function.param(RAW_I64); // argc
@@ -580,7 +557,7 @@ pub(super) fn emit_settler(state: i32, helpers: Helpers<'_>, leaves: &LeafSet) -
         memory_index: 0,
     };
     // `alreadyResolved`: a second call of either function is a no-op.
-    function.instruction(&Instruction::LocalGet(k));
+    function.instruction(&Instruction::LocalGet(ENV_LOCAL));
     function.instruction(&Instruction::I32WrapI64);
     function.instruction(&Instruction::I64Load(done));
     function.instruction(&Instruction::I64Const(TRUE_BITS));
@@ -589,11 +566,11 @@ pub(super) fn emit_settler(state: i32, helpers: Helpers<'_>, leaves: &LeafSet) -
     function.instruction(&Instruction::I64Const(UNDEFINED_BITS));
     function.instruction(&Instruction::Return);
     function.instruction(&Instruction::End);
-    function.instruction(&Instruction::LocalGet(k));
+    function.instruction(&Instruction::LocalGet(ENV_LOCAL));
     function.instruction(&Instruction::I32WrapI64);
     function.instruction(&Instruction::I64Const(TRUE_BITS));
     function.instruction(&Instruction::I64Store(done));
-    function.instruction(&Instruction::LocalGet(k));
+    function.instruction(&Instruction::LocalGet(ENV_LOCAL));
     function.instruction(&Instruction::I32WrapI64);
     function.instruction(&Instruction::I64Load(MemArg {
         offset: u64::from(abi::RESOLVING_PROMISE_OFFSET),
@@ -601,11 +578,7 @@ pub(super) fn emit_settler(state: i32, helpers: Helpers<'_>, leaves: &LeafSet) -
         memory_index: 0,
     }));
     function.instruction(&Instruction::I32Const(state));
-    if k >= 1 {
-        function.instruction(&Instruction::LocalGet(0)); // a0 = the resolution
-    } else {
-        function.instruction(&Instruction::I64Const(UNDEFINED_BITS));
-    }
+    function.instruction(&Instruction::LocalGet(0)); // a0 = the resolution
     function.instruction(&Instruction::Call(helpers.promise_settle()));
     // A resolving function returns `undefined`.
     function.instruction(&Instruction::I64Const(UNDEFINED_BITS));

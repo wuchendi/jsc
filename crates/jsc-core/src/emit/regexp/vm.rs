@@ -1416,7 +1416,6 @@ mod regexp_vm {
             .collect(),
             functions: Vec::new(),
             module_cells: 0,
-            arity: 0,
         };
         // Lay out under the disposal scope `emit` enters, held until after
         // `emit` returns, so the baked addresses match the module.
@@ -1430,7 +1429,8 @@ mod regexp_vm {
             unicode: strings_end,
         };
         let unwind = std::cell::RefCell::new(Unwind::default());
-        let (.., helpers, _) = build_type_and_function_sections(&program, &unwind, layout);
+        let (split, boxed) = crate::emit::direct::split(&program);
+        let (.., helpers, _) = build_type_and_function_sections(&split, boxed, &unwind, layout);
         let main = driver(
             helpers,
             address(pattern),

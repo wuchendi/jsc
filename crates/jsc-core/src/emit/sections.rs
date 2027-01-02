@@ -4,8 +4,8 @@ use registry::{Core, Group, Sig, Tail};
 
 /// Build the module's type and function sections and resolve the [`Helpers`].
 ///
-/// Function 0 is `main` (`() -> i64`, type 0). Every user function shares the ONE
-/// uniform-ABI signature `(a0..a_{K-1}, env, argc) -> i64` (type 1, `K = max_args`,
+/// Function 0 is `main` (`() -> i64`, type 0). Every boxed user function shares the ONE
+/// uniform-ABI signature `(a0..a_{K-1}, env, argc) -> i64` (type 1, `K` = [`ARG_SLOTS`],
 /// all `i64`), so a single `call_indirect` type serves them all; user function
 /// `i` (0-based) is wasm function `i + 1`. The runtime helpers follow, declared
 /// by [`registry::declare`].
@@ -22,6 +22,7 @@ const IMPORT_SIGS: [Sig; IMPORT_FUNC_COUNT as usize] = {
 
 pub(super) fn build_type_and_function_sections<'a>(
     program: &'a IrProgram,
+    boxed: usize,
     unwind: &'a RefCell<Unwind>,
     layout: FnLayout,
 ) -> (
@@ -35,25 +36,14 @@ pub(super) fn build_type_and_function_sections<'a>(
     types.ty().function([], [ValType::I64]); // type 0: main
     functions.function(0);
 
-    let n = program.functions.len();
-    // The uniform function type (type 1) and the fixed positional arity K:
-    // every function's `params` is the K argument slots plus the
-    // ABI_TRAILING_PARAMS (env, argc) slots.
-    let fn_type: u32 = 1;
-    let max_args = program.arity;
-    let leading = max_args + ABI_TRAILING_PARAMS; // K args + env + argc
-    types
-        .ty()
-        .function(vec![ValType::I64; leading as usize], [ValType::I64]);
-    for _ in 0..n {
-        functions.function(fn_type);
-    }
+    let n = boxed;
+    let fn_type = declare_user_functions(program, boxed, &mut types, &mut functions);
 
     // Every DEFINED function index is shifted up by IMPORT_FUNC_COUNT because the
     // WASI imports occupy the lowest function indices: `main` is function
     // `IMPORT_FUNC_COUNT`, user function `i` is `i + 1 + IMPORT_FUNC_COUNT`, and
     // the helpers follow in [`registry`] order.
-    let first = IMPORT_FUNC_COUNT + 1 + u32::try_from(n).unwrap_or(u32::MAX);
+    let first = IMPORT_FUNC_COUNT + 1 + u32::try_from(program.functions.len()).unwrap_or(u32::MAX);
     let core = |helper: Core| first + helper as u32;
     let has_binary = program_has_binary(program);
     let helpers = Helpers {
@@ -114,8 +104,6 @@ pub(super) fn build_type_and_function_sections<'a>(
         settle_resolve_slot: u32::try_from(n).unwrap_or(u32::MAX),
         settle_reject_slot: u32::try_from(n).unwrap_or(u32::MAX).saturating_add(1),
         fn_type,
-        max_args,
-        gathers_arguments: program_any(program, |n| matches!(n, IrNode::SpreadArgsGlobal)),
         // A proxy trap runs user code at any property access, as a getter
         // does (DESIGN.md §6.11); a BigInt typed-array element read may run
         // out of memory, leaving a `RangeError` pending (DESIGN.md §6.3); a
@@ -145,6 +133,40 @@ pub(super) fn build_type_and_function_sections<'a>(
     let import_types = std::array::from_fn(|i| import_types.get(i).copied().unwrap_or(0));
 
     (types, functions, helpers, import_types)
+}
+
+/// Declare the user functions of `program`, the first `boxed` under the uniform
+/// type (whose index this returns), and their types.
+fn declare_user_functions(
+    program: &IrProgram,
+    boxed: usize,
+    types: &mut TypeSection,
+    functions: &mut FunctionSection,
+) -> u32 {
+    // The uniform function type (type 1) and its `K` argument slots:
+    // every function's `params` is the K argument slots plus the
+    // ABI_TRAILING_PARAMS (env, argc) slots.
+    let fn_type: u32 = 1;
+    let leading = ARG_SLOTS + ABI_TRAILING_PARAMS; // K args + env + argc
+    types
+        .ty()
+        .function(vec![ValType::I64; leading as usize], [ValType::I64]);
+    for _ in 0..boxed {
+        functions.function(fn_type);
+    }
+    // A direct function takes exactly its own parameters: one type per count.
+    let mut direct_types = HashMap::new();
+    for function in &program.functions[boxed..] {
+        let ty = *direct_types.entry(function.params).or_insert_with(|| {
+            let ty = types.len();
+            types
+                .ty()
+                .function(vec![ValType::I64; function.params as usize], [ValType::I64]);
+            ty
+        });
+        functions.function(ty);
+    }
+    fn_type
 }
 
 /// Build the module's global section: the page frontier (`$__heap_ptr`,
@@ -511,8 +533,8 @@ pub(super) fn collect_strings(program: &IrProgram) -> (StrOffsets, i32) {
         .into_iter()
         .filter(|b| binary || !b.is_binary())
         .filter(|b| disposal || !b.is_disposal())
-        .filter_map(|b| builtins::fragment(b, program.arity))
-        .chain(builtins::fragments(program.arity, binary, gates))
+        .filter_map(builtins::fragment)
+        .chain(builtins::fragments(binary, gates))
         .collect();
     // `"length"` is always interned: the property helpers compare a key against
     // it to resolve a string's or array's exotic `length`.
@@ -1952,26 +1974,33 @@ fn program_tests_dirty_bits(program: &IrProgram) -> bool {
 
 /// Whether some expression of `program` (in `main`, any function body or
 /// generator segment) satisfies `pred`.
-fn program_any(program: &IrProgram, pred: impl Fn(&IrNode) -> bool + Copy) -> bool {
-    fn node(n: &IrNode, pred: impl Fn(&IrNode) -> bool + Copy) -> bool {
-        pred(n) || n.any_child(|c| node(c, pred))
-    }
-    fn stmt(s: &IrStmt, pred: impl Fn(&IrNode) -> bool + Copy) -> bool {
-        s.any_node(|n| node(n, pred)) || s.any_stmt(|t| stmt(t, pred))
-    }
-    program.stmts.iter().any(|s| stmt(s, pred))
-        || program.functions.iter().any(|f| {
-            f.body.iter().any(|s| stmt(s, pred))
-                || f.machine.iter().flatten().any(|segment| {
-                    segment.stmts.iter().any(|s| stmt(s, pred))
-                        || match &segment.term {
-                            crate::ir::GenTerm::Yield { value, .. }
-                            | crate::ir::GenTerm::Branch { cond: value, .. }
-                            | crate::ir::GenTerm::Return(Some(value)) => node(value, pred),
-                            crate::ir::GenTerm::Return(None) | crate::ir::GenTerm::Jump(_) => false,
-                        }
-                })
+pub(super) fn program_any(program: &IrProgram, pred: impl Fn(&IrNode) -> bool + Copy) -> bool {
+    program.stmts.iter().any(|s| stmt_any(s, pred))
+        || program.functions.iter().any(|f| function_any(f, pred))
+}
+
+/// Whether some expression of `function` satisfies `pred`.
+pub(super) fn function_any(function: &IrFunction, pred: impl Fn(&IrNode) -> bool + Copy) -> bool {
+    function.body.iter().any(|s| stmt_any(s, pred))
+        || function.machine.iter().flatten().any(|segment| {
+            segment.stmts.iter().any(|s| stmt_any(s, pred))
+                || match &segment.term {
+                    crate::ir::GenTerm::Yield { value, .. }
+                    | crate::ir::GenTerm::Branch { cond: value, .. }
+                    | crate::ir::GenTerm::Return(Some(value)) => node_any(value, pred),
+                    crate::ir::GenTerm::Return(None) | crate::ir::GenTerm::Jump(_) => false,
+                }
         })
+}
+
+/// Whether `node` or one of its sub-expressions satisfies `pred`.
+fn node_any(node: &IrNode, pred: impl Fn(&IrNode) -> bool + Copy) -> bool {
+    pred(node) || node.any_child(|child| node_any(child, pred))
+}
+
+/// Whether some expression of `stmt` satisfies `pred`.
+fn stmt_any(stmt: &IrStmt, pred: impl Fn(&IrNode) -> bool + Copy) -> bool {
+    stmt.any_node(|node| node_any(node, pred)) || stmt.any_stmt(|inner| stmt_any(inner, pred))
 }
 
 /// Record the string literals of one spread element (its plain-item or

@@ -308,8 +308,7 @@ fn disposed_getter_without_user_accessors() {
 
 /// `disposeAsync` reached only through computed keys (no literal
 /// `AsyncDisposableStack` / `disposeAsync` anywhere): a disposer's rejected
-/// promise rejects the result, with argument slots and, through spread calls
-/// only, with none (`K = 0`, the reason read from the spread argument array).
+/// promise rejects the result, through plain and through spread calls.
 #[test]
 fn dispose_async_rejection_through_computed_keys() {
     assert_output(

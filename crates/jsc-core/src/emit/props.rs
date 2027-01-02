@@ -373,10 +373,7 @@ fn emit_exotic_len(function: &mut impl Sink, o: u32) {
 /// Invoke the accessor function value in i64 local `callee` with `this` = the
 /// i64 local `this`, passing `arg` (an i64 local) as its only argument when
 /// given; the result stays on the stack. Only emitted when the program has
-/// accessors (so the funcref table exists). With `K = 0` (no setter declares
-/// a parameter; the callee may be a builtin setter such as `__proto__`'s) the
-/// argument goes in a fresh one-element spread argument array, as for any
-/// call passing more than `K` arguments.
+/// accessors (so the funcref table exists).
 pub(super) fn emit_accessor_call(
     function: &mut impl Sink,
     callee: u32,
@@ -385,30 +382,11 @@ pub(super) fn emit_accessor_call(
     base: u32,
     helpers: Helpers<'_>,
 ) {
-    let mut pushed = 0;
-    // With `K = 0` the argument goes in a fresh one-element spread argument
-    // array. When that allocation runs out of memory the callee is not
-    // called: the call yields `undefined` with the `RangeError` pending (every
-    // caller propagates a pending exception after the call).
-    let spill = arg.is_some() && helpers.max_args == 0;
+    let pushed = u32::from(arg.is_some());
     if let Some(arg) = arg {
-        if helpers.max_args >= 1 {
-            wasm!(function; LocalGet(arg));
-            pushed = 1;
-        } else {
-            wasm!(function;
-                I32Const(1), Call(helpers.new_array()), LocalSet(base),
-                GlobalGet(EXC_PENDING_GLOBAL),
-                If(BlockType::Result(ValType::I64)), I64Const(UNDEFINED_BITS),
-                Else,
-                LocalGet(base),
-            );
-            emit_array_elems(function);
-            wasm!(function; LocalGet(arg), I64Store(elem_slot(0)));
-            emit_publish_spread_args(base, function);
-        }
+        wasm!(function; LocalGet(arg));
     }
-    for _ in pushed..helpers.max_args {
+    for _ in pushed..ARG_SLOTS {
         wasm!(function; I64Const(UNDEFINED_BITS));
     }
     wasm!(function;
@@ -421,9 +399,6 @@ pub(super) fn emit_accessor_call(
         LocalGet(base), I32Load(m32(FUNC_INDEX_OFFSET)),
     );
     emit_callback(function, helpers);
-    if spill {
-        wasm!(function; End);
-    }
 }
 
 /// Raise the `__prop_throw` `TypeError` of `mode` for the receiver jsval in

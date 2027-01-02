@@ -167,10 +167,10 @@ pub(super) fn upsert_strings() -> impl Iterator<Item = &'static str> {
         .chain(UPSERT_NOT_CALLABLE)
 }
 
-/// The IR fragments the bodies emit, over the locals of `K = k`, for the
+/// The IR fragments the bodies emit, for the
 /// static-string scan.
-pub(super) fn fragments(k: u32) -> Vec<IrNode> {
-    let frame = Frame::new(k);
+pub(super) fn fragments() -> Vec<IrNode> {
+    let frame = Frame::new();
     let local = frame.i64(0);
     let mut nodes = vec![not_iterable(local), not_an_entry(local)];
     nodes.extend(
@@ -416,7 +416,7 @@ pub(super) fn emit_upsert(
     if computed {
         let spread = frame.scratch() + 38;
         let args = [CallArg::Val(key)];
-        call_spilling(function, frame.k, spread, value, None, &args, helpers);
+        call_spilling(function, spread, value, None, &args, helpers);
         wasm!(function; LocalSet(value));
         return_if_pending(function);
     }
@@ -501,8 +501,7 @@ pub(super) fn emit_for_each(
 /// Call the adder in i64 `adder` with `this` = the collection in i64 `map`
 /// on `args` (a Set's one value, a Map's key and value): inline
 /// `__map_set` when the i32 `builtin_adder` is given and set, else a call
-/// ([`push_call`], so a Map's value survives a program arity `K` of 1; a
-/// throw left pending).
+/// ([`push_call`]; a throw left pending).
 fn call_adder(
     function: &mut FnBuilder<'_>,
     frame: Frame,
@@ -546,7 +545,7 @@ pub(super) fn emit_ctor(
     } else {
         (BuiltinCtor::Map, Collection::Map)
     };
-    let alloc = super::ctor::fragment(ctor, frame.k);
+    let alloc = super::ctor::fragment(ctor);
     emit_node(&alloc, function, frame.scratch(), strings, helpers);
     wasm!(function; LocalSet(map));
     return_if_pending(function);

@@ -138,10 +138,10 @@ pub(super) fn strings() -> impl Iterator<Item = &'static str> {
         .chain(["next", "return", "value", "done"])
 }
 
-/// The IR fragments the bodies emit, over the locals of `K = k`, for the
+/// The IR fragments the bodies emit, for the
 /// static-string scan.
-pub(super) fn fragments(k: u32) -> Vec<IrNode> {
-    let local = Frame::new(k).i64(0);
+pub(super) fn fragments() -> Vec<IrNode> {
+    let local = Frame::new().i64(0);
     vec![
         iter_result(IrNode::Local(local), false),
         iter_result(IrNode::Undefined, true),
@@ -777,7 +777,7 @@ pub(super) fn call_internal(
     env: Option<u32>,
     helpers: Helpers<'_>,
 ) {
-    for _ in 0..helpers.max_args {
+    for _ in 0..ARG_SLOTS {
         wasm!(function; I64Const(UNDEFINED_BITS));
     }
     wasm!(function; LocalGet(this), GlobalSet(THIS_GLOBAL));
@@ -1523,13 +1523,12 @@ pub(super) fn throw_and_return(
 /// arguments into i64 `out`, returning on a throw.
 pub(super) fn call_method(
     function: &mut FnBuilder<'_>,
-    frame: Frame,
     callee: u32,
     this: u32,
     out: u32,
     helpers: Helpers<'_>,
 ) {
-    for _ in 0..frame.k {
+    for _ in 0..ARG_SLOTS {
         wasm!(function; I64Const(UNDEFINED_BITS));
     }
     wasm!(function; LocalGet(this), GlobalSet(THIS_GLOBAL));
@@ -1563,13 +1562,13 @@ fn emit_open_body(
     strings: &StrOffsets,
     helpers: Helpers<'_>,
 ) {
-    let (v, it, method) = (frame.i64(0), frame.i64(1), frame.k);
+    let (v, it, method) = (frame.i64(0), frame.i64(1), frame.env());
     wasm!(function; GlobalGet(THIS_GLOBAL), LocalSet(v));
     emit_is_function(function, method, helpers);
     wasm!(function; I32Eqz, If(BlockType::Empty));
     throw_and_return(function, frame, &map_set::not_iterable(v), strings, helpers);
     wasm!(function; End);
-    call_method(function, frame, method, v, it, helpers);
+    call_method(function, method, v, it, helpers);
     emit_is_object(function, it);
     wasm!(function; I32Eqz, If(BlockType::Empty));
     throw_type_error(function, frame, ITERATOR_NOT_OBJECT, strings, helpers);
@@ -1590,7 +1589,7 @@ fn emit_step_body(
         frame.i64(1),
         frame.i64(2),
         frame.i64(3),
-        frame.k,
+        frame.env(),
     );
     wasm!(function; GlobalGet(THIS_GLOBAL), LocalSet(it));
     emit_is_function(function, next, helpers);
@@ -1603,7 +1602,7 @@ fn emit_step_body(
         helpers,
     );
     wasm!(function; End);
-    call_method(function, frame, next, it, r, helpers);
+    call_method(function, next, it, r, helpers);
     emit_result_done(function, frame, r, done, tmp, strings, helpers);
 }
 
@@ -1670,7 +1669,7 @@ fn emit_close_body(
         helpers,
     );
     wasm!(function; End);
-    call_method(function, frame, method, it, r, helpers);
+    call_method(function, method, it, r, helpers);
     emit_is_object(function, r);
     wasm!(function; I32Eqz, If(BlockType::Empty));
     throw_and_return(

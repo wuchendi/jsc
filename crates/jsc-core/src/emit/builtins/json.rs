@@ -261,8 +261,7 @@ fn call_with(
     helpers: Helpers<'_>,
 ) {
     let args: Vec<CallArg> = args.iter().copied().map(CallArg::Val).collect();
-    let k = helpers.max_args;
-    call_spilling(function, k, spread, target, Some(this), &args, helpers);
+    call_spilling(function, spread, target, Some(this), &args, helpers);
 }
 
 /// `JSON.stringify(value, replacer, space)`.

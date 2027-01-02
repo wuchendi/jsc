@@ -3,8 +3,6 @@ use super::*;
 
 use registry::Big;
 
-use crate::ir::GenTerm;
-
 /// Emit a binary operation, leaving its jsval result on the stack. Arithmetic
 /// unboxes to `f64` and reboxes a number; relational operators box a boolean
 /// jsval; `Eq`/`Ne` are strict equality (see [`emit_strict_eq`]).
@@ -1865,40 +1863,12 @@ fn emit_rng_step(f: &mut FnBuilder<'_>, s1: u32, s0: u32) {
 /// update's old value `store - ±1`).
 pub(super) fn lower_number_only(program: &IrProgram) -> IrProgram {
     let mut program = program.clone();
-    lower_stmts(&mut program.stmts);
-    for function in &mut program.functions {
-        lower_stmts(&mut function.body);
-        for segment in function.machine.iter_mut().flatten() {
-            lower_stmts(&mut segment.stmts);
-            match &mut segment.term {
-                GenTerm::Yield { value, .. }
-                | GenTerm::Branch { cond: value, .. }
-                | GenTerm::Return(Some(value)) => lower_node(value),
-                GenTerm::Return(None) | GenTerm::Jump(_) => {}
-            }
-        }
-    }
+    program.rewrite_nodes(&mut lower_node);
     program
 }
 
-/// [`lower_number_only`] over a statement list (as the body of a block, so
-/// [`IrNode::children_mut`] reaches every nested expression).
-fn lower_stmts(stmts: &mut Vec<IrStmt>) {
-    let mut block = IrNode::Block {
-        stmts: std::mem::take(stmts),
-        value: Box::new(IrNode::Undefined),
-    };
-    lower_node(&mut block);
-    if let IrNode::Block { stmts: lowered, .. } = block {
-        *stmts = lowered;
-    }
-}
-
-/// [`lower_number_only`] over `node` and its sub-expressions.
+/// [`lower_number_only`] over one node, its sub-expressions already lowered.
 fn lower_node(node: &mut IrNode) {
-    for child in node.children_mut() {
-        lower_node(child);
-    }
     if !matches!(
         node,
         IrNode::Binary { op: BinOp::Exp, .. }

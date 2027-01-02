@@ -87,23 +87,22 @@ pub(super) use string::{MAX_STRING_LENGTH, emit_is_whitespace, inline_str_cmp};
 /// when the call passed more than `K` arguments, else slot `i` (`undefined`
 /// past the slots); a spread hole reads `undefined`.
 fn arg_at(function: &mut FnBuilder<'_>, frame: Frame, i: u32, spread: u32, out: u32) {
-    let k = frame.k;
     wasm!(function;
         LocalGet(frame.argc()), F64ReinterpretI64, I32TruncSatF64U,
-        I32Const(k.cast_signed()), I32GtU,
+        I32Const(ARG_SLOTS.cast_signed()), I32GtU,
         If(BlockType::Result(ValType::I64)),
         LocalGet(spread), I32WrapI64,
     );
     emit_array_elems(function);
     wasm!(function; LocalGet(i), I32Const(3), I32Shl, I32Add, I64Load(elem_slot(0)), Else);
-    for j in 0..k {
+    for j in 0..ARG_SLOTS {
         wasm!(function;
             LocalGet(i), I32Const(j.cast_signed()), I32Eq,
             If(BlockType::Result(ValType::I64)), LocalGet(j), Else,
         );
     }
     wasm!(function; I64Const(UNDEFINED_BITS));
-    for _ in 0..k {
+    for _ in 0..ARG_SLOTS {
         wasm!(function; End);
     }
     wasm!(function; End, LocalSet(out));
@@ -111,28 +110,28 @@ fn arg_at(function: &mut FnBuilder<'_>, frame: Frame, i: u32, spread: u32, out: 
     wasm!(function; LocalSet(out));
 }
 
-/// The IR fragments the hand-written bodies emit with `K = k`, for the
+/// The IR fragments the hand-written bodies emit, for the
 /// static-string scan; the binary-data ones only when `binary` (otherwise
 /// their bodies are stubs, [`gated_off`]).
-pub(super) fn fragments(k: u32, binary: bool, gates: NameGates) -> Vec<IrNode> {
-    let mut nodes = array::fragments(k);
-    nodes.extend(function::fragments(k));
-    nodes.extend(map_set::fragments(k));
+pub(super) fn fragments(binary: bool, gates: NameGates) -> Vec<IrNode> {
+    let mut nodes = array::fragments();
+    nodes.extend(function::fragments());
+    nodes.extend(map_set::fragments());
     if gates.open(NameGate::SetMethods) {
         nodes.extend(set_methods::fragments());
     }
-    nodes.extend(promise::fragments(k));
-    nodes.extend(generator::fragments(k));
-    nodes.extend(generator::async_fragments(k));
-    nodes.extend(date::fragments(k));
+    nodes.extend(promise::fragments());
+    nodes.extend(generator::fragments());
+    nodes.extend(generator::async_fragments());
+    nodes.extend(date::fragments());
     nodes.extend(json::fragments());
-    nodes.extend(iter::fragments(k));
-    nodes.extend(async_iter::fragments(k));
+    nodes.extend(iter::fragments());
+    nodes.extend(async_iter::fragments());
     nodes.extend(iterator::fragments());
     nodes.extend(iterator_chunks::fragments(gates));
     if binary {
-        nodes.extend(array_buffer::fragments(k));
-        nodes.extend(typed_array::fragments(k));
+        nodes.extend(array_buffer::fragments());
+        nodes.extend(typed_array::fragments());
     }
     nodes
 }
@@ -143,18 +142,18 @@ pub(super) fn fragments(k: u32, binary: bool, gates: NameGates) -> Vec<IrNode> {
 /// emitted with [`emit_node`].
 #[derive(Clone, Copy)]
 struct Frame {
-    /// The uniform ABI's positional arity `K`.
-    k: u32,
     /// The rooted local holding the [`Self::snapshot`] of `$__spread_args`,
     /// which [`Self::arg`] then reads instead of the global.
     spread: Option<u32>,
 }
 
+// The layout is fixed, but its locals belong to a frame.
+#[allow(clippy::unused_self)]
 impl Frame {
-    /// The frame of a body under the arity `K = k`, reading arguments past
-    /// the slots from `$__spread_args` itself.
-    const fn new(k: u32) -> Self {
-        Self { k, spread: None }
+    /// The frame of a body reading arguments past the slots from
+    /// `$__spread_args` itself.
+    const fn new() -> Self {
+        Self { spread: None }
     }
 
     /// The frame of a body that reads arguments `0..reads`, some of them
@@ -163,39 +162,36 @@ impl Frame {
     /// rooted local that [`Self::arg`] (and [`Self::body`]) read, since a
     /// nested spread call in that user code publishes another array.
     fn snapshot(self, function: &mut FnBuilder<'_>, reads: u32) -> Self {
-        if reads <= self.k {
+        if reads <= ARG_SLOTS {
             return self;
         }
         let spread = function.local(LocalClass::Jsval);
         wasm!(function; GlobalGet(SPREAD_ARGS_GLOBAL), LocalSet(spread));
         Self {
             spread: Some(spread),
-            ..self
         }
     }
 
-    /// The IR argument reader over this frame's arity and spread source.
+    /// The IR argument reader over this frame's spread source.
     fn body(self) -> ctor::Body {
-        ctor::Body::with_spread(self.k, self.spread)
+        ctor::Body::with_spread(self.spread)
     }
 
-    /// Start a builtin body under the program's arity `K`: its function
-    /// builder and frame, with the unwind state reset.
+    /// Start a builtin body: its function builder and frame, with the unwind state reset.
     fn begin<'a>(helpers: Helpers<'_>, leaves: &'a LeafSet) -> (FnBuilder<'a>, Self) {
         helpers.unwind.borrow_mut().reset();
-        let frame = Self::new(helpers.max_args);
-        (Self::builder(frame.k, leaves), frame)
+        (Self::builder(leaves), Self::new())
     }
 
     /// The builder with a frame's locals (DESIGN.md §5.7 spill-set table):
     /// every `i64` is a jsval except the raw Date scratch; an `i32` is rooted
     /// only as a [`Self::base`] (or a scratch base slot), `f64`s never.
-    fn builder(k: u32, leaves: &LeafSet) -> FnBuilder<'_> {
+    fn builder(leaves: &LeafSet) -> FnBuilder<'_> {
         use LocalClass::{Base, Jsval, Raw};
         let int = Raw(ValType::I32);
         let float = Raw(ValType::F64);
         let mut b = FnBuilder::new(leaves);
-        for _ in 0..=k {
+        for _ in 0..=ARG_SLOTS {
             b.param(Jsval); // a0..a_{K-1}, env
         }
         b.param(Raw(ValType::I64)); // argc
@@ -227,7 +223,7 @@ impl Frame {
     /// (as `IrNode::ArgCount` does): `n > i` is `argc > i` for a call and
     /// `argc < -(i + 1)` for a construct.
     fn arg(self, function: &mut FnBuilder<'_>, i: u32) {
-        if i < self.k {
+        if i < ARG_SLOTS {
             wasm!(function; LocalGet(i));
             return;
         }
@@ -251,24 +247,29 @@ impl Frame {
         wasm!(function; Else, I64Const(UNDEFINED_BITS), End);
     }
 
+    /// The `env` parameter.
+    fn env(self) -> u32 {
+        ENV_LOCAL
+    }
+
     /// The `argc` parameter (a number jsval).
     fn argc(self) -> u32 {
-        self.k + 1
+        ARGC_LOCAL
     }
 
     /// i64 temp `n` (`0..4`).
     fn i64(self, n: u32) -> u32 {
-        self.k + 2 + n
+        ARGC_LOCAL + 1 + n
     }
 
     /// i32 temp `n` (`0..4`).
     fn i32(self, n: u32) -> u32 {
-        self.k + 6 + n
+        ARGC_LOCAL + 5 + n
     }
 
     /// The first scratch local of the [`emit_function`] layout.
     fn scratch(self) -> u32 {
-        self.k + 10
+        ARGC_LOCAL + 9
     }
 
     /// Extra i64 temp `n` (`0..2`), past the scratch layout.
@@ -717,7 +718,7 @@ fn emit_fragment(
         bigint::emit_ctor(f, frame, strings, helpers);
         return;
     }
-    let body = fragment(builtin, frame.k).unwrap_or(IrNode::Undefined);
+    let body = fragment(builtin).unwrap_or(IrNode::Undefined);
     emit_node(&body, f, frame.scratch(), strings, helpers);
 }
 

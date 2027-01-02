@@ -127,7 +127,7 @@ pub(in crate::emit) fn emit_dispose_method(
     helpers: Helpers<'_>,
 ) {
     wasm!(function; GlobalSet(THIS_GLOBAL));
-    for _ in 0..helpers.max_args {
+    for _ in 0..ARG_SLOTS {
         wasm!(function; I64Const(UNDEFINED_BITS));
     }
     wasm!(function; I64Const(0));
@@ -270,7 +270,7 @@ fn call_return(
     helpers: Helpers<'_>,
 ) {
     let spread = frame.scratch() + 38;
-    call_spilling(function, frame.k, spread, method, Some(this), &[], helpers);
+    call_spilling(function, spread, method, Some(this), &[], helpers);
 }
 
 /// `%IteratorPrototype%[@@dispose]()` (DESIGN.md §7.10.4):
@@ -452,11 +452,10 @@ impl Walk {
             If(BlockType::Result(ValType::I64)),
         );
         let args = [CallArg::Val(self.value)];
-        call_spilling(function, frame.k, spread, self.method, None, &args, helpers);
+        call_spilling(function, spread, self.method, None, &args, helpers);
         wasm!(function; Else);
         call_spilling(
             function,
-            frame.k,
             spread,
             self.method,
             Some(self.value),
@@ -901,7 +900,7 @@ fn emit_async_step(
     strings: &StrOffsets,
     helpers: Helpers<'_>,
 ) {
-    let st64 = frame.k;
+    let st64 = frame.env();
     match step {
         AsyncDisposeStep::Run => emit_run(function, frame, strings, helpers),
         AsyncDisposeStep::Resume => {
@@ -909,8 +908,7 @@ fn emit_async_step(
             wasm!(function; I64Const(UNDEFINED_BITS));
         }
         AsyncDisposeStep::Reject => {
-            // The reason is argument 0: slot 0, or under `K = 0` the spread
-            // argument array `__invoke1` publishes.
+            // The reason is argument 0.
             let walk = Walk::new(frame);
             let st = frame.base(1);
             frame.arg(function, 0);
@@ -951,7 +949,7 @@ fn run_step(function: &mut FnBuilder<'_>, frame: Frame, st64: u32, helpers: Help
 /// into the state block (in rooted i32 `frame.base(1)`), then
 /// `PerformPromiseThen(result, Resume, Reject)` over it, then return.
 fn await_result(function: &mut FnBuilder<'_>, frame: Frame, walk: Walk, helpers: Helpers<'_>) {
-    let (st, st64) = (frame.base(1), frame.k);
+    let (st, st64) = (frame.base(1), frame.env());
     wasm!(function;
         LocalGet(st), LocalGet(walk.index), I32Store(m32(ST_INDEX)),
         LocalGet(st), LocalGet(walk.flags), I32Store(m32(ST_FLAGS)),
@@ -1000,7 +998,7 @@ fn emit_run(
     helpers: Helpers<'_>,
 ) {
     let walk = Walk::new(frame);
-    let (st, st64) = (frame.base(1), frame.k);
+    let (st, st64) = (frame.base(1), frame.env());
     let wait = |function: &mut FnBuilder<'_>| await_result(function, frame, walk, helpers);
     wasm!(function;
         LocalGet(st64), I32WrapI64, LocalTee(st), I64Load(m64(ST_LIST)), LocalSet(walk.list),

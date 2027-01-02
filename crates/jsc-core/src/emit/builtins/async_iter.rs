@@ -74,10 +74,10 @@ pub(super) fn strings() -> impl Iterator<Item = &'static str> {
         .chain([" is not async iterable", "return", "throw"])
 }
 
-/// The IR fragments the bodies emit, over the locals of `K = k`, for the
+/// The IR fragments the bodies emit, for the
 /// static-string scan.
-pub(super) fn fragments(k: u32) -> Vec<IrNode> {
-    let frame = Frame::new(k);
+pub(super) fn fragments() -> Vec<IrNode> {
+    let frame = Frame::new();
     let local = frame.i64(0);
     let mut nodes = vec![
         not_async_iterable(local, local),
@@ -168,7 +168,7 @@ pub(super) fn emit(
             frame.arg(function, 0);
             wasm!(function; LocalSet(value));
             emit_node(
-                &unwrapped(value, frame.k),
+                &unwrapped(value, frame.env()),
                 function,
                 frame.scratch(),
                 strings,
@@ -427,7 +427,7 @@ fn emit_open_body(
     wasm!(function; If(BlockType::Empty));
     get_method(function, WellKnown::Iterator);
     require_callable(function);
-    call_method(function, frame, method, v, it, helpers);
+    call_method(function, method, v, it, helpers);
     emit_is_object(function, it);
     wasm!(function; I32Eqz, If(BlockType::Empty));
     throw_type_error(function, frame, ITERATOR_NOT_OBJECT, strings, helpers);
@@ -439,7 +439,7 @@ fn emit_open_body(
     create(function, it, next, obj, helpers);
     wasm!(function; Return, End);
     require_callable(function);
-    call_method(function, frame, method, v, it, helpers);
+    call_method(function, method, v, it, helpers);
     emit_is_object(function, it);
     wasm!(function; I32Eqz, If(BlockType::Empty));
     throw_type_error(function, frame, ASYNC_ITERATOR_NOT_OBJECT, strings, helpers);
@@ -482,7 +482,7 @@ fn emit_step_body(
     strings: &StrOffsets,
     helpers: Helpers<'_>,
 ) {
-    let (it, r, tmp, next) = (frame.i64(0), frame.i64(1), frame.i64(2), frame.k);
+    let (it, r, tmp, next) = (frame.i64(0), frame.i64(1), frame.i64(2), frame.env());
     wasm!(function; GlobalGet(THIS_GLOBAL), LocalSet(it));
     emit_is_function(function, next, helpers);
     wasm!(function; I32Eqz, If(BlockType::Empty));
@@ -494,7 +494,7 @@ fn emit_step_body(
         helpers,
     );
     wasm!(function; End);
-    call_method(function, frame, next, it, r, helpers);
+    call_method(function, next, it, r, helpers);
     wasm!(function; LocalGet(r));
 }
 
@@ -525,7 +525,7 @@ fn emit_return_body(
         helpers,
     );
     wasm!(function; End);
-    call_method(function, frame, method, it, r, helpers);
+    call_method(function, method, it, r, helpers);
     wasm!(function; LocalGet(r));
 }
 
@@ -533,7 +533,7 @@ fn emit_return_body(
 /// iterator in `env` with a throw completion (any throw of the close is
 /// discarded), then throw argument 0 (rejecting the derived promise).
 fn emit_close_rejected(function: &mut FnBuilder<'_>, frame: Frame, helpers: Helpers<'_>) {
-    let (reason, it) = (frame.i64(0), frame.k);
+    let (reason, it) = (frame.i64(0), frame.env());
     frame.arg(function, 0);
     wasm!(function; LocalSet(reason));
     call_internal(
@@ -653,28 +653,9 @@ impl Wrap {
             strings,
             helpers,
         );
-        if self.frame.k == 0 {
-            // No positional slot: a received argument rides a fresh
-            // one-element spread argument array, as in `__invoke1`; when
-            // that allocation runs out of memory the method is not called.
-            let base = function.local(LocalClass::Raw(ValType::I32));
-            wasm!(function;
-                LocalGet(self.frame.argc()), F64ReinterpretI64, F64Const(Ieee64::from(0.0)), F64Gt,
-                If(BlockType::Empty),
-                I32Const(1), Call(helpers.new_array()), LocalSet(base),
-                GlobalGet(EXC_PENDING_GLOBAL), I32Eqz, If(BlockType::Empty),
-                LocalGet(base),
-            );
-            emit_array_elems(function);
-            wasm!(function; LocalGet(self.value), I64Store(elem_slot(0)));
-            emit_publish_spread_args(base, function);
-            wasm!(function; End, End);
-            emit_propagate_if_pending(function, helpers);
-        } else {
-            wasm!(function; LocalGet(self.value));
-            for _ in 1..self.frame.k {
-                wasm!(function; I64Const(UNDEFINED_BITS));
-            }
+        wasm!(function; LocalGet(self.value));
+        for _ in 1..ARG_SLOTS {
+            wasm!(function; I64Const(UNDEFINED_BITS));
         }
         let [one, zero] = [1.0f64, 0.0].map(|n| n.to_bits().cast_signed());
         wasm!(function; LocalGet(self.sync), GlobalSet(THIS_GLOBAL));

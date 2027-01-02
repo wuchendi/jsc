@@ -607,8 +607,7 @@ fn gc_templates_and_for_of_member_target_survive() {
     );
 }
 
-/// Run a `K = 0` program (no call passes an argument, so its report rides an
-/// uncaught throw) plain and under `gc_stress`, asserting the same report.
+/// Run a program that reports through an uncaught throw plain and under `gc_stress`, asserting the same report.
 fn assert_uncaught_same_under_stress(src: &str, expected: &str) {
     let expected = format!("Uncaught {expected}\n");
     let plain = common::exec(src, false).expect("program should compile and not trap");
@@ -625,8 +624,8 @@ fn assert_uncaught_same_under_stress(src: &str, expected: &str) {
     );
 }
 
-/// With no positional argument slot (`K = 0`) a user `@@toPrimitive` still
-/// receives its hint: it travels in a one-element spread argument array.
+/// A user `@@toPrimitive` receives its hint in a program whose calls pass no
+/// argument.
 #[test]
 fn accessor_call_without_argument_slots_passes_the_hint() {
     assert_uncaught_same_under_stress(

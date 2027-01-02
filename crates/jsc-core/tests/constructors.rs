@@ -355,8 +355,7 @@ fn renderer_class_extends_label() {
     );
 }
 
-/// With no positional argument slot (`K = 0`) the `Array` constructor reads
-/// its length or elements from the spread argument array: called,
+/// The `Array` constructor reads its length or elements from a spread call: called,
 /// constructed, by a subclass's `super(...args)`, and `Array.of`.
 #[test]
 fn array_constructor_arguments_past_the_argument_slots() {

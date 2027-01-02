@@ -6,6 +6,7 @@ impl Frame {
         Self {
             scopes: vec![HashMap::new()],
             next: 0,
+            arity: 0,
             breakable: 0,
             loopable: 0,
             by_id: HashMap::new(),

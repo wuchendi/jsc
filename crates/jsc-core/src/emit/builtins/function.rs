@@ -90,8 +90,8 @@ pub(super) fn emit_has_instance(
 }
 
 /// The IR fragments of this family's bodies, for the static-string scan.
-pub(super) fn fragments(k: u32) -> Vec<IrNode> {
-    vec![bound_construct(Frame::new(k))]
+pub(super) fn fragments() -> Vec<IrNode> {
+    vec![bound_construct(Frame::new())]
 }
 
 /// `%ThrowTypeError%`: throw the restricted-property `TypeError`.
@@ -133,7 +133,7 @@ pub(super) fn call_with_array(
     len: u32,
     helpers: Helpers<'_>,
 ) {
-    emit_spread_arg_slots(args, len, function, helpers);
+    emit_spread_arg_slots(args, len, function);
     wasm!(function; LocalGet(this), GlobalSet(THIS_GLOBAL));
     invoke(
         function,
@@ -158,14 +158,13 @@ pub(super) fn emit_call(
 ) {
     let (target, this) = (frame.i64(0), frame.i64(1));
     let (n, src, dst, i) = (frame.i32(0), frame.base(1), frame.base(2), frame.i32(3));
-    let k = frame.k;
     this_callable(function, frame, target, CALL_NOT_CALLABLE, strings, helpers);
     wasm!(function;
         LocalGet(frame.argc()), F64ReinterpretI64, I32TruncSatF64U, LocalTee(n),
-        I32Const(k.cast_signed()), I32LeU,
+        I32Const(ARG_SLOTS.cast_signed()), I32LeU,
         If(BlockType::Result(ValType::I64)),
     );
-    for slot in 1..=k {
+    for slot in 1..=ARG_SLOTS {
         frame.arg(function, slot);
     }
     frame.arg(function, 0);
@@ -323,7 +322,7 @@ pub(super) fn emit_method_call(
     helpers: Helpers<'_>,
 ) {
     let (recv, method, msg, stack) = (frame.i64(0), frame.i64(1), frame.i64(2), frame.i64(3));
-    let env = frame.k;
+    let env = frame.env();
     wasm!(function; GlobalGet(THIS_GLOBAL), LocalSet(recv));
     emit_is_nullish(function, recv);
     wasm!(function;
@@ -351,7 +350,7 @@ pub(super) fn emit_method_call(
     );
     emit_throw_error(&error, function, frame.scratch(), strings, helpers);
     wasm!(function; End);
-    for slot in 0..frame.k {
+    for slot in 0..ARG_SLOTS {
         wasm!(function; LocalGet(slot));
     }
     wasm!(function; LocalGet(recv), GlobalSet(THIS_GLOBAL));
@@ -370,7 +369,6 @@ pub(super) fn emit_method_call(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn store_args(
     function: &mut FnBuilder<'_>,
-    frame: Frame,
     dst: u32,
     shift: u32,
     from: u32,
@@ -378,12 +376,11 @@ pub(super) fn store_args(
     i: u32,
     tmp: u32,
 ) {
-    let k = frame.k;
     wasm!(function;
-        LocalGet(n), I32Const(k.cast_signed()), I32LeU,
+        LocalGet(n), I32Const(ARG_SLOTS.cast_signed()), I32LeU,
         If(BlockType::Empty),
     );
-    for slot in from..k {
+    for slot in from..ARG_SLOTS {
         wasm!(function;
             LocalGet(n), I32Const(slot.cast_signed()), I32GtU,
             If(BlockType::Empty),
@@ -459,7 +456,7 @@ pub(super) fn emit_bind(
     emit_array_elems(function);
     frame.arg(function, 0);
     wasm!(function; I64Store(elem_slot(1)), I32Const(1), LocalSet(shift));
-    store_args(function, frame, rec, shift, 1, n, i, tmp);
+    store_args(function, rec, shift, 1, n, i, tmp);
     let ctor_bits = i32::from(abi::FUNC_FLAG_CONSTRUCTOR | abi::FUNC_FLAG_SELF_ALLOC) << 16;
     emit_alloc_const(function, helpers, abi::FUNC_BLOCK_SIZE.cast_signed());
     wasm!(function;
@@ -564,7 +561,7 @@ pub(super) fn emit_bound_call(
     let (n, rec, dst, i) = (frame.i32(0), frame.base(1), frame.base(2), frame.i32(3));
     let (nb, total) = (frame.x32(0), frame.x32(1));
     let (c, tmp) = (frame.f64(0), frame.x64(0));
-    let env = frame.k;
+    let env = frame.env();
     wasm!(function;
         LocalGet(env), I32WrapI64, LocalTee(rec),
     );
@@ -598,7 +595,7 @@ pub(super) fn emit_bound_call(
         Br(0),
         End, End,
     );
-    store_args(function, frame, dst, nb, 0, n, i, tmp);
+    store_args(function, dst, nb, 0, n, i, tmp);
     wasm!(function;
         LocalGet(c), F64Const(Ieee64::from(0.0)), F64Lt,
         If(BlockType::Empty),

@@ -78,10 +78,10 @@ pub(super) fn emit_method(
     emit_node(&node, function, frame.scratch(), strings, helpers);
 }
 
-/// The IR fragments the bodies emit, over the locals of `K = k`, for the
+/// The IR fragments the bodies emit, for the
 /// static-string scan.
-pub(super) fn fragments(k: u32) -> Vec<IrNode> {
-    let frame = Frame::new(k);
+pub(super) fn fragments() -> Vec<IrNode> {
+    let frame = Frame::new();
     let mut nodes = vec![
         to_json_object(frame),
         to_iso_string_call(frame),
@@ -237,7 +237,7 @@ pub(super) fn make_day(year: u32, month: u32, date: u32, t: u32) -> [IrNode; 7] 
 /// fields `0`), then `MakeDate(MakeDay(MakeFullYear(year), month, date),
 /// MakeTime(h, min, s, ms))`.
 pub(super) fn date_fields_time(body: &Body, t: u32) -> Vec<IrNode> {
-    let frame = Frame::new(body.k);
+    let frame = Frame::new();
     let f: [u32; 7] = [
         frame.y64(0),
         frame.y64(1),
@@ -254,7 +254,7 @@ pub(super) fn date_fields_time(body: &Body, t: u32) -> Vec<IrNode> {
                 return assign(l, body.arg(0));
             }
             let default = if i == 2 { 1.0 } else { 0.0 };
-            let present = bin(BinOp::Gt, IrNode::ArgCount(body.k + 1), num(f64::from(i)));
+            let present = bin(BinOp::Gt, IrNode::ArgCount(ARGC_LOCAL), num(f64::from(i)));
             assign(l, ternary(present, body.arg(i), num(default)))
         })
         .collect();
@@ -356,7 +356,7 @@ fn set_time(op: DateSetOp, frame: Frame) -> IrNode {
             if i == 0 {
                 body.arg(0)
             } else {
-                let present = bin(BinOp::Gt, IrNode::ArgCount(body.k + 1), num(f64::from(i)));
+                let present = bin(BinOp::Gt, IrNode::ArgCount(ARGC_LOCAL), num(f64::from(i)));
                 ternary(present, body.arg(i), default)
             }
         };

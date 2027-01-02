@@ -281,7 +281,7 @@ fn top_level_arguments_rejected() {
 }
 
 /// A plain call never reads a stale spread argument array left by an earlier
-/// spread call, even when its argument count escapes the arity scan.
+/// spread call.
 #[test]
 fn plain_call_ignores_stale_spread_arguments() {
     assert_eq!(

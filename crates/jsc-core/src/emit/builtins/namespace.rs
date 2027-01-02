@@ -8,19 +8,18 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
 
-/// The IR body of a namespace method over the `K = k` argument slots, or
+/// The IR body of a namespace method over the argument slots, or
 /// `None` for a builtin of another family.
-pub(in crate::emit) fn fragment(builtin: Builtin, k: u32) -> Option<IrNode> {
+pub(in crate::emit) fn fragment(builtin: Builtin) -> Option<IrNode> {
     let arg = |i: u32| {
-        if i < k {
+        if i < ARG_SLOTS {
             IrNode::Local(i)
         } else {
-            past_k(k, i)
+            past_slots(i)
         }
     };
     Some(match builtin {
         Builtin::Math(op @ (MathOp::Min | MathOp::Max | MathOp::Hypot)) => variadic(
-            k,
             IrNode::MathSpread {
                 op,
                 args: Box::new(IrNode::SpreadArgsGlobal),
@@ -40,7 +39,6 @@ pub(in crate::emit) fn fragment(builtin: Builtin, k: u32) -> Option<IrNode> {
             args: vec![arg(0)],
         },
         Builtin::ConsoleLog => variadic(
-            k,
             IrNode::ConsoleLogSpread {
                 args: Box::new(IrNode::SpreadArgsGlobal),
             },
@@ -52,16 +50,16 @@ pub(in crate::emit) fn fragment(builtin: Builtin, k: u32) -> Option<IrNode> {
         },
         Builtin::IsArray => IrNode::IsArray(Box::new(arg(0))),
         Builtin::DateNow => IrNode::DateNow,
-        Builtin::Ctor(ctor) => super::ctor::fragment(ctor, k),
+        Builtin::Ctor(ctor) => super::ctor::fragment(ctor),
         _ => return None,
     })
 }
 
-/// Argument `i` past the `K` slots: the element of the spread argument
-/// array a call with more than `K` arguments published, else `undefined`.
-fn past_k(k: u32, i: u32) -> IrNode {
+/// Argument `i` past the slots: the element of the spread argument
+/// array a call with more arguments than slots published, else `undefined`.
+fn past_slots(i: u32) -> IrNode {
     IrNode::Ternary {
-        cond: Box::new(argc_above(k, i)),
+        cond: Box::new(argc_above(i)),
         then_branch: Box::new(IrNode::Index {
             obj: Box::new(IrNode::SpreadArgsGlobal),
             index: Box::new(IrNode::Num(f64::from(i))),
@@ -71,33 +69,33 @@ fn past_k(k: u32, i: u32) -> IrNode {
 }
 
 /// Whether the decoded argument count exceeds `n`.
-fn argc_above(k: u32, n: u32) -> IrNode {
+fn argc_above(n: u32) -> IrNode {
     IrNode::Binary {
         op: BinOp::Gt,
-        lhs: Box::new(IrNode::ArgCount(k + 1)),
+        lhs: Box::new(IrNode::ArgCount(ARGC_LOCAL)),
         rhs: Box::new(IrNode::Num(f64::from(n))),
     }
 }
 
 /// A variadic body: `spread` (over the published spread argument array,
-/// which holds every argument) when the call passed more than `K`
-/// arguments, else [`by_argc`].
-fn variadic(k: u32, spread: IrNode, body: impl Fn(Vec<IrNode>) -> IrNode) -> IrNode {
+/// which holds every argument) when the call passed more
+/// arguments than slots, else [`by_argc`].
+fn variadic(spread: IrNode, body: impl Fn(Vec<IrNode>) -> IrNode) -> IrNode {
     IrNode::Ternary {
-        cond: Box::new(argc_above(k, k)),
+        cond: Box::new(argc_above(ARG_SLOTS)),
         then_branch: Box::new(spread),
-        else_branch: Box::new(by_argc(k, body)),
+        else_branch: Box::new(by_argc(body)),
     }
 }
 
-/// A variadic body: `body` over the first `min(argc, K)` argument slots,
-/// selected by a test chain on the `argc` parameter (local `K + 1`).
-fn by_argc(k: u32, body: impl Fn(Vec<IrNode>) -> IrNode) -> IrNode {
+/// A variadic body: `body` over the first `argc` argument slots,
+/// selected by a test chain on the `argc` parameter.
+fn by_argc(body: impl Fn(Vec<IrNode>) -> IrNode) -> IrNode {
     let args = |n: u32| (0..n).map(IrNode::Local).collect();
-    (1..=k).fold(body(args(0)), |fewer, n| IrNode::Ternary {
+    (1..=ARG_SLOTS).fold(body(args(0)), |fewer, n| IrNode::Ternary {
         cond: Box::new(IrNode::Binary {
             op: BinOp::Ge,
-            lhs: Box::new(IrNode::Local(k + 1)),
+            lhs: Box::new(IrNode::Local(ARGC_LOCAL)),
             rhs: Box::new(IrNode::Num(f64::from(n))),
         }),
         then_branch: Box::new(body(args(n))),

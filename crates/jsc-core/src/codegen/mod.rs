@@ -18,6 +18,7 @@ use anyhow::anyhow;
 
 use swc_common::Spanned;
 
+use crate::abi::{ABI_TRAILING_PARAMS, ARG_SLOTS};
 use crate::error::CompileError;
 use crate::frontend::has_top_level_await;
 use crate::modules::{Graph, Rejection};
@@ -153,8 +154,6 @@ pub fn lower_all(graph: &Graph) -> anyhow::Result<IrProgram> {
         })
         .collect();
 
-    let programs: Vec<&Program> = programs().collect();
-    let max_arity = max_arity(&programs, &bodies, &globals, evaluator.is_some());
     let layout = Layout::new(&units)?;
     let mut ir = IrProgram {
         entry: match (modules[graph.entry].program.is_module(), &evaluator) {
@@ -166,7 +165,6 @@ pub fn lower_all(graph: &Graph) -> anyhow::Result<IrProgram> {
         stmts: Vec::new(),
         functions: Vec::new(),
         module_cells: layout.cells,
-        arity: u32::try_from(max_arity).unwrap_or(u32::MAX),
     };
     let mut lifted = Vec::new();
     let mut earlier = HashMap::new();
@@ -175,59 +173,11 @@ pub fn lower_all(graph: &Graph) -> anyhow::Result<IrProgram> {
             layout.instantiate(&units, &mut ir);
         }
         let place = &layout.places[index];
-        lower_unit(
-            unit,
-            place,
-            max_arity,
-            &globals,
-            &mut earlier,
-            &mut ir,
-            &mut lifted,
-        )?;
+        lower_unit(unit, place, &globals, &mut earlier, &mut ir, &mut lifted)?;
     }
     // The functions lifted out of every unit follow the declarations.
     ir.functions.append(&mut lifted);
     Ok(ir)
-}
-
-/// The fixed positional-argument arity `K` of the uniform ABI: the
-/// widest source arity across *every* function — top-level declarations AND
-/// any nested arrow function, which lift to Table-registered functions
-/// sharing the same signature. Scanning the whole program up front fixes `K`
-/// before any body is lowered, so a single `call_indirect` type serves them
-/// all and no arrow's params can overflow the fixed argument slots.
-/// A generator's — and an `async` function's or arrow's — state machine is
-/// driven with two positional arguments (`sent`, the handle), so `K` must be at
-/// least 2 for the second slot to exist, regardless of the widest
-/// source arity.
-/// `evaluated` tells whether `programs`, with the statements `bodies`, include the
-/// evaluator.
-fn max_arity(
-    programs: &[&Program],
-    bodies: &[Vec<Stmt>],
-    globals: &GlobalFacts,
-    evaluated: bool,
-) -> usize {
-    let has_state_machine = evaluated || programs.iter().any(|program| has_state_machine(program));
-    // A builtin reached through its function value reads its arguments from
-    // the same `K` slots, so `K` then also covers the widest call.
-    bodies
-        .iter()
-        .flatten()
-        .map(scan_stmt_arity)
-        .max()
-        .unwrap_or(0)
-        .max(if has_state_machine { 2 } else { 0 })
-        // The `%AsyncFromSyncIteratorPrototype%` builtin bodies a `for await`
-        // reaches need a positional slot, also for a top-level loop in `main`.
-        .max(usize::from(
-            programs.iter().any(|program| has_for_await(program)),
-        ))
-        .max(if globals.reaches_builtins() {
-            globals.call_arity()
-        } else {
-            0
-        })
 }
 
 /// Where the top-level bindings of every unit live, fixed before any of them
@@ -570,8 +520,7 @@ impl<'a> Unit<'a> {
     }
 }
 
-/// Lower `unit`, laid out at `place`, with the program-wide arity `max_arity`
-/// and facts `globals`, appending its statements, declared functions and
+/// Lower `unit`, laid out at `place`, with the program-wide facts `globals`, appending its statements, declared functions and
 /// module cells to `ir` and its other functions to `lifted`. `earlier` holds
 /// the lexical top-level bindings of the preload scripts lowered so far;
 /// `unit` adds its own when it is one.
@@ -579,7 +528,6 @@ impl<'a> Unit<'a> {
 fn lower_unit(
     unit: &Unit<'_>,
     place: &Place,
-    max_arity: usize,
     globals: &GlobalFacts,
     earlier: &mut HashMap<String, (u32, bool)>,
     ir: &mut IrProgram,
@@ -619,7 +567,6 @@ fn lower_unit(
         arrow_base: u32::try_from(lifted.len())
             .unwrap_or(u32::MAX)
             .saturating_add(place.declared + 1),
-        max_arity,
         captured: &place.analysis.captured,
         classes: RefCell::new(HashMap::new()),
         hidden_ids: Cell::new(0),
@@ -701,7 +648,7 @@ fn lower_unit(
     drop(ctx);
 
     // Lower each function body over its own locals, laid out for the uniform
-    // ABI (`max_arity` argument slots, the env slot, then body locals).
+    // ABI (the argument slots, the env slot, then body locals).
     for fn_decl in fn_decls {
         ir.functions.push(lower_function(fn_decl, &shared)?);
     }
@@ -749,9 +696,6 @@ struct Shared<'a> {
     /// declaration). An arrow at accumulator index `p` has funcref table index
     /// `arrow_base - 1 + p`.
     arrow_base: u32,
-    /// The fixed positional arity `K` of the uniform ABI, covering every
-    /// declaration and arrow.
-    max_arity: usize,
     /// The binding ids (see [`binding_id`]) of every binding captured by a
     /// nested function, computed by [`analyze_captures`]. A declared binding
     /// whose id is in this set is boxed into a heap cell.
@@ -941,6 +885,8 @@ struct Frame {
     scopes: Vec<HashMap<String, Binding>>,
     /// The next local index to hand out in this frame.
     next: u32,
+    /// The number of parameters declared.
+    arity: u32,
     /// How many `switch`/loop bodies enclose the statement being lowered.
     breakable: u32,
     /// How many LOOP bodies enclose the statement being lowered (a subset of
@@ -1205,7 +1151,6 @@ struct LowerCtx<'a> {
     using_scopes: Vec<using::UsingScope>,
 }
 
-mod arity;
 mod capture;
 mod early;
 mod evaluator;
@@ -1221,8 +1166,6 @@ mod stmt;
 mod using;
 
 #[allow(clippy::wildcard_imports)]
-use arity::*;
-#[allow(clippy::wildcard_imports)]
 use capture::*;
 #[allow(clippy::wildcard_imports)]
 use function::*;
@@ -1231,43 +1174,3 @@ use op::*;
 
 #[cfg(test)]
 mod tests;
-
-/// Whether the program has a `for await` loop anywhere.
-fn has_for_await(program: &Program) -> bool {
-    use swc_ecma_visit::{Visit, VisitWith};
-
-    #[derive(Default)]
-    struct Scan(bool);
-    impl Visit for Scan {
-        fn visit_for_of_stmt(&mut self, node: &swc_ecma_ast::ForOfStmt) {
-            self.0 |= node.is_await;
-            node.visit_children_with(self);
-        }
-    }
-    let mut scan = Scan::default();
-    program.visit_with(&mut scan);
-    scan.0
-}
-
-/// Whether `program` contains any generator or async function or arrow (a
-/// body compiled to a state machine).
-fn has_state_machine(program: &Program) -> bool {
-    use swc_ecma_visit::{Visit, VisitWith};
-
-    /// Finds a `function*` / `async` function or arrow anywhere.
-    #[derive(Default)]
-    struct Scan(bool);
-    impl Visit for Scan {
-        fn visit_function(&mut self, node: &swc_ecma_ast::Function) {
-            self.0 |= node.is_generator || node.is_async;
-            node.visit_children_with(self);
-        }
-        fn visit_arrow_expr(&mut self, node: &ArrowExpr) {
-            self.0 |= node.is_async;
-            node.visit_children_with(self);
-        }
-    }
-    let mut scan = Scan::default();
-    program.visit_with(&mut scan);
-    scan.0
-}

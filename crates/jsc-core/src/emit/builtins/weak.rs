@@ -592,7 +592,7 @@ pub(super) fn emit_upsert(
     if computed {
         let spread = frame.scratch() + 38;
         let args = [CallArg::Val(key)];
-        call_spilling(function, frame.k, spread, value, None, &args, helpers);
+        call_spilling(function, spread, value, None, &args, helpers);
         wasm!(function; LocalSet(value));
         return_if_pending(function);
         scan(function, stride(false), this, &by_key, [at, end, found]);
@@ -639,7 +639,7 @@ fn emit_ctor(
     } else {
         (BuiltinCtor::WeakMap, Collection::WeakMap, abi::TYPE_WEAKMAP)
     };
-    let prototype = super::ctor::fragment(ctor, frame.k);
+    let prototype = super::ctor::fragment(ctor);
     emit_node(&prototype, function, frame.scratch(), strings, helpers);
     wasm!(function; LocalSet(proto));
     return_if_pending(function);
@@ -705,7 +705,7 @@ fn ctor_proto(
     strings: &StrOffsets,
     helpers: Helpers<'_>,
 ) {
-    let prototype = super::ctor::fragment(ctor, frame.k);
+    let prototype = super::ctor::fragment(ctor);
     emit_node(&prototype, function, frame.scratch(), strings, helpers);
     wasm!(function; LocalSet(proto));
     return_if_pending(function);

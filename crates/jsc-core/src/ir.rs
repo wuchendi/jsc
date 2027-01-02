@@ -1211,11 +1211,9 @@ pub enum IrNode {
     },
     /// Call a statically-known user-defined function by its wasm function index
     /// (a direct `call`, kept as an optimization for calls to a function
-    /// *declaration* by name). Under the uniform ABI the callee's wasm
-    /// signature is `(a0..a_{K-1}, env) -> i64`, so the backend pushes the
-    /// `args` — padded with `undefined` (or truncated) to the fixed `K`
-    /// positional slots — then a trailing `env` (`undefined` for a direct call,
-    /// since a top-level declaration never captures).
+    /// *declaration* by name). A direct entry takes the `args` alone; the
+    /// uniform one also `undefined` padding up to the `K` slots, an
+    /// `undefined` `env` (a top-level declaration never captures) and `argc`.
     Call {
         /// The wasm function index of the callee.
         func: u32,
@@ -2599,19 +2597,22 @@ pub struct IrCase {
 /// A user-defined function lowered to the numeric IR.
 ///
 /// Under the uniform ABI every function's wasm signature is
-/// `(a0..a_{K-1}, env) -> i64`, so the leading `params` locals are the fixed
+/// `(a0..a_{K-1}, env, argc) -> i64`, so the leading `params` locals are the
 /// `K` positional argument slots (locals `0..K`, source parameters binding to
-/// the first of them) followed by the **env slot** (local `K = params - 1`,
-/// the closure environment or `undefined`); the slot count is shared across
-/// every function so a single `call_indirect` type serves them all. Any
+/// the first of them), the **env slot** (local `K`, the closure environment or
+/// `undefined`) and the argument count. A direct entry's `params` are its own
+/// parameters alone, and the locals up to `K + 1` stay unused. Any
 /// further locals (`params..locals`) are declared inside the body. A source
 /// function with fewer than `K` parameters leaves the surplus argument slots
 /// unused. The function returns an `f64`, produced via [`IrStmt::Return`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct IrFunction {
-    /// The number of leading wasm parameters (the `K` fixed argument slots plus
-    /// the trailing env slot), bound to locals `0..params`.
+    /// The number of leading wasm parameters (the argument slots, `env` and
+    /// `argc`), bound to locals `0..params`.
     pub params: u32,
+    /// The number of source parameters: parameter `i` arrives in local `i`,
+    /// and one past the argument slots in the spread argument array.
+    pub arity: u32,
     /// The total number of `f64` locals (parameters included).
     pub locals: u32,
     /// The function body's statements, in source order. Empty for a generator
@@ -2744,9 +2745,42 @@ pub struct IrProgram {
     pub functions: Vec<IrFunction>,
     /// The number of module cells ([`IrNode::ModuleCell`] slots `0..module_cells`).
     pub module_cells: u32,
-    /// The fixed positional-argument arity `K` of the uniform function ABI
-    /// (every function's `params` is `K` plus the trailing env and argc).
-    pub arity: u32,
+}
+
+impl IrProgram {
+    /// Apply `rewrite` to every expression of `main` and of every function,
+    /// each after its sub-expressions.
+    pub(crate) fn rewrite_nodes(&mut self, rewrite: &mut dyn FnMut(&mut IrNode)) {
+        fn visit(node: &mut IrNode, rewrite: &mut dyn FnMut(&mut IrNode)) {
+            for child in node.children_mut() {
+                visit(child, rewrite);
+            }
+            rewrite(node);
+        }
+        let mut roots = Vec::new();
+        for stmt in &mut self.stmts {
+            stmt.nodes_mut_deep(&mut roots);
+        }
+        for function in &mut self.functions {
+            for stmt in &mut function.body {
+                stmt.nodes_mut_deep(&mut roots);
+            }
+            for segment in function.machine.iter_mut().flatten() {
+                for stmt in &mut segment.stmts {
+                    stmt.nodes_mut_deep(&mut roots);
+                }
+                match &mut segment.term {
+                    GenTerm::Yield { value, .. }
+                    | GenTerm::Branch { cond: value, .. }
+                    | GenTerm::Return(Some(value)) => roots.push(value),
+                    GenTerm::Return(None) | GenTerm::Jump(_) => {}
+                }
+            }
+        }
+        for root in roots {
+            visit(root, rewrite);
+        }
+    }
 }
 
 /// The goal of the program `main` runs last.
