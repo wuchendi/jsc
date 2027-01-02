@@ -2238,21 +2238,21 @@ pub fn emit(program: &IrProgram, options: CompileOptions) -> Vec<u8> {
     // helpers last (mirroring the function-index order above).
     let mut code = CodeSection::new();
     let leaves = roots::leaf_set(helpers);
-    // Every body with what its emission used, for the shake.
-    let mut bodies = Vec::new();
-    let mut uses = Vec::new();
+    // Every body of the program with what its emission used, for the shake.
     shake::take();
-    bodies.push(emit_main(program, &offsets, helpers, &leaves));
-    uses.push(shake::take());
+    let mut own = vec![(
+        emit_main(program, &offsets, helpers, &leaves),
+        shake::take(),
+    )];
     for func in &program.functions {
         // A generator state machine emits a `switch (gen.state)` dispatch
         // over its segments rather than a straight-line body.
-        bodies.push(if func.machine.is_some() {
+        let body = if func.machine.is_some() {
             generator::emit_generator_sm(func, &offsets, helpers, &leaves)
         } else {
             emit_function(func, &offsets, helpers, &leaves)
-        });
-        uses.push(shake::take());
+        };
+        own.push((body, shake::take()));
     }
     let cx = registry::Cx {
         strings: &offsets,
@@ -2262,20 +2262,7 @@ pub fn emit(program: &IrProgram, options: CompileOptions) -> Vec<u8> {
         entry: program.entry,
         gc: gc_layout,
     };
-    registry::bodies(&cx, &mut |unit| {
-        let unit_uses = shake::take();
-        uses.extend(std::iter::repeat_n(unit_uses, unit.len()));
-        bodies.extend(unit);
-    });
-    if !options.full_runtime {
-        shake::shake(
-            &mut bodies,
-            &uses,
-            program.functions.len(),
-            helpers,
-            &offsets,
-        );
-    }
+    let bodies = shake::runtime(&cx, own);
     for body in &bodies {
         code.function(body);
     }

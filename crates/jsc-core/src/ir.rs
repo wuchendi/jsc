@@ -102,7 +102,7 @@ pub enum LogicalOp {
 /// values only. Every method converts each argument with `ToNumber`, in order,
 /// before computing. The `Math.PI` / `Math.E` constants are property READS and
 /// lower directly to [`IrNode::Num`], so they need no variant here.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MathOp {
     /// `Math.floor(x)` — largest integer ≤ x (wasm `f64.floor`).
     Floor,
@@ -189,7 +189,7 @@ pub enum MathOp {
 
 /// An array higher-order method: `map`/`filter`/`reduce`/`forEach` (see
 /// [`IrNode::ArrayHof`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ArrayHofOp {
     /// `arr.map(fn)` — a NEW array of the same length where `result[i] =
     /// fn(element_i, i, arr)`.
@@ -259,7 +259,7 @@ pub enum MethodOp {
 /// `Object.<name>(arg)` member callee at codegen (only when nothing named
 /// `Object` shadows it) and each takes exactly one object argument, returning a
 /// fresh growable array built in-wasm from the object's runtime key table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ObjectBuiltinOp {
     /// `Object.keys(o)` — a NEW array of the object's own enumerable key strings,
     /// integer keys ascending first, then string keys in insertion order.
@@ -467,7 +467,7 @@ impl DisposeLookup {
 
 /// A builtin error kind with a static prototype object in the realm image
 /// (`%Error.prototype%` and the six native-error prototypes inheriting from it).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ErrorKind {
     /// `Error`.
     Error,
@@ -566,7 +566,7 @@ impl CalleeError {
 }
 
 /// A builtin constructor function of the realm (DESIGN.md §6.4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BuiltinCtor {
     /// `Object`.
     Object,
@@ -616,7 +616,7 @@ pub enum BuiltinCtor {
 
 /// A typed-array element kind (DESIGN.md §6.2), in the spec's Table 71
 /// order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ElementKind {
     /// `Int8Array`.
     Int8,
@@ -860,7 +860,7 @@ impl GlobalRef {
 /// The inline body of a `%Map.prototype%` / `%Set.prototype%` method
 /// ([`IrNode::CollectionOp`]), run by its builtin and by a guarded call-site
 /// fast path (DESIGN.md §6.4) on a `TYPE_MAP`/`TYPE_SET` handle.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MapOp {
     /// `map.set(k, v)` — insert or update the entry for key `k`, yielding the map
     /// (chainable). Linear `SameValueZero` scan; a new key appends `(k, v)` to the
@@ -900,7 +900,7 @@ impl MapOp {
 /// calendar/time fields are **UTC**, derived from the stored milliseconds with
 /// the standard civil-from-days algorithm: the local time zone is UTC
 /// (`LocalTZA = 0`), so each local getter equals its `getUTC*` twin.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DateOp {
     /// `d.getTime()` — the stored millisecond timestamp, as a number.
     GetTime,

@@ -5,7 +5,7 @@
 //! [`Group`]s. A group's members are either rows of this file (one
 //! `(member, signature, body)` per helper, in the order of the group's enum)
 //! or a family module's own `TYPES` and `emit_helpers`. [`declare`] and
-//! [`bodies`] walk the same groups, and a helper's index is its group's base
+//! [`unit`] walk the same groups, and a helper's index is its group's base
 //! plus its position ([`Helpers::core`] ..), so adding a helper is one enum
 //! variant and one row.
 
@@ -138,14 +138,10 @@ impl Group {
         })
     }
 
-    /// Hand the group's bodies to `sink` in function-index order, one unit at
-    /// a time: a helper of this file, a builtin, or a whole family.
-    fn bodies(self, cx: &Cx<'_>, sink: &mut dyn FnMut(Vec<Function>)) {
-        fn of<M>(rows: &[Row<M>], cx: &Cx<'_>, sink: &mut dyn FnMut(Vec<Function>)) {
-            for row in rows {
-                sink(vec![row.2(cx)]);
-            }
-        }
+    /// Emit the unit that holds the group's member `index`: a helper of this
+    /// file, a builtin, or a whole family. Returns the unit's first member with
+    /// its bodies in function-index order.
+    fn unit(self, cx: &Cx<'_>, index: usize) -> (usize, Vec<Function>) {
         let Cx {
             strings,
             helpers,
@@ -154,47 +150,44 @@ impl Group {
             entry,
             gc,
         } = *cx;
+        let single = |body| (index, vec![body]);
+        let family = |bodies: Vec<Function>| {
+            assert_eq!(bodies.len(), self.len(), "{self:?} bodies");
+            (0, bodies)
+        };
         match self {
-            Self::Core => of(&CORE, cx, sink),
-            Self::Dtoa => sink(dtoa::emit_helpers(strings, helpers, leaves).into()),
-            Self::Tail => of(&TAIL, cx, sink),
-            Self::Settlers => sink(vec![
+            Self::Core => single(CORE[index].2(cx)),
+            Self::Dtoa => family(dtoa::emit_helpers(strings, helpers, leaves).into()),
+            Self::Tail => single(TAIL[index].2(cx)),
+            Self::Settlers => family(vec![
                 emit_settler(abi::PROMISE_FULFILLED, helpers, leaves),
                 emit_settler(abi::PROMISE_REJECTED, helpers, leaves),
             ]),
-            Self::Ctor => of(&CTOR, cx, sink),
-            Self::Builtins => {
-                for builtin in Builtin::ALL {
-                    sink(vec![builtins::emit_builtin(
-                        builtin, strings, helpers, leaves,
-                    )]);
-                }
-            }
-            Self::Conv => of(&CONV, cx, sink),
+            Self::Ctor => single(CTOR[index].2(cx)),
+            Self::Builtins => single(builtins::emit_builtin(
+                Builtin::ALL[index],
+                strings,
+                helpers,
+                leaves,
+            )),
+            Self::Conv => single(CONV[index].2(cx)),
             Self::Render => {
                 let mut bodies = render::emit_helpers(strings, helpers, leaves);
                 bodies.push(emit_start(strings, helpers, options, entry, leaves));
-                sink(bodies);
+                family(bodies)
             }
-            Self::Unicode => sink(unicode::emit_helpers(helpers, leaves)),
-            Self::Libm => sink(libm::emit_helpers(helpers, leaves)),
-            Self::Engine => sink(promise_engine::emit_helpers(strings, helpers, leaves)),
-            Self::Gc => sink(gc::emit_helpers(helpers, leaves, gc)),
-            Self::Extra => of(&EXTRA, cx, sink),
-            Self::Binary => sink(binary::emit_helpers(strings, helpers, leaves)),
+            Self::Unicode => family(unicode::emit_helpers(helpers, leaves)),
+            Self::Libm => family(libm::emit_helpers(helpers, leaves)),
+            Self::Engine => family(promise_engine::emit_helpers(strings, helpers, leaves)),
+            Self::Gc => family(gc::emit_helpers(helpers, leaves, gc)),
+            Self::Extra => single(EXTRA[index].2(cx)),
+            Self::Binary => family(binary::emit_helpers(strings, helpers, leaves)),
             // Without the `bigints` gate no BigInt exists, so no kernel can
             // run: each is an `unreachable` stub that looks up no string
             // (DESIGN.md §6.10.9).
-            Self::Bigint if !helpers.bigints() => {
-                for _ in BIGINT {
-                    let mut stub = Function::new([]);
-                    stub.instruction(&wasm_encoder::Instruction::Unreachable);
-                    stub.instruction(&wasm_encoder::Instruction::End);
-                    sink(vec![stub]);
-                }
-            }
-            Self::Bigint => of(&BIGINT, cx, sink),
-            Self::Regexp => sink(regexp::emit_helpers(strings, helpers, leaves)),
+            Self::Bigint if !helpers.bigints() => single(shake::stub()),
+            Self::Bigint => single(BIGINT[index].2(cx)),
+            Self::Regexp => family(regexp::emit_helpers(strings, helpers, leaves)),
         }
     }
 
@@ -249,17 +242,28 @@ pub(super) fn declare(
     import_types
 }
 
-/// Hand every helper body to `sink` in function-index order, one unit at a
-/// time (a single helper, a builtin, or a family emitted together).
-pub(super) fn bodies(cx: &Cx<'_>, sink: &mut dyn FnMut(Vec<Function>)) {
+/// The number of helpers.
+pub(super) fn count() -> usize {
+    Group::ALL.into_iter().map(Group::len).sum()
+}
+
+/// Emit the unit (a single helper, a builtin, or a family emitted together)
+/// that holds helper `index`, counted from [`Core::Alloc`]. Returns the index
+/// of the unit's first helper with the unit's bodies.
+///
+/// # Panics
+///
+/// If `index` is not below [`count`].
+pub(super) fn unit(cx: &Cx<'_>, index: usize) -> (usize, Vec<Function>) {
+    let mut base = 0;
     for group in Group::ALL {
-        let mut count = 0;
-        group.bodies(cx, &mut |unit| {
-            count += unit.len();
-            sink(unit);
-        });
-        assert_eq!(count, group.len(), "{group:?} bodies");
+        if index < base + group.len() {
+            let (first, bodies) = group.unit(cx, index - base);
+            return (base + first, bodies);
+        }
+        base += group.len();
     }
+    unreachable!("helper {index} is past the last group")
 }
 
 impl Helpers<'_> {

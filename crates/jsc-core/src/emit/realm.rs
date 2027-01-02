@@ -162,7 +162,7 @@ pub(super) enum Intrinsic {
 
 /// A builtin iterator family: the receivers of one iterator prototype's
 /// `next` (DESIGN.md §6.4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum IterFamily {
     Array,
     String,
@@ -176,7 +176,7 @@ impl IterFamily {
 }
 
 /// What an Array, Map or Set iterator yields per step.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum IterKind {
     Keys,
     Values,
@@ -579,7 +579,7 @@ const BINARY_CTORS: [BuiltinCtor; 15] = [
 ];
 
 /// A builtin function body with the uniform ABI (see [`super::builtins`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Builtin {
     /// `%Function.prototype%` itself: returns `undefined`.
     FunctionPrototype,
@@ -875,7 +875,7 @@ pub(super) enum Builtin {
 
 /// The `DataView` builtins of DESIGN.md §7.9 other than the constructor.
 /// A get / set method carries its element kind (§6.2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum DataViewOp {
     /// The getter of `DataView.prototype.buffer`.
     Buffer,
@@ -951,7 +951,7 @@ impl DataViewOp {
 
 /// The `%TypedArray%` builtins of DESIGN.md §7.9 other than the
 /// constructors and `get [@@species]`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum TypedArrayOp {
     /// `%TypedArray%.from(source, mapFn, thisArg)`.
     From,
@@ -1217,7 +1217,7 @@ impl TypedArrayOp {
 
 /// The `ArrayBuffer` builtins of DESIGN.md §7.9 other than the
 /// constructor and `get [@@species]`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum ArrayBufferOp {
     /// `ArrayBuffer.isView(arg)`.
     IsView,
@@ -1307,7 +1307,7 @@ impl ArrayBufferOp {
 }
 
 /// The global URI functions of DESIGN.md §7.9 (ES2025 §19.2.6).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum UriOp {
     /// `encodeURI(uri)`.
     EncodeUri,
@@ -1340,7 +1340,7 @@ impl UriOp {
 }
 
 /// The `Uint8Array` base64 / hex builtins of DESIGN.md §7.9.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Base64Op {
     /// `Uint8Array.fromBase64(string, options)`.
     FromBase64,
@@ -1396,7 +1396,7 @@ impl Base64Op {
 }
 
 /// The `Proxy` builtins of DESIGN.md §6.11.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum ProxyOp {
     /// `%Proxy%` itself: `ProxyCreate`.
     Ctor,
@@ -1412,7 +1412,7 @@ pub(super) enum ProxyOp {
 
 /// The `RegExp` builtins of design/regexp.md §6 (no `compile`, no legacy
 /// statics).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum RegExpOp {
     /// `%RegExp%` itself (§22.2.4.1).
     Ctor,
@@ -1546,7 +1546,7 @@ impl RegExpOp {
 
 /// The thirteen `Reflect` functions of DESIGN.md §6.11 (distinct from
 /// [`ReflectOp`], which names `Object` statics).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum ReflectFn {
     Apply,
     Construct,
@@ -1619,7 +1619,7 @@ impl ReflectFn {
 
 /// The `%Set.prototype%` set methods (`union` ..), each taking one set-like
 /// argument read through `GetSetRecord` (DESIGN.md §7.9).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum SetMethodOp {
     /// `Set.prototype.union`.
     Union,
@@ -1664,7 +1664,7 @@ impl SetMethodOp {
 }
 
 /// The `Iterator` builtins of DESIGN.md §7.9.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum IteratorOp {
     /// `Iterator.from`.
     From,
@@ -1700,7 +1700,7 @@ pub(super) enum IteratorOp {
 }
 
 /// The eager `Iterator.prototype` helpers (DESIGN.md §7.9).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum EagerKind {
     /// `reduce(reducer[, initialValue])`.
     Reduce,
@@ -1737,7 +1737,7 @@ impl EagerKind {
 }
 
 /// The lazy `Iterator.prototype` helpers (DESIGN.md §7.9).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum HelperKind {
     /// `map(mapper)`.
     Map,
@@ -1873,7 +1873,7 @@ const PROMISE_STATICS: [Builtin; 9] = [
 ];
 
 /// The `Promise` statics.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum PromiseStaticOp {
     /// `Promise.resolve`.
     Resolve,
@@ -1900,7 +1900,7 @@ impl PromiseStaticOp {
 
 /// The `Promise` combinators over an iterable, and the keyed ones over the
 /// own enumerable properties of an object (DESIGN.md §6.7).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum CombinatorOp {
     /// `Promise.all`.
     All,
@@ -1956,7 +1956,7 @@ impl CombinatorOp {
 /// `Promise.prototype.then` / `finally` and of the `Promise` combinators
 /// (each a fresh function block whose `env` holds its captured values; not
 /// installed on any intrinsic).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum SpeciesOp {
     /// The `get [Symbol.species]` of `%Array%` / `%Map%` / `%Set%` /
     /// `%Promise%`: returns `this`.
@@ -2063,7 +2063,7 @@ impl SpeciesOp {
 /// `Array.fromAsync` (DESIGN.md §7.8) and the internal
 /// builtins of its promise-reaction state machine (not installed on any
 /// intrinsic), whose `env` is the loop's state block.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum FromAsyncOp {
     /// `Array.fromAsync(items, mapFn, thisArg)`: returns a promise.
     Entry,
@@ -2111,7 +2111,7 @@ impl FromAsyncOp {
 /// `%AsyncFromSyncIteratorPrototype%` methods, and the internal builtins
 /// behind the async record nodes and their promise reactions (not installed
 /// on any intrinsic), called with `this` and `env` as below.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum AsyncIterOp {
     /// `GetIterator(this, async)`: `this` is the iterated value; returns
     /// its async iterator (an async-from-sync wrapper over its sync
@@ -2172,7 +2172,7 @@ impl AsyncIterOp {
 /// An internal builtin of the iteration protocol (DESIGN.md
 /// §7.8), called by the record nodes and the consumers with `this` and
 /// `env` as below.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum ProtocolOp {
     /// The protocol half of `GetIterator`: `this` is the iterated value,
     /// `env` its `@@iterator` method (`<x> is not iterable` unless
@@ -2192,7 +2192,7 @@ pub(super) enum ProtocolOp {
 }
 
 /// An explicit-resource-management builtin (DESIGN.md §7.10.2, §7.10.4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum DisposalOp {
     /// `__dispose_method`: `GetDisposeMethod` of the resource in `this` for
     /// the lookup. Not installed on any intrinsic.
@@ -2210,7 +2210,7 @@ pub(super) enum DisposalOp {
 }
 
 /// A `DisposableStack` / `AsyncDisposableStack` member (DESIGN.md §7.10.4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum StackOp {
     /// The constructor.
     Ctor,
@@ -2266,7 +2266,7 @@ impl StackOp {
 }
 
 /// A step of the `disposeAsync()` state machine (DESIGN.md §7.10.4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum AsyncDisposeStep {
     /// Dispose records from the top until one awaits, or settle the result
     /// promise.
@@ -2284,7 +2284,7 @@ pub(super) const fn stack_builtin(is_async: bool, op: StackOp) -> Builtin {
 
 /// An iteration builtin: an iterator-creating method, a builtin iterator
 /// prototype's `next`, or a `[@@iterator]` returning `this`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum IterOp {
     /// `%IteratorPrototype%[@@iterator]`: returns `this`.
     IteratorSelf,
@@ -2384,7 +2384,7 @@ impl IterOp {
 }
 
 /// A `Date` builtin other than a field method ([`DateOp`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum DateBodyOp {
     /// `Date.prototype.toJSON` (generic over any receiver).
     ToJson,
@@ -2425,7 +2425,7 @@ impl DateBodyOp {
 }
 
 /// A `%Date.prototype%` setter, by the first field it replaces.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum DateSetOp {
     /// `setMilliseconds(ms)`.
     Milliseconds,
@@ -2482,7 +2482,7 @@ impl DateSetOp {
 }
 
 /// A `Symbol` static or `%Symbol.prototype%` builtin.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum SymbolOp {
     /// `Symbol.for`.
     For,
@@ -2521,7 +2521,7 @@ impl SymbolOp {
 }
 
 /// A `BigInt` static or `%BigInt.prototype%` method (DESIGN.md §6.10.7).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum BigIntOp {
     /// `BigInt.asIntN`.
     AsIntN,
@@ -2557,7 +2557,7 @@ impl BigIntOp {
 }
 
 /// An async generator request (`%AsyncGeneratorPrototype%` method).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum AsyncGenRequest {
     /// `next(v)`.
     Next,
@@ -2578,7 +2578,7 @@ impl AsyncGenRequest {
     }
 }
 /// A `Number` predicate static.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum NumberTest {
     /// `Number.isInteger`.
     Integer,
@@ -2657,7 +2657,7 @@ fn math_name(op: MathOp) -> &'static str {
 
 /// An `Array.prototype` method that calls a predicate per index until it
 /// decides the result.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum ArrayFindOp {
     Find,
     FindIndex,
@@ -2683,7 +2683,7 @@ impl ArrayFindOp {
 
 /// An `Object` static over property descriptors, integrity levels,
 /// prototypes and own keys (DESIGN.md §6.3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum ReflectOp {
     DefineProperty,
     DefineProperties,
@@ -2771,7 +2771,7 @@ impl ReflectOp {
     }
 }
 /// A `%WeakRef.prototype%` or `%FinalizationRegistry.prototype%` method.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum WeakCellOp {
     /// `WeakRef.prototype.deref`.
     Deref,
@@ -2783,7 +2783,7 @@ pub(super) enum WeakCellOp {
 
 /// An `Array.prototype` method that returns a changed copy of its receiver as
 /// a plain array.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum ArrayCopyOp {
     With,
     ToReversed,
@@ -2805,7 +2805,7 @@ impl ArrayCopyOp {
 
 /// The promise reactions an async generator registers (see
 /// [`Builtin::AsyncGeneratorReaction`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum AsyncGenReaction {
     /// An awaited value fulfilled: resume the body with it.
     AwaitFulfilled,
@@ -2818,7 +2818,7 @@ pub(super) enum AsyncGenReaction {
 }
 
 /// A generic `String.prototype` method, run in the guest on code units.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum StringOp {
     IndexOf,
     Includes,
@@ -3912,10 +3912,9 @@ impl Builtin {
     /// The builtin's position in [`Self::ALL`]: its offset from the first
     /// builtin funcref-table slot and wasm function index.
     pub(super) fn index(self) -> u32 {
-        (0u32..)
-            .zip(Self::ALL)
-            .find_map(|(index, b)| (b == self).then_some(index))
-            .unwrap_or(0)
+        static INDEX: OnceLock<HashMap<Builtin, u32>> = OnceLock::new();
+        let index = INDEX.get_or_init(|| Self::ALL.into_iter().zip(0..).collect());
+        index.get(&self).copied().unwrap_or(0)
     }
 }
 

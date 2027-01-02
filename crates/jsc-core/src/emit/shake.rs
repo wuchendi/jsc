@@ -1,11 +1,12 @@
-//! Runtime shaking: the body of every runtime function a program cannot
-//! reach is replaced by an `unreachable` stub (DESIGN.md §4.2). Function
-//! indices, types and the funcref table are unchanged.
+//! Runtime shaking: a runtime body is emitted when the program is found to
+//! reach it; the function of an unreachable one is an `unreachable` stub
+//! (DESIGN.md §4.2). Function indices, types and the funcref table do not
+//! depend on it.
 //!
 //! While a body is emitted the emitters record what it uses ([`Uses`]): the
 //! static strings it looks up, the builtins and intrinsics it names by
 //! address or table slot, and whether it converts a run-time value to a
-//! property key. [`shake`] then keeps, to a fixpoint:
+//! property key. [`runtime`] keeps, to a fixpoint:
 //!
 //! - `main`, the user functions, the settlers and `_start`;
 //! - every function a kept body calls directly;
@@ -48,6 +49,7 @@ use wasm_encoder::{Encode, Function, Instruction};
 use wasmparser::{BinaryReader, FunctionBody, Operator};
 
 use super::realm::{self, Builtin, Entry, Intrinsic, Key, Value};
+use super::registry::{self, Cx};
 use super::roots::{classify_is_numeric, never_string};
 use super::{Helpers, IMPORT_FUNC_COUNT, IrNode, ObjectBuiltinOp, PropKey, StrOffsets};
 use crate::ir::KEY_SECOND;
@@ -284,12 +286,32 @@ fn callees(body: &Function) -> Vec<u32> {
         .collect()
 }
 
-/// The reachability state of [`shake`].
+/// The body of a function the program cannot reach.
+pub(super) fn stub() -> Function {
+    let mut stub = Function::new([]);
+    stub.instruction(&Instruction::Unreachable);
+    stub.instruction(&Instruction::End);
+    stub
+}
+
+/// Of each builtin, by index: whether it is the call of an intrinsic.
+fn intrinsic_calls() -> [bool; Builtin::ALL.len()] {
+    let mut calls = [false; Builtin::ALL.len()];
+    for builtin in realm::intrinsics().filter_map(Intrinsic::call) {
+        calls[builtin.index() as usize] = true;
+    }
+    calls
+}
+
+/// The reachability state of [`runtime`].
 struct Shaker<'a> {
-    bodies: &'a [Function],
-    /// The [`Uses`] of each body.
-    uses: &'a [Uses],
-    helpers: Helpers<'a>,
+    cx: &'a Cx<'a>,
+    /// The emitted bodies, by slot: `main`, the user functions, the helpers.
+    bodies: Vec<Option<Function>>,
+    /// The [`Uses`] of each emitted body.
+    uses: Vec<Uses>,
+    /// The slot of the first helper.
+    first_helper: usize,
     kept: Vec<bool>,
     /// Kept bodies whose calls and uses are still to be followed.
     pending: Vec<usize>,
@@ -298,6 +320,27 @@ struct Shaker<'a> {
 }
 
 impl Shaker<'_> {
+    /// Emit the helper of `slot`, with its unit, unless it is emitted.
+    fn emit(&mut self, slot: usize) {
+        if self.bodies[slot].is_some() {
+            return;
+        }
+        let (first, unit) = registry::unit(self.cx, slot - self.first_helper);
+        let uses = take();
+        for (slot, body) in (self.first_helper + first..).zip(unit) {
+            self.bodies[slot] = Some(body);
+            self.uses[slot] = uses.clone();
+        }
+    }
+
+    /// Every body, the helpers not reached so far included.
+    fn whole(mut self) -> Vec<Function> {
+        for slot in 0..self.bodies.len() {
+            self.emit(slot);
+        }
+        self.bodies.into_iter().flatten().collect()
+    }
+
     /// Keep the function of index `function`.
     fn keep(&mut self, function: u32) {
         let Some(slot) = function.checked_sub(IMPORT_FUNC_COUNT) else {
@@ -311,7 +354,7 @@ impl Shaker<'_> {
     }
 
     fn keep_builtin(&mut self, builtin: Builtin) {
-        self.keep(self.helpers.builtin_index(builtin));
+        self.keep(self.cx.helpers.builtin_index(builtin));
     }
 
     /// The program can hold `intrinsic`: keep its body and its prototype
@@ -351,16 +394,95 @@ impl Shaker<'_> {
     /// Follow every pending body.
     fn drain(&mut self) {
         while let Some(slot) = self.pending.pop() {
-            for callee in callees(&self.bodies[slot]) {
+            self.emit(slot);
+            for callee in self.bodies[slot].as_ref().map_or_else(Vec::new, callees) {
                 self.keep(callee);
             }
             let uses = &self.uses[slot];
             self.strings.extend(&uses.strings);
-            for builtin in uses.builtins.clone() {
+            let (builtins, intrinsics) = (uses.builtins.clone(), uses.intrinsics.clone());
+            for builtin in builtins {
                 self.keep_builtin(builtin);
             }
-            for intrinsic in uses.intrinsics.clone() {
+            for intrinsic in intrinsics {
                 self.obtain(intrinsic);
+            }
+        }
+    }
+
+    /// Follow every pending body and the realm entries it makes reachable, to
+    /// a fixpoint.
+    fn close(&mut self) {
+        let Cx {
+            helpers, strings, ..
+        } = *self.cx;
+        let entries = realm::registry();
+        // Without binary data no binary realm entry or builtin is a root, nor
+        // a disposal one without the disposal gate (DESIGN.md §7.10.5).
+        let binary = helpers.has_binary();
+        let disposal = helpers.disposal();
+        let live =
+            |entry: &Entry| (binary || !entry.is_binary()) && (disposal || !entry.is_disposal());
+        // The holder rule's entries (design/regexp.md §3.8).
+        let held = |entry: &Entry| {
+            matches!(
+                entry.intrinsic,
+                Intrinsic::RegExp
+                    | Intrinsic::RegExpPrototype
+                    | Intrinsic::RegExpStringIteratorPrototype
+            )
+        };
+        // The builtins no string key installs (the `RegExp` ones all live on a
+        // holder, below).
+        let mut named = intrinsic_calls();
+        for entry in entries {
+            if let (Key::Str(_), Value::Method(builtin)) = (entry.key, entry.value) {
+                named[builtin.index() as usize] = true;
+            }
+        }
+        for (builtin, named) in Builtin::ALL.into_iter().zip(named) {
+            if !named && (binary || !builtin.is_binary()) && !builtin.is_regexp() {
+                self.keep_builtin(builtin);
+            }
+        }
+        let unconditional = |entry: &Entry| {
+            matches!(entry.key, Key::Symbol(_)) || matches!(entry.value, Value::Accessor { .. })
+        };
+        for entry in entries {
+            if live(entry) && !held(entry) && unconditional(entry) {
+                self.obtain_value(entry.value);
+            }
+        }
+        self.obtain(Intrinsic::FunctionPrototype);
+        let offsets: Vec<Option<i32>> = entries
+            .iter()
+            .map(|entry| match entry.key {
+                Key::Str(key) => strings.peek(key),
+                Key::Symbol(_) => None,
+            })
+            .collect();
+        loop {
+            self.drain();
+            for (entry, offset) in entries.iter().zip(&offsets) {
+                if !live(entry) {
+                    continue;
+                }
+                // A holder's entries count once the holder is held.
+                if held(entry) {
+                    if !self.intrinsics.contains(&entry.intrinsic) {
+                        continue;
+                    }
+                    if unconditional(entry) {
+                        self.obtain_value(entry.value);
+                        continue;
+                    }
+                }
+                if offset.is_some_and(|offset| self.strings.contains(&offset)) {
+                    self.obtain_value(entry.value);
+                }
+            }
+            if self.pending.is_empty() {
+                break;
             }
         }
     }
@@ -382,38 +504,35 @@ impl Shaker<'_> {
 fn unnamed(
     uses: &[Uses],
     kept: &[bool],
-    user_count: usize,
+    first_helper: usize,
     helpers: Helpers<'_>,
     strings: &StrOffsets,
 ) -> Vec<usize> {
-    let registry = realm::registry();
-    let own = &uses[..uses.len().min(user_count + 1)];
-    let referenced: Vec<Builtin> = uses
-        .iter()
-        .zip(kept)
-        .filter(|(_, kept)| **kept)
-        .flat_map(|(uses, _)| uses.builtins.iter().copied())
-        .collect();
+    let own = &uses[..first_helper];
+    let mut referenced = intrinsic_calls();
+    for (uses, _) in uses.iter().zip(kept).filter(|(_, kept)| **kept) {
+        for builtin in &uses.builtins {
+            referenced[builtin.index() as usize] = true;
+        }
+    }
+    // Of each builtin: whether a string key installs it, and whether the
+    // program's own code looks one of those keys up.
+    let mut keyed = [false; Builtin::ALL.len()];
+    let mut looked_up = [false; Builtin::ALL.len()];
+    for entry in realm::registry() {
+        if let (Key::Str(key), Value::Method(builtin)) = (entry.key, entry.value) {
+            let index = builtin.index() as usize;
+            keyed[index] = true;
+            looked_up[index] |= strings
+                .peek(key)
+                .is_some_and(|offset| own.iter().any(|uses| uses.names.contains(&offset)));
+        }
+    }
     Builtin::ALL
         .into_iter()
         .filter(|builtin| {
-            !referenced.contains(builtin)
-                && !realm::intrinsics().any(|intrinsic| intrinsic.call() == Some(*builtin))
-        })
-        .filter(|builtin| {
-            let keys: Vec<&str> = registry
-                .iter()
-                .filter_map(|entry| match entry.key {
-                    Key::Str(key) if entry.value == Value::Method(*builtin) => Some(key),
-                    _ => None,
-                })
-                .collect();
-            !keys.is_empty()
-                && !keys.iter().any(|key| {
-                    strings
-                        .peek(key)
-                        .is_some_and(|offset| own.iter().any(|uses| uses.names.contains(&offset)))
-                })
+            let index = builtin.index() as usize;
+            keyed[index] && !looked_up[index] && !referenced[index]
         })
         .filter_map(|builtin| {
             helpers
@@ -424,118 +543,57 @@ fn unnamed(
         .collect()
 }
 
-/// Replace the body of every unreachable runtime function in `bodies` by a
-/// stub. `bodies[0]` is `main`, followed by the `user_count` user functions and
-/// the helpers in function-index order; `uses[i]` is what `bodies[i]` used.
-pub(super) fn shake(
-    bodies: &mut [Function],
-    uses: &[Uses],
-    user_count: usize,
-    helpers: Helpers<'_>,
-    strings: &StrOffsets,
-) {
-    if uses
-        .iter()
-        .take(user_count + 1)
-        .any(|uses| uses.dynamic_key)
-    {
-        return;
-    }
-    let registry = realm::registry();
-    // Without binary data no binary realm entry or builtin is a root, nor
-    // a disposal one without the disposal gate (DESIGN.md §7.10.5).
-    let binary = helpers.has_binary();
-    let disposal = helpers.disposal();
-    let live = |entry: &Entry| (binary || !entry.is_binary()) && (disposal || !entry.is_disposal());
-    // The holder rule's entries (design/regexp.md §3.8).
-    let held = |entry: &Entry| {
-        matches!(
-            entry.intrinsic,
-            Intrinsic::RegExp
-                | Intrinsic::RegExpPrototype
-                | Intrinsic::RegExpStringIteratorPrototype
-        )
-    };
+/// The bodies of the module: `own` (`main`, then the user functions, each
+/// with what it used), followed by the helpers in function-index order, where
+/// a helper the program cannot reach is a [`stub`].
+pub(super) fn runtime(cx: &Cx<'_>, own: Vec<(Function, Uses)>) -> Vec<Function> {
+    let Cx {
+        helpers, strings, ..
+    } = *cx;
+    let first_helper = own.len();
+    let dynamic_key = own.iter().any(|(_, uses)| uses.dynamic_key);
+    let (mut bodies, mut uses): (Vec<_>, Vec<_>) = own
+        .into_iter()
+        .map(|(body, uses)| (Some(body), uses))
+        .unzip();
+    let len = first_helper + registry::count();
+    bodies.resize_with(len, || None);
+    uses.resize_with(len, Uses::default);
     let mut shaker = Shaker {
+        cx,
         bodies,
         uses,
-        helpers,
-        kept: vec![false; bodies.len()],
+        first_helper,
+        kept: vec![false; len],
         pending: Vec::new(),
         strings: HashSet::new(),
         intrinsics: Vec::new(),
     };
-    for function in 0..=u32::try_from(user_count).unwrap_or(u32::MAX) {
+    if cx.options.full_runtime || dynamic_key {
+        return shaker.whole();
+    }
+    for function in 0..u32::try_from(first_helper).unwrap_or(u32::MAX) {
         shaker.keep(IMPORT_FUNC_COUNT + function);
     }
-    let settlers = helpers.group(super::registry::Group::Settlers);
+    let settlers = helpers.group(registry::Group::Settlers);
     for function in [settlers, settlers + 1, helpers.start()] {
         shaker.keep(function);
     }
-    // The builtins no string key installs (the `RegExp` ones all live on a
-    // holder, below).
-    for builtin in Builtin::ALL {
-        let named = registry
-            .iter()
-            .any(|entry| matches!(entry.key, Key::Str(_)) && entry.value == Value::Method(builtin))
-            || realm::intrinsics().any(|intrinsic| intrinsic.call() == Some(builtin));
-        if !named && (binary || !builtin.is_binary()) && !builtin.is_regexp() {
-            shaker.keep_builtin(builtin);
-        }
-    }
-    let unconditional = |entry: &Entry| {
-        matches!(entry.key, Key::Symbol(_)) || matches!(entry.value, Value::Accessor { .. })
-    };
-    for entry in registry {
-        if live(entry) && !held(entry) && unconditional(entry) {
-            shaker.obtain_value(entry.value);
-        }
-    }
-    shaker.obtain(Intrinsic::FunctionPrototype);
-    loop {
-        shaker.drain();
-        for entry in registry {
-            if !live(entry) {
-                continue;
-            }
-            // A holder's entries count once the holder is held.
-            if held(entry) {
-                if !shaker.intrinsics.contains(&entry.intrinsic) {
-                    continue;
-                }
-                if unconditional(entry) {
-                    shaker.obtain_value(entry.value);
-                    continue;
-                }
-            }
-            let Key::Str(key) = entry.key else { continue };
-            if strings
-                .peek(key)
-                .is_some_and(|offset| shaker.strings.contains(&offset))
-            {
-                shaker.obtain_value(entry.value);
-            }
-        }
-        if shaker.pending.is_empty() {
-            break;
-        }
-    }
-    let kept = shaker.kept;
-    let unnamed = unnamed(uses, &kept, user_count, helpers, strings);
-    if kept
+    shaker.close();
+    let unnamed = unnamed(&shaker.uses, &shaker.kept, first_helper, helpers, strings);
+    let runtime_key = shaker
+        .kept
         .iter()
-        .zip(uses)
+        .zip(&shaker.uses)
         .enumerate()
-        .any(|(slot, (kept, uses))| *kept && uses.runtime_key && !unnamed.contains(&slot))
-    {
-        return;
+        .any(|(slot, (kept, uses))| *kept && uses.runtime_key && !unnamed.contains(&slot));
+    if runtime_key {
+        return shaker.whole();
     }
-    for (body, kept) in bodies.iter_mut().zip(kept) {
-        if !kept {
-            let mut stub = Function::new([]);
-            stub.instruction(&Instruction::Unreachable);
-            stub.instruction(&Instruction::End);
-            *body = stub;
-        }
-    }
+    shaker
+        .bodies
+        .into_iter()
+        .zip(shaker.kept)
+        .map(|(body, kept)| body.filter(|_| kept).unwrap_or_else(stub))
+        .collect()
 }

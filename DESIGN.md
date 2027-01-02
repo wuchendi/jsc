@@ -334,8 +334,10 @@ The helper roster is `emit/registry.rs`: groups in this order, each helper one
 
 **Runtime shaking** (`emit/shake.rs`). Every module declares every runtime
 function, so indices, types and the table never depend on the program; the
-body of a function the program cannot reach is an `unreachable` stub. While a
-body is emitted, the emitters record the static strings it looks up, the
+body of a function the program cannot reach is an `unreachable` stub. A
+runtime body is emitted when it is first reached (`registry::unit`: one
+helper, one builtin or a whole family at a time), so a small program does not
+pay for the rest. While a body is emitted, the emitters record the static strings it looks up, the
 builtins and intrinsics it names by address, table slot or call, and each
 conversion of a run-time value to a property key. Kept, to a fixpoint: `main`,
 the user functions, the settlers and `_start`; every function a kept body

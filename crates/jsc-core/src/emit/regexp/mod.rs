@@ -458,9 +458,7 @@ pub(super) fn passive_segments(bodies: &[Function], helpers: Helpers<'_>) -> [Ve
 /// Whether the shake kept helper `index` among `bodies` (`main`, the user
 /// functions, then the helpers in function-index order).
 fn kept(bodies: &[Function], index: u32) -> bool {
-    let mut stub = Function::new([]);
-    stub.instruction(&Instruction::Unreachable);
-    stub.instruction(&Instruction::End);
+    let stub = super::shake::stub();
     let encoded = |body: &Function| {
         let mut bytes = Vec::new();
         body.encode(&mut bytes);
